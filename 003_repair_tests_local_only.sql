@@ -1658,6 +1658,8 @@ begin
   perform public.finish_forget(t.id(doc),o,j.id,j.claim_token);
 end $$;
 
+grant usage on schema storage, auth, public to postgres;
+
 -- ===== vhelpers.sql =====
 create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
   insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
@@ -2144,17 +2146,18 @@ select t.works('F2 record first descendant context','service_role',null,$q$selec
 select t.works('F2 record second descendant context','service_role',null,$q$select public.record_message_context('{FCH2}',array['{FCH1}']::uuid[])$q$);
 select t.be('FD');
 select t.chk('F2 root is awaiting review','postgres',null,$q$select status from public.redaction_tasks where document_id='{FD}' and message_id='{FROOT}'$q$,'awaiting_review');
+insert into t.ids select 'FROOT_TASK', id from public.redaction_tasks where document_id=t.id('FD') and message_id=t.id('FROOT');
 select t.purge('FD');
 select t.works('F2 source document can finish before review decision','service_role',null,$q$select t.finish('FD','A')$q$);
 select t.chk('F2 source document is gone before review removal','postgres',null,$q$select count(*)::text from public.documents where id='{FD}'$q$,'0');
-select t.works('F2 owner removes reviewed root answer','authenticated','A',$q$select public.review_remove_answer((select id from public.redaction_tasks where document_id='{FD}' and message_id='{FROOT}'))$q$);
+select t.works('F2 owner removes reviewed root answer','authenticated','A',$q$select public.review_remove_answer('{FROOT_TASK}')$q$);
 select t.chk('F2 root answer redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{FROOT}'$q$,'true');
 select t.chk('F2 first-generation descendant redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{FCH1}'$q$,'true');
 select t.chk('F2 second-generation descendant redacted even through a redacted parent','postgres',null,$q$select fully_redacted::text from public.messages where id='{FCH2}'$q$,'true');
 select t.chk('F2 unrelated sibling preserved','postgres',null,$q$select fully_redacted::text from public.messages where id='{FSIB}'$q$,'false');
 select t.chk('F2 durable derived audit rows survive source deletion','postgres',null,$q$select count(*)::text||':'||min(status)||':'||max(status) from public.redaction_tasks where document_id='{FD}' and origin='derived' and message_id in ('{FCH1}','{FCH2}')$q$,'2:done:done');
 select t.chk('F2 propagation records graph depth','postgres',null,$q$select string_agg(depth::text,',' order by depth) from public.redaction_tasks where document_id='{FD}' and origin='derived' and message_id in ('{FCH1}','{FCH2}')$q$,'1,2');
-select t.works('F2 repeat owner removal is idempotent','authenticated','A',$q$select public.review_remove_answer((select id from public.redaction_tasks where document_id='{FD}' and message_id='{FROOT}'))$q$);
+select t.works('F2 repeat owner removal is idempotent','authenticated','A',$q$select public.review_remove_answer('{FROOT_TASK}')$q$);
 select t.chk('F2 repeat does not duplicate descendants','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{FD}' and origin='derived'$q$,'2');
 
 -- ================= P1: approved placeholder wording, exact =================
