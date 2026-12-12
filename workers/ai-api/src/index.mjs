@@ -326,12 +326,22 @@ async function stageEmbed(env, job) {
   }
 }
 async function stageVerify(env, job) {
-  const [chunks, embeddings] = await Promise.all([
-    rest(env, `/rest/v1/chunks?select=id&document_id=eq.${job.target_id}&owner_id=eq.${job.owner_id}&limit=1`),
-    rest(env, `/rest/v1/chunk_embeddings?select=chunk_id&document_id=eq.${job.target_id}&owner_id=eq.${job.owner_id}&limit=1`),
+  const [chunksRaw, embeddingsRaw] = await Promise.all([
+    rest(env, `/rest/v1/chunks?select=id&document_id=eq.${job.target_id}&owner_id=eq.${job.owner_id}&order=ordinal.asc&limit=1201`),
+    rest(env, `/rest/v1/chunk_embeddings?select=chunk_id,model_id,provider,dimensions,input_format_version&document_id=eq.${job.target_id}&owner_id=eq.${job.owner_id}&limit=1201`),
   ]);
-  if (!rows(chunks).length) throw new Error("verification_no_chunks");
-  const status = job.checkpoint?.keyword_only || !rows(embeddings).length ? "ready_keyword_only" : "ready";
+  const chunks = rows(chunksRaw);
+  const embeddings = rows(embeddingsRaw);
+  if (!chunks.length) throw new Error("verification_no_chunks");
+  if (chunks.length > MAX_CHUNKS) throw new Error("verification_chunk_limit");
+  const byChunk = new Map(embeddings.map((item) => [item.chunk_id, item]));
+  const complete = chunks.every((chunk) => {
+    const item = byChunk.get(chunk.id);
+    return item && item.provider === "google" &&
+      ["gemini-embedding-2", "gemini-embedding-001"].includes(item.model_id) &&
+      item.dimensions === 768 && item.input_format_version === "nodus-embedding-v1";
+  });
+  const status = job.checkpoint?.keyword_only || !complete ? "ready_keyword_only" : "ready";
   await patchDocument(env, job.target_id, job.owner_id, { status, status_detail: null });
 }
 async function processOne(env) {
