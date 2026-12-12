@@ -1,0 +1,23 @@
+name = "nodus-ai-api"
+main = "src/index.mjs"
+compatibility_date = "2026-12-13"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+WORKER_LEASE_SECONDS = "300"
+MAX_UPLOAD_BYTES = "26214400"
+MAX_EXTRACTED_CHARS = "5000000"
+
+[observability]
+enabled = true
+head_sampling_rate = 0.1
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+persist = true
+head_sampling_rate = 0.1
