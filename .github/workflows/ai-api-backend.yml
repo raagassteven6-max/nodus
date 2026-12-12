@@ -7,6 +7,7 @@ on:
       - "model_route/**"
       - "007_owner_scoped_vector_retrieval.sql"
       - "008_ai_api_job_fenced_writes.sql"
+      - "009_ai_api_embedding_batch_write.sql"
       - ".github/workflows/ai-api-backend.yml"
   push:
     branches:
