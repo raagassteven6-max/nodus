@@ -32,3 +32,7 @@ export function normalizeClaimedJob(value) {
   }
   return row;
 }
+
+export function exceedsTaskLimit(taskCount, limit) {
+  return taskCount > limit;
+}
