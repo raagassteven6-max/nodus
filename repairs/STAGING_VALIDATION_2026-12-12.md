@@ -252,3 +252,94 @@ The repository contains repairs/INDEPENDENT_FOLLOWUP_REVIEW_2026-12-12.md, which
 **Merge-readiness remains HOLD.** The exact-100 boundary defect is fixed and CI is green, but Worker failure/retry/lease-recovery and real Auth-issued JWT tests remain open. The actual Claude review is also required for the requested comparison.
 
 No primary Supabase Nodus or Postloom project was accessed or modified. No production deployment or merge occurred. PR #1 remains open, draft, and unmerged.
+
+
+## Final adversarial validation update — 2026-12-12
+
+This section supersedes the earlier follow-up table above. The user elected to proceed without waiting for Claude because of rate limits. No Claude review is claimed; an independent code review and the following staging tests were performed instead.
+
+### Worker failure, retry, and successful resumption — PASS
+
+The deployed staging Worker was invoked through a temporary, random-path-only fetch shim that called the exact `processOne(env)` function used by its scheduled handler.
+
+- A Forget job with one assistant answer still in `processing` was claimed.
+- Evaluation correctly deferred the answer; the Worker returned the expected retryable failure and the job entered `retryable_failure` with its lease released.
+- After the synthetic answer was marked completed and the task was made eligible, the next invocation resumed and completed Forget.
+- The job reached `completed`, Storage purge was checkpointed, and the document row was removed.
+
+### Expired-lease reclaim — PASS
+
+A separate job was seeded in `processing` with an expired lease and stale claim token. The Worker reclaimed it with a fresh claim, processed the Forget job, recorded Storage purge, and completed it. The original stale lease did not retain ownership.
+
+### Permanent-failure handling — PASS
+
+A deliberately malformed pending review task was used to exercise the Worker's non-retryable path. The job entered `permanent_failure`; the document remained present. The Worker did not purge or finalize it.
+
+### 100/101 task boundary — PASS, with bounded continuation
+
+A real deployed Worker run exposed Cloudflare's Free-plan external-subrequest ceiling. Processing 100 tasks in one invocation exceeded that ceiling, so the original single-invocation interpretation of the 100-task limit was not operationally safe.
+
+The implementation now:
+- Retains a **100 pending-task per-document ceiling** and queries 101 rows to detect overflow.
+- Processes at most **15 tasks per Worker invocation**, leaving headroom for lease, evaluation, checkpoint, and finalization calls.
+- If pending tasks remain, records a retryable continuation with immediate eligibility. It does not delete Storage or finalize the document until every pending task is complete.
+- Treats 101 or more pending tasks as a permanent fail-closed condition.
+- Uses the existing `begin_forget()` maximum of 20 attempts; a 100-task workload completed in seven invocations.
+
+Staging evidence:
+- Exactly 100 tasks: **100 completed**, job completed after seven Worker invocations, Storage purge checkpoint present, document removed.
+- 101 tasks: job entered `permanent_failure` before processing any task; all 101 remained pending and the document remained present.
+- The continuation-specific `fail_job()` SQL behavior was also verified on the disposable Neon branch: the continuation error sets `next_retry_at` immediately and releases the lease.
+
+Migration `005_worker_batch_continuation.sql` applies the immediate-continuation behavior. The Worker README documents the 15-task slice and 100-task total cap.
+
+### Real Supabase Auth JWT isolation — PASS
+
+Two synthetic users were created through the staging Auth Admin API. Supabase Auth's password-grant endpoint issued two real access JWTs; the test did not fabricate JWTs or rely on SQL claim simulation.
+
+| Adversarial check | Result |
+|---|---|
+| Owner A reads their document | PASS |
+| Owner B cannot read Owner A's document | PASS |
+| Owner A reads their workspace | PASS |
+| Owner B cannot read Owner A's workspace | PASS |
+| Owner B inserts a document claiming Owner A | Rejected, HTTP 403 |
+| Owner B updates Owner A's document | Zero rows affected |
+| Owner B deletes Owner A's workspace | Zero rows affected |
+
+The test document and workspace were removed. Two synthetic Auth user records remain in staging; the available account-safety controls blocked the Auth-user deletion action. They have no remaining documents, workspaces, jobs, Storage objects, or active sessions retained by the test harness. The temporary Auth test function was redeployed as a 410 response with JWT verification enabled.
+
+### Worker CI — PASS
+
+The latest workflow run bundles the TypeScript Worker entrypoint with esbuild before running the Node tests.
+
+- Workflow run: [#48993870799](https://github.com/raagassteven6-max/nodus/actions/runs/48993870799)
+- Result: **10 tests passed, 0 failed**.
+- The Worker entrypoint bundle step succeeded.
+- This CI job is still a Worker build/unit-test check, not a full Supabase integration pipeline.
+
+### Advisors and remaining configuration notices
+
+The latest staging advisor run completed all security, performance, and health checks. It reported:
+- Two expected SECURITY DEFINER warnings for `review_keep_answer` and `review_remove_answer`; both contain explicit `auth.uid()` ownership checks and are intentional owner-review actions.
+- Two RLS-enabled/no-policy notices for backend-only `chunk_embeddings` and `message_context`.
+- Five unused-index notices in the otherwise empty staging workload.
+- One Auth configuration warning: leaked-password protection is disabled. This is a project Auth setting, not a code defect; enable it before production launch.
+
+No critical advisor finding was returned.
+
+### Test-harness cleanup and deployment state
+
+- Temporary Worker fetch handler removed; deployed Worker is scheduled-only.
+- workers.dev disabled.
+- Temporary Cron schedule removed; live schedule list verified empty. The repository's `wrangler.toml` retains the intended every-minute Cron trigger for deployment.
+- The earlier successful scheduled no-job/no-op invocation remains evidence for the scheduled handler. A second post-batching Cron attempt did not produce a new scheduled event within its observation window, so it is not counted as new evidence.
+- Temporary `pg_net` extension removed and verified absent.
+- Worker fixture rows, documents, messages, conversations, tasks, and jobs cleaned; zero matching fixture rows remain.
+- The two synthetic Auth users noted above are the only known staging test residue.
+
+### Independent review and readiness
+
+Claude was intentionally skipped at the user's direction; no Claude comparison is claimed. Independent review covered the lease-fenced SQL functions, review-removal descendant propagation, Worker task continuation, retry classification, storage path validation, and owner-scoped review functions. The adversarial staging tests above exercised the highest-risk paths.
+
+**Decision: READY FOR USER REVIEW.** The previously open Worker failure/retry, lease recovery, real Auth JWT isolation, and 100/101 task-boundary gates are now closed with observed evidence. PR #1 remains draft, open, and unmerged until the user explicitly approves merge and shipping. No production deployment occurred. Primary Supabase Nodus and Postloom remain untouched.
