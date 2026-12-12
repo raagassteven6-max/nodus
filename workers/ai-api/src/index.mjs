@@ -268,20 +268,17 @@ async function stageExtract(env, job) {
   await renewJobLease(env, job, "extract:storage-write");
   await storageUploadText(env, extractedKey, extracted.text);
   await renewJobLease(env, job, "extract:document-contents");
-  await rest(env, "/rest/v1/document_contents?on_conflict=document_id", {
-    method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
-    body: {
+  await fencedJobRpc(env, job, "write_document_contents_for_job", {
+    p_row: {
       document_id: doc.id, owner_id: job.owner_id, text_object_key: extractedKey,
       structure: extracted.structure ?? {}, content_sha256: await sha256(new TextEncoder().encode(extracted.text)),
       warnings: [], parser_name: extracted.parser, parser_version: extracted.version,
     },
   });
   await renewJobLease(env, job, "extract:document-status");
-  await patchDocument(env, doc.id, job.owner_id, {
-    status: "indexing", parser_name: extracted.parser, parser_version: extracted.version, status_detail: null,
-  });
+  await setDocumentStatusFromJob(env, job, "indexing", null, extracted.parser, extracted.version);
   await renewJobLease(env, job, "extract:enqueue-chunk");
-  await enqueue(env, job.owner_id, doc.id, "chunk", `nodus:${doc.id}:chunk:v1`);
+  await enqueueJobFromJob(env, job, "chunk", `nodus:${doc.id}:chunk:v1`);
 }
 async function stageChunk(env, job) {
   const text = await getExtractedText(env, job.owner_id, job.target_id);
@@ -290,13 +287,10 @@ async function stageChunk(env, job) {
     const batch = chunks.slice(i, i + 50);
     for (const item of batch) item.content_sha256 = await sha256(new TextEncoder().encode(item.content));
     await renewJobLease(env, job, `chunk:batch:${i}`);
-    await rest(env, "/rest/v1/chunks?on_conflict=document_id%2Cordinal", {
-      method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
-      body: batch,
-    });
+    await fencedJobRpc(env, job, "write_chunks_for_job", { p_rows: batch });
   }
   await renewJobLease(env, job, "chunk:enqueue-embed");
-  await enqueue(env, job.owner_id, job.target_id, "embed", `nodus:${job.target_id}:embed:0`, { offset: 0 });
+  await enqueueJobFromJob(env, job, "embed", `nodus:${job.target_id}:embed:0`, { offset: 0 });
 }
 async function stageEmbed(env, job) {
   const offset = Number(job.checkpoint?.offset ?? 0);
@@ -308,7 +302,7 @@ async function stageEmbed(env, job) {
   const batch = rows(await rest(env, `/rest/v1/chunks?${q}`));
   if (!batch.length) {
     await renewJobLease(env, job, "embed:enqueue-verify");
-    await enqueue(env, job.owner_id, job.target_id, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: false });
+    await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: false });
     return;
   }
   for (const chunk of batch) {
@@ -316,13 +310,12 @@ async function stageEmbed(env, job) {
     const result = await embed(env, chunk.content, { timeoutMs: 15000 });
     if (result.unavailable) {
       await renewJobLease(env, job, "embed:provider-unavailable");
-      await enqueue(env, job.owner_id, job.target_id, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: true, reason: "google_embeddings_unavailable" });
+      await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: true, reason: "google_embeddings_unavailable" });
       return;
     }
     await renewJobLease(env, job, `embed:chunk:${chunk.id}`);
-    await rest(env, "/rest/v1/chunk_embeddings?on_conflict=chunk_id%2Cmodel_id", {
-      method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
-      body: {
+    await fencedJobRpc(env, job, "write_embedding_for_job", {
+      p_row: {
         chunk_id: chunk.id, document_id: job.target_id, owner_id: job.owner_id,
         model_id: result.model, provider: result.provider, dimensions: result.dimensions,
         input_format_version: "nodus-embedding-v1",
@@ -333,10 +326,10 @@ async function stageEmbed(env, job) {
   if (batch.length === EMBED_BATCH) {
     const next = offset + batch.length;
     await renewJobLease(env, job, `embed:enqueue:${next}`, { offset: next });
-    await enqueue(env, job.owner_id, job.target_id, "embed", `nodus:${job.target_id}:embed:${next}`, { offset: next });
+    await enqueueJobFromJob(env, job, "embed", `nodus:${job.target_id}:embed:${next}`, { offset: next });
   } else {
     await renewJobLease(env, job, "embed:enqueue-verify");
-    await enqueue(env, job.owner_id, job.target_id, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: false });
+    await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: false });
   }
 }
 async function stageVerify(env, job) {
@@ -373,7 +366,7 @@ async function stageVerify(env, job) {
   const complete = chunks.every((chunk) => validChunks.has(chunk.id));
   const status = job.checkpoint?.keyword_only || !complete ? "ready_keyword_only" : "ready";
   await renewJobLease(env, job, "verify:document-status");
-  await patchDocument(env, job.target_id, job.owner_id, { status, status_detail: null });
+  await setDocumentStatusFromJob(env, job, status);
 }
 async function renewJobLease(env, job, stage, checkpoint = job.checkpoint ?? {}) {
   const renewed = await rpc(env, "checkpoint_job", {
@@ -383,6 +376,21 @@ async function renewJobLease(env, job, stage, checkpoint = job.checkpoint ?? {})
   if (renewed !== true) throw new RetryableError("job_lease_lost");
 }
 
+async function fencedJobRpc(env, job, name, args) {
+  const result = await rpc(env, name, { p_job: job.id, p_token: job.claim_token, ...args });
+  if (result !== true) throw new RetryableError("job_lease_lost");
+  return true;
+}
+async function enqueueJobFromJob(env, job, type, idempotencyKey, checkpoint = {}) {
+  return fencedJobRpc(env, job, "enqueue_job_for_job", {
+    p_type: type, p_idempotency_key: idempotencyKey, p_checkpoint: checkpoint,
+  });
+}
+async function setDocumentStatusFromJob(env, job, status, detail = null, parserName = null, parserVersion = null) {
+  return fencedJobRpc(env, job, "set_document_status_for_job", {
+    p_status: status, p_detail: detail, p_parser_name: parserName, p_parser_version: parserVersion,
+  });
+}
 async function processOne(env) {
   const claimed = await rpc(env, "claim_job", {
     p_worker: `nodus-ai-api:${crypto.randomUUID()}`,
@@ -408,8 +416,7 @@ async function processOne(env) {
       !/^storage_(download|upload|read)_(408|429|5\d\d)$/.test(code);
     if (permanent) {
       try {
-        await renewJobLease(env, job, `${job.job_type}:terminal-failure`);
-        await patchDocument(env, job.target_id, job.owner_id, { status: "failed", status_detail: code.slice(0, 120) });
+        await setDocumentStatusFromJob(env, job, "failed", code.slice(0, 120));
       } catch { /* a stale worker must not write terminal document state */ }
     }
     await rpc(env, "fail_job", {
