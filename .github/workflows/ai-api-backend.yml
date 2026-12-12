@@ -66,7 +66,6 @@ jobs:
       SUPABASE_ANON_KEY_SECRET: "sb_publishable_NyESOaxGSeSC9TqIOtETFw_TcFx8ieo"
       SUPABASE_SERVICE_ROLE_KEY_SECRET: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       GEMINI_API_KEY_SECRET: ${{ secrets.GEMINI_API_KEY }}
-      GROQ_API_KEY_SECRET: ${{ secrets.GROQ_API_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -86,7 +85,6 @@ jobs:
           put_secret SUPABASE_ANON_KEY "$SUPABASE_ANON_KEY_SECRET"
           put_secret SUPABASE_SERVICE_ROLE_KEY "$SUPABASE_SERVICE_ROLE_KEY_SECRET"
           put_secret GEMINI_API_KEY "$GEMINI_API_KEY_SECRET"
-          put_secret GROQ_API_KEY "$GROQ_API_KEY_SECRET"
       - name: Report missing deployment credentials (presence only; never print values)
         if: ${{ env.CF_API_TOKEN == '' || env.SUPABASE_SERVICE_ROLE_KEY_SECRET == '' || env.GEMINI_API_KEY_SECRET == '' }}
         run: |
