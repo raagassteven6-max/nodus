@@ -283,3 +283,110 @@ test("verifies embedding coverage across paginated result sets beyond the PostgR
     assert.equal(calls.some((c) => c.path.endsWith("/rpc/set_document_status_for_job")), true);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("marks a user message failed when all private-data providers fail", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const conversationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const messageId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ path: parsed.pathname, method: init.method ?? "GET", body: init.body });
+    if (parsed.pathname.endsWith("/auth/v1/user")) return Response.json({ id: userId });
+    if (parsed.pathname.endsWith("/rest/v1/conversations")) {
+      return Response.json([{ id: conversationId, workspace_id: null }]);
+    }
+    if (parsed.pathname.endsWith("/rest/v1/messages") && (init.method ?? "GET") === "GET") {
+      return Response.json([]);
+    }
+    if (parsed.pathname.endsWith("/rest/v1/messages") && init.method === "POST") {
+      return Response.json([{ id: messageId, content: "test question", status: "processing" }]);
+    }
+    if (parsed.pathname.endsWith("/rpc/search_chunks_keyword")) return Response.json([]);
+    if (parsed.pathname.endsWith("/rest/v1/messages") && init.method === "PATCH") return Response.json([]);
+    throw new Error(`unexpected_route_${parsed.pathname}`);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId, message: "test question", scope: "vault",
+        idempotencyKey: "provider-failure-test-001",
+      }),
+    }), env);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "ai_provider_unavailable" });
+    const failurePatches = calls.filter((c) => c.method === "PATCH" && c.path.endsWith("/rest/v1/messages"));
+    assert.ok(failurePatches.some((c) => JSON.parse(c.body).status === "failed"));
+  } finally { globalThis.fetch = original; }
+});
+
+test("persists retrieved sources separately from sources actually cited", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const conversationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const userMessageId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const answerId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const sources = [
+    { chunk_id: "chunk-1", document_id: "doc-1", page_start: 1, page_end: 1, heading_path: "Intro", content: "Evidence one" },
+    { chunk_id: "chunk-2", document_id: "doc-2", page_start: 2, page_end: 2, heading_path: "Details", content: "Evidence two" },
+  ];
+  let sourceInsert;
+  let assistantInsert;
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    const path = parsed.pathname;
+    calls.push({ path, method: init.method ?? "GET", body: init.body });
+    if (path.endsWith("/auth/v1/user")) return Response.json({ id: userId });
+    if (path.endsWith("/rest/v1/conversations")) {
+      if (init.method === "PATCH") return Response.json([{ id: conversationId }]);
+      return Response.json([{ id: conversationId, workspace_id: null }]);
+    }
+    if (path.endsWith("/rest/v1/messages")) {
+      if ((init.method ?? "GET") === "GET") return Response.json([]);
+      if (init.method === "POST") {
+        const body = JSON.parse(init.body);
+        if (body.role === "user") return Response.json([{ id: userMessageId, ...body }]);
+        assistantInsert = body;
+        return Response.json([{ id: answerId, ...body }]);
+      }
+      if (init.method === "PATCH") {
+        if (parsed.searchParams.get("id") === `eq.${answerId}`) return Response.json([{ id: answerId, status: "completed" }]);
+        return Response.json([{ id: userMessageId, status: "completed" }]);
+      }
+    }
+    if (path.endsWith("/rpc/search_chunks_vector")) return Response.json(sources);
+    if (path.endsWith("/rpc/search_chunks_keyword")) return Response.json([]);
+    if (path.endsWith("/rpc/record_message_context")) return Response.json(true);
+    if (path.includes("/models/gemini-embedding-2:embedContent")) {
+      return Response.json({ embedding: { values: Array(768).fill(0.1) } });
+    }
+    if (path.includes("/models/gemini-3.8-flash:generateContent")) {
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Evidence supports this. [1]" }] } }] });
+    }
+    if (path.endsWith("/rest/v1/message_sources") && init.method === "POST") {
+      sourceInsert = JSON.parse(init.body);
+      return Response.json([]);
+    }
+    throw new Error(`unexpected_route_${path}`);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId, message: "Which source supports this?", scope: "vault",
+        idempotencyKey: "citation-lineage-test-001",
+      }),
+    }), { ...env, GEMINI_API_KEY: "test-key" });
+    assert.equal(response.status, 200);
+    assert.deepEqual(sourceInsert.map((row) => row.cited), [true, false]);
+    assert.deepEqual(sourceInsert.map((row) => row.citation_order), [1, null]);
+    assert.equal(assistantInsert.status, "processing");
+    assert.ok(calls.some((c) => c.method === "PATCH" && c.path.endsWith("/rest/v1/messages")));
+  } finally { globalThis.fetch = original; }
+});
