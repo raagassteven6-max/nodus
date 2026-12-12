@@ -82,7 +82,17 @@ jobs:
           put_secret SUPABASE_SERVICE_ROLE_KEY "$SUPABASE_SERVICE_ROLE_KEY_SECRET"
           put_secret GEMINI_API_KEY "$GEMINI_API_KEY_SECRET"
           put_secret GROQ_API_KEY "$GROQ_API_KEY_SECRET"
-      - name: Report missing deployment credentials
+      - name: Report missing deployment credentials (presence only; never print values)
         if: ${{ env.CF_API_TOKEN == '' || env.SUPABASE_URL_SECRET == '' || env.SUPABASE_ANON_KEY_SECRET == '' || env.SUPABASE_SERVICE_ROLE_KEY_SECRET == '' || env.GEMINI_API_KEY_SECRET == '' }}
         run: |
-          echo "Staging deploy skipped: configure Cloudflare API token and Supabase URL/anon/service-role plus Gemini API key in the nodus-staging GitHub environment."
+          report_presence() {
+            name="$1"
+            value="$2"
+            if [ -n "$value" ]; then echo "$name=present"; else echo "$name=MISSING"; fi
+          }
+          report_presence CLOUDFLARE_API_TOKEN "$CF_API_TOKEN"
+          report_presence SUPABASE_URL "$SUPABASE_URL_SECRET"
+          report_presence SUPABASE_ANON_KEY "$SUPABASE_ANON_KEY_SECRET"
+          report_presence SUPABASE_SERVICE_ROLE_KEY "$SUPABASE_SERVICE_ROLE_KEY_SECRET"
+          report_presence GEMINI_API_KEY "$GEMINI_API_KEY_SECRET"
+          echo "Staging deploy skipped. Configure only the missing values in the nodus-staging GitHub environment; secret values are never printed."
