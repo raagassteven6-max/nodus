@@ -127,3 +127,15 @@ The function checks tombstone state, pending redaction tasks, and recorded Stora
 ## Reviewer challenge
 
 If any finding is incorrect, provide the exact function/constraint/trigger and a reproducible test demonstrating why the current behavior is safe. Do not dismiss a finding solely because the current happy-path suite passes.
+
+## Implementation status on the review branch
+
+A first, deliberately narrow remediation pass has been applied on branch `codex/forget-hardening-2026-12-12`:
+
+- **F-01 partial implementation:** `checkpoint_job`, `complete_job`, `fail_job`, and `mark_storage_purged` now lock the job row first and compare lease expiry against `clock_timestamp()` after acquiring the lock. The two-session lock-wait regression test has **not** yet been implemented or run. `finish_forget()` remains unfenced pending the F-05 decision.
+- **F-03 implemented in migration:** the Storage preflight now fails on any pre-existing policy on `storage.objects` instead of allowing a broad `vault_\%` prefix. This is intentionally fail-closed and retains the clean-project assumption.
+- **F-04 implemented in migration:** `record_message_context()` now checks the target message role itself, including for an empty list. Three regression assertions were added to the repair test bundle.
+- **F-02 not implemented:** descendant propagation after a user removes a review-pending answer requires a tombstone-independent, idempotent propagation design. It must not be approximated by a superficial recursive update.
+- **F-05 not implemented:** finalizer lease-fencing remains open pending the explicit contract and caller/test update.
+
+**Validation limitation:** No local PostgreSQL server/client or Docker runtime was available in this editing environment. The modified SQL has been inspected statically, but the SQL suites and concurrency tests have not been executed. Do not treat this branch as validated or deployable. The test bundles have not yet been regenerated from the changed root migrations; the added F-04 assertions are present in the repair bundle, but a clean regeneration/synchronization pass is still required before relying on the bundles.
