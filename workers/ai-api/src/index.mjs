@@ -443,7 +443,10 @@ async function handleChat(request, env, user) {
   const cq = new URLSearchParams({ select: "id,workspace_id", id: `eq.${conversationId}`, owner_id: `eq.${user.id}`, limit: "1" });
   const conversation = rows(await rest(env, `/rest/v1/conversations?${cq}`))[0];
   if (!conversation) throw new HttpError(404, "conversation_not_found");
-  if (workspaceId && conversation.workspace_id && conversation.workspace_id !== workspaceId) throw new HttpError(403, "workspace_mismatch");
+  if (workspaceId !== null && conversation.workspace_id !== workspaceId) throw new HttpError(403, "workspace_mismatch");
+  if (["workspace", "workspace_plus_vault"].includes(scope) && conversation.workspace_id !== workspaceId) {
+    throw new HttpError(403, "workspace_mismatch");
+  }
 
   const existingQ = new URLSearchParams({
     select: "id,status,content", conversation_id: `eq.${conversationId}`,
