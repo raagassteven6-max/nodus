@@ -390,3 +390,37 @@ test("persists retrieved sources separately from sources actually cited", async 
     assert.ok(calls.some((c) => c.method === "PATCH" && c.path.endsWith("/rest/v1/messages")));
   } finally { globalThis.fetch = original; }
 });
+
+
+test("drains a bounded batch of independent queue jobs per scheduled tick", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  let claimed = 0;
+  globalThis.fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path.endsWith("/rpc/claim_job")) {
+      claimed += 1;
+      if (claimed > 4) return Response.json(null);
+      return Response.json({
+        id: `dddddddd-dddd-4ddd-8ddd-${String(claimed).padStart(12, "0")}`,
+        claim_token: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        job_type: "verify",
+        target_id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        owner_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        checkpoint: {},
+      });
+    }
+    if (path.endsWith("/rpc/checkpoint_job")) return Response.json(false);
+    if (path.endsWith("/rpc/fail_job")) return Response.json(false);
+    throw new Error("a stale claim must stop before any stage write");
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, env, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    assert.equal(claimed, 4);
+    assert.equal(calls.filter((path) => path.endsWith("/rpc/checkpoint_job")).length, 4);
+    assert.equal(calls.some((path) => /documents|chunks|chunk_embeddings|document_contents|storage/.test(path)), false);
+  } finally { globalThis.fetch = original; }
+});
