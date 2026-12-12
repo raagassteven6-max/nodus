@@ -494,25 +494,35 @@ async function handleChat(request, env, user) {
     });
     const answer = rows(await rest(env, `/rest/v1/messages?${answerQ}`))[0];
     if (answer?.status === "completed") return json({ conversationId, userMessageId: userMessage.id, ...answer, replay: true });
-    if (userMessage.status === "processing") throw new HttpError(409, "message_in_progress");
     if (userMessage.content !== prompt) throw new HttpError(409, "idempotency_key_conflict");
+    if (userMessage.status === "processing") throw new HttpError(409, "message_in_progress");
     const claimed = rows(await rest(env, `/rest/v1/messages?id=eq.${userMessage.id}&owner_id=eq.${user.id}&status=in.(pending,failed)`, {
       method: "PATCH", prefer: "return=representation", body: { status: "processing", error: null },
     }))[0];
     if (!claimed) throw new HttpError(409, "message_in_progress");
     userMessage = claimed;
   } else {
-    userMessage = rows(await rest(env, "/rest/v1/messages", {
-      method: "POST", prefer: "return=representation",
+    userMessage = rows(await rest(env, "/rest/v1/messages?on_conflict=conversation_id%2Cidempotency_key", {
+      method: "POST", prefer: "resolution=ignore-duplicates,return=representation",
       body: {
         owner_id: user.id, conversation_id: conversationId, role: "user", content: prompt,
         status: "processing", retrieval_scope: scope, task_class: "document_qa",
         idempotency_key: idempotencyKey,
       },
     }))[0];
-    if (!userMessage?.id) throw new HttpError(409, "message_idempotency_conflict");
+    if (!userMessage?.id) {
+      userMessage = rows(await rest(env, `/rest/v1/messages?${existingQ}`))[0];
+      if (!userMessage || userMessage.content !== prompt) throw new HttpError(409, "idempotency_key_conflict");
+      if (userMessage.status === "processing") throw new HttpError(409, "message_in_progress");
+      const claimed = rows(await rest(env, `/rest/v1/messages?id=eq.${userMessage.id}&owner_id=eq.${user.id}&status=in.(pending,failed)`, {
+        method: "PATCH", prefer: "return=representation", body: { status: "processing", error: null },
+      }))[0];
+      if (!claimed) throw new HttpError(409, "message_in_progress");
+      userMessage = claimed;
+    }
   }
 
+  try {
   const historyQ = new URLSearchParams({
     select: "id,role,content", conversation_id: `eq.${conversationId}`, owner_id: `eq.${user.id}`,
     status: "eq.completed", redacted_at: "is.null", order: "created_at.desc", limit: "20",
@@ -581,6 +591,13 @@ async function handleChat(request, env, user) {
       pageStart: s.page_start, pageEnd: s.page_end, headingPath: s.heading_path,
     })),
   });
+  } catch (error) {
+    await rest(env, `/rest/v1/messages?id=eq.${userMessage.id}&owner_id=eq.${user.id}&status=eq.processing`, {
+      method: "PATCH", prefer: "return=minimal",
+      body: { status: "failed", error: error instanceof HttpError ? error.code : "processing_failed" },
+    }).catch(() => {});
+    throw error;
+  }
 }
 async function handle(request, env) {
   const headers = originHeaders(request, env);
