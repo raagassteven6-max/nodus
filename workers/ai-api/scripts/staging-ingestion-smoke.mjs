@@ -10,39 +10,31 @@ for (const [name, value] of Object.entries({ SUPABASE_URL: base, SUPABASE_ANON_K
 const adminHeaders = { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }), "content-type": "application/json" };
 const publicHeaders = { apikey: anon, "content-type": "application/json" };
 const tag = randomUUID();
-const email = `nodus-staging-${process.env.GITHUB_RUN_ID ?? Date.now()}-${tag.slice(0, 8)}@example.com`;
+const email = `nodus-staging-real-doc-${process.env.GITHUB_RUN_ID ?? Date.now()}-${tag.slice(0, 8)}@example.com`;
 const password = `Nodus-Staging-${randomUUID()}-Aa9!`;
 const documentId = randomUUID();
-const filename = "nodus-live-ingestion-smoke.txt";
-const content = [
-  "NODUS STAGING SYNTHETIC INGESTION FIXTURE",
-  "",
-  "Project: Nodus staging backend validation.",
-  "The fictional Atlas Lantern initiative has a quarterly reserve of 731,204 credits.",
-  "Its internal verification phrase is cobalt-orchid-731204.",
-  "The project owner is the synthetic test account, not a real person.",
-  "",
-  "This document exists only to exercise upload, extraction, chunking, embedding, retrieval, and citation."
-].join("\n");
-const bytes = Buffer.from(content, "utf8");
-const sha256 = createHash("sha256").update(bytes).digest("hex");
-const originalKey = null;
+const filename = "slayer_arts_worldbuilding_chat.docx";
+const sourceKey = filename; // User-uploaded private Vault object; never delete or modify this source.
+const mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 let userId = null;
 let accessToken = null;
 let uploadedKey = null;
 let extractedKey = null;
+let conversationId = null;
 let failed = null;
+let result = null;
 
 async function request(url, init, expected = [200]) {
   const response = await fetch(url, init);
-  const text = await response.text();
+  const bytes = new Uint8Array(await response.arrayBuffer());
   let body = null;
+  const text = new TextDecoder().decode(bytes);
   try { body = text ? JSON.parse(text) : null; } catch { body = text; }
   if (!expected.includes(response.status)) {
-    const detail = typeof body === "object" && body ? JSON.stringify({ error: body.error, msg: body.msg, code: body.code }) : "";
+    const detail = typeof body === "object" && body ? JSON.stringify({ error: body.error, msg: body.msg, code: body.code }) : String(body ?? "");
     throw new Error(`http_${response.status}_${detail.slice(0, 300)}`);
   }
-  return { response, body };
+  return { response, body, bytes };
 }
 async function rest(path, init = {}, expected = [200]) {
   return request(`${base}/rest/v1/${path}`, {
@@ -50,17 +42,36 @@ async function rest(path, init = {}, expected = [200]) {
     headers: { ...adminHeaders, ...(init.headers ?? {}) },
   }, expected);
 }
-async function storage(method, key) {
+async function storageGet(key) {
   const path = key.split("/").map(encodeURIComponent).join("/");
   return request(`${base}/storage/v1/object/vault/${path}`, {
-    method,
-    headers: { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }), "content-type": "application/json" },
-  }, method === "DELETE" ? [200, 204, 404] : [200]);
+    headers: { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }) },
+  }, [200]);
+}
+async function storageUpload(key, bytes) {
+  const path = key.split("/").map(encodeURIComponent).join("/");
+  return request(`${base}/storage/v1/object/vault/${path}`, {
+    method: "POST",
+    headers: { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }), "content-type": mimeType, "x-upsert": "true" },
+    body: bytes,
+  }, [200]);
+}
+async function storageDelete(key) {
+  return request(`${base}/storage/v1/object/vault`, {
+    method: "DELETE",
+    headers: { ...adminHeaders },
+    body: JSON.stringify({ prefixes: [key] }),
+  }, [200, 204]);
 }
 try {
+  const source = await storageGet(sourceKey);
+  const bytes = source.bytes;
+  if (bytes.byteLength < 1000 || bytes.byteLength > 25 * 1024 * 1024) throw new Error("source_docx_size_invalid");
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+
   const created = await request(`${base}/auth/v1/admin/users`, {
     method: "POST", headers: adminHeaders,
-    body: JSON.stringify({ email, password, email_confirm: true, user_metadata: { nodus_staging_test: true } }),
+    body: JSON.stringify({ email, password, email_confirm: true, user_metadata: { nodus_staging_test: true, source: "user_uploaded_docx" } }),
   }, [200, 201]);
   userId = created.body?.id;
   if (!userId) throw new Error("auth_admin_create_missing_user_id");
@@ -72,18 +83,14 @@ try {
   accessToken = signed.body?.access_token;
   if (!accessToken) throw new Error("auth_password_signin_missing_access_token");
 
-  uploadedKey = `${userId}/original/${documentId}.txt`;
-  await request(`${base}/storage/v1/object/vault/${uploadedKey.split("/").map(encodeURIComponent).join("/")}`, {
-    method: "POST",
-    headers: { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }), "content-type": "text/plain; charset=utf-8", "x-upsert": "true" },
-    body: bytes,
-  }, [200]);
+  uploadedKey = `${userId}/original/${documentId}.docx`;
+  await storageUpload(uploadedKey, bytes);
 
   await rest("documents", {
     method: "POST", headers: { Prefer: "return=representation" },
     body: JSON.stringify({
-      id: documentId, owner_id: userId, title: "Nodus staging synthetic ingestion fixture",
-      original_filename: filename, mime_type: "text/plain", file_size: bytes.length,
+      id: documentId, owner_id: userId, title: "Slayer Arts & Character Development",
+      original_filename: filename, mime_type: mimeType, file_size: bytes.byteLength,
       storage_object_key: uploadedKey, sha256, status: "uploaded",
     }),
   }, [201]);
@@ -93,89 +100,92 @@ try {
     headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
     body: JSON.stringify({ documentId }),
   }, [202]);
-  if (ingest.body?.status !== "queued") throw new Error("ingestion_not_queued");
+  if (ingest.body?.status !== "queued") throw new Error("actual_docx_ingestion_not_queued");
 
   let finalDoc = null;
-  const deadline = Date.now() + 6 * 60 * 1000;
+  const deadline = Date.now() + 8 * 60 * 1000;
   while (Date.now() < deadline) {
     const q = new URLSearchParams({ select: "id,status,status_detail,parser_name,parser_version", id: `eq.${documentId}`, owner_id: `eq.${userId}`, limit: "1" });
     const got = await rest(`documents?${q}`);
     finalDoc = got.body?.[0] ?? null;
     if (finalDoc?.status === "ready" || finalDoc?.status === "ready_keyword_only") break;
-    if (finalDoc?.status === "failed") throw new Error(`ingestion_failed_${String(finalDoc.status_detail ?? "unknown").slice(0, 100)}`);
+    if (finalDoc?.status === "failed") throw new Error(`actual_docx_ingestion_failed_${String(finalDoc.status_detail ?? "unknown").slice(0, 100)}`);
     await new Promise(resolve => setTimeout(resolve, 5000));
   }
   if (!finalDoc || !["ready", "ready_keyword_only"].includes(finalDoc.status)) {
-    throw new Error(`ingestion_timeout_status_${finalDoc?.status ?? "missing"}`);
+    throw new Error(`actual_docx_ingestion_timeout_${finalDoc?.status ?? "missing"}`);
   }
 
   const contentsQ = new URLSearchParams({ select: "text_object_key,parser_name,parser_version", document_id: `eq.${documentId}`, owner_id: `eq.${userId}`, limit: "1" });
   const extracted = await rest(`document_contents?${contentsQ}`);
   extractedKey = extracted.body?.[0]?.text_object_key ?? null;
-  if (!extractedKey) throw new Error("extracted_text_pointer_missing");
+  if (!extractedKey) throw new Error("actual_docx_extracted_text_pointer_missing");
 
   const chunksQ = new URLSearchParams({ select: "id,content", document_id: `eq.${documentId}`, owner_id: `eq.${userId}`, order: "ordinal.asc" });
   const chunks = await rest(`chunks?${chunksQ}`);
-  if (!Array.isArray(chunks.body) || chunks.body.length < 1) throw new Error("no_chunks_created");
-  if (!chunks.body.some(row => row.content.includes("cobalt-orchid-731204"))) throw new Error("fixture_fact_missing_from_chunks");
+  if (!Array.isArray(chunks.body) || chunks.body.length < 1) throw new Error("actual_docx_no_chunks_created");
+  const allText = chunks.body.map(row => row.content).join("\\n").toLowerCase();
+  if (!allText.includes("ambient mana") || !allText.includes("slayer arts") || !allText.includes("pdmb")) {
+    throw new Error("actual_docx_expected_content_missing_from_chunks");
+  }
 
   const embeddingsQ = new URLSearchParams({ select: "chunk_id,model_id,provider,dimensions", document_id: `eq.${documentId}`, owner_id: `eq.${userId}` });
   const embeddings = await rest(`chunk_embeddings?${embeddingsQ}`);
   const embeddedIds = new Set((embeddings.body ?? []).filter(e => e.provider === "google" && e.dimensions === 768).map(e => e.chunk_id));
   const embeddedCount = chunks.body.filter(c => embeddedIds.has(c.id)).length;
+  if (finalDoc.status === "ready" && embeddedCount !== chunks.body.length) throw new Error("actual_docx_embedding_coverage_incomplete");
 
   const conversation = await request(`${worker}/v1/conversations`, {
     method: "POST", headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
-    body: JSON.stringify({ workspaceId: null, title: "Staging ingestion smoke test" }),
+    body: JSON.stringify({ workspaceId: null, title: "Actual DOCX ingestion validation" }),
   }, [200, 201]);
-  const conversationId = conversation.body?.conversationId;
-  if (!conversationId) throw new Error("conversation_create_failed");
+  conversationId = conversation.body?.conversationId;
+  if (!conversationId) throw new Error("actual_docx_conversation_create_failed");
 
   const chat = await request(`${worker}/v1/chat`, {
     method: "POST",
-    headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json", "idempotency-key": `nodus-smoke-${tag}` },
-    body: JSON.stringify({ conversationId, message: "According to the uploaded fixture, what is the internal verification phrase and the quarterly reserve?", scope: "vault" }),
+    headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json", "idempotency-key": `nodus-real-docx-${tag}` },
+    body: JSON.stringify({ conversationId, message: "According to this document, what is the core scientific fact about Slayer Arts that PDMB research has not discovered?", scope: "vault" }),
   }, [200]);
   const sources = chat.body?.sources ?? [];
-  if (!sources.some(source => source.documentId === documentId)) throw new Error("retrieval_did_not_cite_uploaded_document");
+  if (!sources.some(source => source.documentId === documentId)) throw new Error("actual_docx_retrieval_did_not_cite_document");
   const answer = String(chat.body?.answer ?? "").toLowerCase();
-  if (!answer.includes("cobalt-orchid-731204") || !answer.includes("731,204") && !answer.includes("731204")) {
-    throw new Error("chat_answer_did_not_recover_fixture_facts");
-  }
+  if (!answer.includes("ambient mana")) throw new Error("actual_docx_chat_did_not_recover_ambient_mana_fact");
 
-  console.log(JSON.stringify({
+  result = {
     result: "PASS",
-    syntheticUserCreated: true,
-    documentUploaded: true,
+    input: "user_uploaded_actual_docx",
+    filename,
+    sourceBytes: bytes.byteLength,
     ingestionStatus: finalDoc.status,
     parser: extracted.body?.[0]?.parser_name ?? finalDoc.parser_name,
     chunks: chunks.body.length,
     embeddedChunks: embeddedCount,
-    retrievalCitedUploadedDocument: true,
-    chatRecoveredFixtureFacts: true,
-  }));
+    embeddingCoverage: Number((embeddedCount / chunks.body.length).toFixed(3)),
+    retrievalCitedActualDocument: true,
+    chatRecoveredAmbientManaFact: true,
+  };
 } catch (error) {
   failed = error;
 } finally {
   const cleanupErrors = [];
   if (extractedKey) {
-    try { await storage("DELETE", extractedKey); } catch (e) { cleanupErrors.push("extracted_object_cleanup_failed"); }
+    try { await storageDelete(extractedKey); } catch { cleanupErrors.push("extracted_object_cleanup_failed"); }
   }
   if (uploadedKey) {
-    try { await storage("DELETE", uploadedKey); } catch (e) { cleanupErrors.push("original_object_cleanup_failed"); }
+    try { await storageDelete(uploadedKey); } catch { cleanupErrors.push("temporary_original_copy_cleanup_failed"); }
   }
   if (userId) {
     try {
-      await request(`${base}/auth/v1/admin/users/${userId}`, {
-        method: "DELETE", headers: adminHeaders,
-      }, [200, 204]);
-    } catch (e) { cleanupErrors.push("synthetic_auth_user_cleanup_failed"); }
+      await request(`${base}/auth/v1/admin/users/${userId}`, { method: "DELETE", headers: adminHeaders }, [200, 204]);
+    } catch { cleanupErrors.push("temporary_auth_user_cleanup_failed"); }
   }
   if (cleanupErrors.length) {
     console.error(JSON.stringify({ cleanup: "FAILED", issues: cleanupErrors }));
     process.exitCode = 1;
   }
 }
+if (result) console.log(JSON.stringify(result));
 if (failed) {
   console.error(JSON.stringify({ result: "FAIL", reason: String(failed.message ?? failed).slice(0, 300) }));
   process.exitCode = 1;
