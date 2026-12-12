@@ -173,3 +173,63 @@ test("rejects workspace retrieval against a vault conversation", async () => {
     assert.equal(calls.length, 2);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("stops a claimed job when lease renewal rejects its fencing token", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path.endsWith("/rpc/claim_job")) {
+      if (calls.filter((p) => p.endsWith("/rpc/claim_job")).length === 1) {
+        return Response.json({
+          id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          claim_token: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          job_type: "verify",
+          target_id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+          owner_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          checkpoint: {},
+        });
+      }
+      return Response.json(null);
+    }
+    if (path.endsWith("/rpc/checkpoint_job")) return Response.json(false);
+    if (path.endsWith("/rpc/fail_job")) return Response.json(false);
+    throw new Error("stale_worker_must_not_write");
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, env, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    assert.equal(calls.filter((p) => p.endsWith("/rpc/checkpoint_job")).length, 1);
+    assert.equal(calls.filter((p) => p.endsWith("/rpc/fail_job")).length, 1);
+    assert.equal(calls.some((p) => /documents|chunks|chunk_embeddings|document_contents|storage/.test(p)), false);
+  } finally { globalThis.fetch = original; }
+});
+
+test("rejects malformed Content-Length values instead of treating them as valid numbers", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    throw new Error("database_must_not_be_reached");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/conversations", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer user-jwt",
+        "content-type": "application/json",
+        "content-length": "not-a-number",
+      },
+      body: "{}",
+    }), env);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_content_length" });
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = original; }
+});
