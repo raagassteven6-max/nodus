@@ -129,7 +129,7 @@ async function getExtractedKey(env: Env, job: Job): Promise<string | null> {
 }
 
 async function storageObjectExists(env: Env, key: string): Promise<boolean> {
-  const base = required(env.SUPABASE_URL, "SUPABASE_URL").replace(/\\/$/, "");
+  const base = required(env.SUPABASE_URL, "SUPABASE_URL").replace(/\/$/, "");
   const secret = required(env.SUPABASE_SERVICE_ROLE_KEY, "SUPABASE_SERVICE_ROLE_KEY");
   const encodedPath = key.split("/").map(encodeURIComponent).join("/");
   let response: Response;
