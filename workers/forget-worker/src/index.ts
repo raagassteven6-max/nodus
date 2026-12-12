@@ -96,9 +96,9 @@ function safeStorageKey(key: string, ownerId: string, documentId: string): boole
   return new RegExp(`^${owner}/(?:original/${doc}\\.[a-z0-9]{1,8}|extracted/${doc}\\.txt)$`).test(key);
 }
 
-async function getDocument(env: Env, job: Job): Promise<{ storage_object_key: string | null } | null> {
+async function getDocument(env: Env, job: Job): Promise<{ storage_object_key: string | null; deleted_at: string | null } | null> {
   const query = new URLSearchParams({
-    select: "storage_object_key",
+    select: "storage_object_key,deleted_at",
     id: `eq.${job.target_id}`,
     owner_id: `eq.${job.owner_id}`,
     limit: "1",
@@ -185,6 +185,8 @@ async function runForget(env: Env, job: Job): Promise<void> {
     if (completed !== true) throw new RetryableError("Could not complete already-finished Forget job");
     return;
   }
+
+  if (!doc.deleted_at) throw new Error("Refusing to process a Forget job whose document is not tombstoned");
 
   const storageKey = doc.storage_object_key;
   const extractedKey = await getExtractedKey(env, job);
