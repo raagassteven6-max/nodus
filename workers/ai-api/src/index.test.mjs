@@ -424,3 +424,55 @@ test("drains a bounded batch of independent queue jobs per scheduled tick", asyn
     assert.equal(calls.some((path) => /documents|chunks|chunk_embeddings|document_contents|storage/.test(path)), false);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("processes 32 document chunks with one Google batch request and one atomic fenced write", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const jobId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const token = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const docId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  let batchWrite;
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    const path = parsed.pathname;
+    calls.push({ path, method: init.method ?? "GET", body: init.body });
+    if (path.endsWith("/rpc/claim_job")) {
+      if (calls.filter((c) => c.path.endsWith("/rpc/claim_job")).length === 1) {
+        return Response.json({
+          id: jobId, claim_token: token, job_type: "embed", target_id: docId,
+          owner_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", checkpoint: { offset: 0 },
+        });
+      }
+      return Response.json(null);
+    }
+    if (path.endsWith("/rpc/checkpoint_job")) return Response.json(true);
+    if (path.endsWith("/rpc/write_embeddings_for_job")) {
+      batchWrite = JSON.parse(init.body);
+      return Response.json(true);
+    }
+    if (path.endsWith("/rpc/enqueue_job_for_job")) return Response.json(true);
+    if (path.endsWith("/rpc/complete_job")) return Response.json(true);
+    if (path.endsWith("/rest/v1/chunks")) {
+      return Response.json(Array.from({ length: 32 }, (_, i) => ({ id: `chunk-${i}`, content: `text ${i}` })));
+    }
+    if (path.endsWith("/models/gemini-embedding-2:batchEmbedContents")) {
+      const request = JSON.parse(init.body);
+      assert.equal(request.requests.length, 32);
+      return Response.json({ embeddings: request.requests.map((_, i) => ({ values: Array(768).fill(i / 100) })) });
+    }
+    throw new Error(`unexpected_route_${path}`);
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, { ...env, GEMINI_API_KEY: "test-key" }, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    assert.equal(batchWrite.p_rows.length, 32);
+    assert.ok(batchWrite.p_rows.every((row) => row.provider === "google" && row.dimensions === 768));
+    assert.ok(batchWrite.p_rows.every((row) => row.input_format_version === "nodus-embedding-v1"));
+    assert.equal(calls.filter((c) => c.path.endsWith("/models/gemini-embedding-2:batchEmbedContents")).length, 1);
+    assert.equal(calls.filter((c) => c.path.endsWith("/rpc/write_embeddings_for_job")).length, 1);
+    assert.equal(calls.filter((c) => c.path.endsWith("/rpc/enqueue_job_for_job")).length, 1);
+    assert.equal(calls.filter((c) => c.path.endsWith("/rpc/complete_job")).length, 1);
+  } finally { globalThis.fetch = original; }
+});
