@@ -7,7 +7,7 @@ const worker = process.env.WORKER_URL;
 for (const [name, value] of Object.entries({ SUPABASE_URL: base, SUPABASE_ANON_KEY: anon, SUPABASE_SERVICE_ROLE_KEY: service, WORKER_URL: worker })) {
   if (!value) throw new Error(`missing_${name}`);
 }
-const adminHeaders = { apikey: service, authorization: `Bearer ${service}`, "content-type": "application/json" };
+const adminHeaders = { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }), "content-type": "application/json" };
 const publicHeaders = { apikey: anon, "content-type": "application/json" };
 const tag = randomUUID();
 const email = `nodus-staging-${process.env.GITHUB_RUN_ID ?? Date.now()}-${tag.slice(0, 8)}@example.com`;
@@ -54,7 +54,7 @@ async function storage(method, key) {
   const path = key.split("/").map(encodeURIComponent).join("/");
   return request(`${base}/storage/v1/object/vault/${path}`, {
     method,
-    headers: { apikey: service, authorization: `Bearer ${service}`, "content-type": "application/json" },
+    headers: { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }), "content-type": "application/json" },
   }, method === "DELETE" ? [200, 204, 404] : [200]);
 }
 try {
@@ -75,7 +75,7 @@ try {
   uploadedKey = `${userId}/original/${documentId}.txt`;
   await request(`${base}/storage/v1/object/vault/${uploadedKey.split("/").map(encodeURIComponent).join("/")}`, {
     method: "POST",
-    headers: { apikey: service, authorization: `Bearer ${service}`, "content-type": "text/plain; charset=utf-8", "x-upsert": "true" },
+    headers: { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }), "content-type": "text/plain; charset=utf-8", "x-upsert": "true" },
     body: bytes,
   }, [200]);
 
