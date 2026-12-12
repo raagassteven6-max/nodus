@@ -103,6 +103,10 @@ begin
   select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
   if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
 
+  if m.role <> 'assistant' then
+    raise exception 'only assistant answers may record context' using errcode = '23514';
+  end if;
+
   if exists (select 1 from unnest(want) u where u is null) then
     raise exception 'context list contains a null id' using errcode = '22023';
   end if;
