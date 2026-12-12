@@ -157,7 +157,7 @@ function logFailure(logger, provider, model, reason) {
 export async function chat(env, input, options = {}) {
   const ms = timeoutMs(options);
   const fetchImpl = options.fetch ?? fetch;
-  const logger = options.logger ?? console;
+  const logger = options.logger === null ? null : (options.logger ?? console);
   const skipped = [];
   const attempts = [
     ...GOOGLE_CHAT.map((model) => ({
