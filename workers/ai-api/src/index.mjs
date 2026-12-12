@@ -333,7 +333,7 @@ async function stageEmbed(env, job) {
   }
 }
 async function stageVerify(env, job) {
-  async function readAll(table, select, order, maxRows) {
+  async function readAll(table, select, order, maxRows, filters = {}) {
     const collected = [];
     const pageSize = 500;
     for (let offset = 0; offset <= maxRows; offset += pageSize) {
@@ -341,6 +341,7 @@ async function stageVerify(env, job) {
         select,
         document_id: `eq.${job.target_id}`,
         owner_id: `eq.${job.owner_id}`,
+        ...filters,
         order,
         offset: String(offset),
         limit: String(Math.min(pageSize, maxRows + 1 - offset)),
@@ -353,7 +354,12 @@ async function stageVerify(env, job) {
   }
   const [chunks, embeddings] = await Promise.all([
     readAll("chunks", "id", "ordinal.asc", MAX_CHUNKS),
-    readAll("chunk_embeddings", "chunk_id,model_id,provider,dimensions,input_format_version", "chunk_id.asc,model_id.asc", MAX_CHUNKS * 3),
+    readAll("chunk_embeddings", "chunk_id,model_id,provider,dimensions,input_format_version", "chunk_id.asc,model_id.asc", MAX_CHUNKS * 2, {
+      model_id: "in.(gemini-embedding-2,gemini-embedding-001)",
+      provider: "eq.google",
+      dimensions: "eq.768",
+      input_format_version: "eq.nodus-embedding-v1",
+    }),
   ]);
   if (!chunks.length) throw new Error("verification_no_chunks");
   if (chunks.length > MAX_CHUNKS) throw new Error("verification_chunk_limit");
