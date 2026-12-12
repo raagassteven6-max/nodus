@@ -1300,21 +1300,21 @@ create function t.ok(p_label text, p_cond boolean) returns void language plpgsql
 begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
 -- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
 -- uses the real mark_storage_purged() with a claimed job instead.
-create function t.lease(doc text) returns void language sql as $
+create function t.lease(doc text) returns void language sql as $$
   update public.processing_jobs
      set status='processing', claim_token=coalesce(claim_token,gen_random_uuid()),
          locked_by='test-worker', locked_until=clock_timestamp()+interval '5 minutes'
    where target_id=t.id(doc) and job_type='forget'
-$;
-create function t.purge(doc text) returns void language sql as $
+$$;
+create function t.purge(doc text) returns void language sql as $$
   update public.processing_jobs
      set status='processing', claim_token=coalesce(claim_token,gen_random_uuid()),
          locked_by='test-worker', locked_until=clock_timestamp()+interval '5 minutes',
          storage_purged_at=coalesce(storage_purged_at,now())
    where target_id=t.id(doc) and job_type='forget'
-$;
+$$;
 create function t.finish(doc text, owner_name text default null) returns void
-language plpgsql as $
+language plpgsql as $$
 declare j public.processing_jobs; o uuid;
 begin
   select * into j from public.processing_jobs
