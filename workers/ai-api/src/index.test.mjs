@@ -109,3 +109,35 @@ test("scheduled queue poll safely treats an empty queue as no work", async () =>
     assert.ok(calls[0].includes("/rpc/claim_job"));
   } finally { globalThis.fetch = original; }
 });
+
+
+test("rejects chunked request bodies over the limit without buffering the full body", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    throw new Error("database_must_not_be_reached");
+  };
+  try {
+    const payload = new Uint8Array(70 * 1024).fill(65);
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(payload.subarray(0, 32 * 1024));
+        controller.enqueue(payload.subarray(32 * 1024));
+        controller.close();
+      },
+    });
+    const response = await worker.fetch(new Request("https://api.example.test/v1/conversations", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body,
+      duplex: "half",
+    }), env);
+    assert.equal(response.status, 413);
+    assert.deepEqual(await response.json(), { error: "request_too_large" });
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = original; }
+});
