@@ -516,14 +516,15 @@ async function handleChat(request, env, user) {
     idempotency_key: `eq.${idempotencyKey}`, owner_id: `eq.${user.id}`, role: "eq.user", limit: "1",
   });
   let userMessage = rows(await rest(env, `/rest/v1/messages?${existingQ}`))[0];
+  let existingAnswer = null;
   if (userMessage) {
+    if (userMessage.content !== prompt) throw new HttpError(409, "idempotency_key_conflict");
     const answerQ = new URLSearchParams({
       select: "id,content,provider,model,status", conversation_id: `eq.${conversationId}`,
       in_reply_to: `eq.${userMessage.id}`, owner_id: `eq.${user.id}`, role: "eq.assistant", limit: "1",
     });
-    const answer = rows(await rest(env, `/rest/v1/messages?${answerQ}`))[0];
-    if (answer?.status === "completed") return json({ conversationId, userMessageId: userMessage.id, ...answer, replay: true });
-    if (userMessage.content !== prompt) throw new HttpError(409, "idempotency_key_conflict");
+    existingAnswer = rows(await rest(env, `/rest/v1/messages?${answerQ}`))[0] ?? null;
+    if (existingAnswer?.status === "completed") return json({ conversationId, userMessageId: userMessage.id, ...existingAnswer, replay: true });
     if (userMessage.status === "processing") throw new HttpError(409, "message_in_progress");
     const claimed = rows(await rest(env, `/rest/v1/messages?id=eq.${userMessage.id}&owner_id=eq.${user.id}&status=in.(pending,failed)`, {
       method: "PATCH", prefer: "return=representation", body: { status: "processing", error: null },
@@ -586,14 +587,23 @@ async function handleChat(request, env, user) {
     throw new HttpError(503, "ai_provider_unavailable");
   }
   const answerKey = `assistant:${idempotencyKey}`;
-  const answer = rows(await rest(env, "/rest/v1/messages?on_conflict=conversation_id%2Cidempotency_key", {
+  let answer = rows(await rest(env, "/rest/v1/messages?on_conflict=conversation_id%2Cidempotency_key", {
     method: "POST", prefer: "resolution=ignore-duplicates,return=representation",
     body: {
       owner_id: user.id, conversation_id: conversationId, in_reply_to: userMessage.id,
-      role: "assistant", content: generated.text, status: "completed",
+      role: "assistant", content: generated.text, status: "processing",
       provider: generated.provider, model: generated.model, idempotency_key: answerKey,
     },
-  }))[0];
+  }))[0] ?? null;
+  if (!answer?.id && existingAnswer?.id) {
+    answer = rows(await rest(env, `/rest/v1/messages?id=eq.${existingAnswer.id}&owner_id=eq.${user.id}&status=in.(pending,processing,failed,interrupted,incomplete)`, {
+      method: "PATCH", prefer: "return=representation",
+      body: {
+        content: generated.text, status: "processing", error: null,
+        provider: generated.provider, model: generated.model,
+      },
+    }))[0] ?? null;
+  }
   if (!answer?.id) throw new RetryableError("assistant_message_persist_failed");
   if (sources.length) {
     await rest(env, "/rest/v1/message_sources?on_conflict=message_id%2Cchunk_id", {
@@ -606,7 +616,11 @@ async function handleChat(request, env, user) {
   }
   const contextIds = history.map((m) => m.id);
   await rpc(env, "record_message_context", { p_message: answer.id, p_context: contextIds }, user.token);
-  await rest(env, `/rest/v1/messages?id=eq.${userMessage.id}&owner_id=eq.${user.id}`, {
+  const completedAnswer = rows(await rest(env, `/rest/v1/messages?id=eq.${answer.id}&owner_id=eq.${user.id}&status=eq.processing`, {
+    method: "PATCH", prefer: "return=representation", body: { status: "completed", error: null },
+  }))[0];
+  if (!completedAnswer?.id) throw new RetryableError("assistant_message_completion_failed");
+  await rest(env, `/rest/v1/messages?id=eq.${userMessage.id}&owner_id=eq.${user.id}&status=eq.processing`, {
     method: "PATCH", prefer: "return=minimal", body: { status: "completed", error: null },
   });
   await rest(env, `/rest/v1/conversations?id=eq.${conversationId}&owner_id=eq.${user.id}`, {
