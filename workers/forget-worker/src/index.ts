@@ -43,18 +43,28 @@ async function api(
 ): Promise<unknown> {
   const base = required(env.SUPABASE_URL, "SUPABASE_URL").replace(/\/$/, "");
   const key = required(env.SUPABASE_SERVICE_ROLE_KEY, "SUPABASE_SERVICE_ROLE_KEY");
-  const response = await fetch(`${base}${path}`, {
-    ...init,
-    headers: {
-      apikey: key,
-      Authorization: `Bearer ${key}`,
-      "Content-Type": "application/json",
-      ...(init.headers ?? {}),
-    },
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${base}${path}`, {
+      ...init,
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json",
+        ...(init.headers ?? {}),
+      },
+    });
+  } catch (error) {
+    throw new RetryableError(`Supabase network request failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
   const body = await response.text();
   if (!response.ok) {
-    throw new Error(`Supabase ${init.method ?? "GET"} ${path} failed (${response.status}): ${body.slice(0, 1200)}`);
+    const detail = body.slice(0, 1200);
+    if (response.status === 408 || response.status === 429 || response.status >= 500 ||
+        response.status === 409 || body.includes("40001")) {
+      throw new RetryableError(`Supabase transient failure ${response.status}: ${detail}`);
+    }
+    throw new Error(`Supabase ${init.method ?? "GET"} ${path} failed (${response.status}): ${detail}`);
   }
   if (!body) return null;
   try {
