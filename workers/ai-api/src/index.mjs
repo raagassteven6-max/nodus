@@ -312,6 +312,7 @@ async function stageEmbed(env, job) {
     return;
   }
   for (const chunk of batch) {
+    await renewJobLease(env, job, `embed:request:${chunk.id}`);
     const result = await embed(env, chunk.content, { timeoutMs: 15000 });
     if (result.unavailable) {
       await renewJobLease(env, job, "embed:provider-unavailable");
@@ -339,21 +340,37 @@ async function stageEmbed(env, job) {
   }
 }
 async function stageVerify(env, job) {
-  const [chunksRaw, embeddingsRaw] = await Promise.all([
-    rest(env, `/rest/v1/chunks?select=id&document_id=eq.${job.target_id}&owner_id=eq.${job.owner_id}&order=ordinal.asc&limit=1201`),
-    rest(env, `/rest/v1/chunk_embeddings?select=chunk_id,model_id,provider,dimensions,input_format_version&document_id=eq.${job.target_id}&owner_id=eq.${job.owner_id}&limit=1201`),
+  async function readAll(table, select, order, maxRows) {
+    const collected = [];
+    const pageSize = 500;
+    for (let offset = 0; offset <= maxRows; offset += pageSize) {
+      const q = new URLSearchParams({
+        select,
+        document_id: `eq.${job.target_id}`,
+        owner_id: `eq.${job.owner_id}`,
+        order,
+        offset: String(offset),
+        limit: String(Math.min(pageSize, maxRows + 1 - offset)),
+      });
+      const page = rows(await rest(env, `/rest/v1/${table}?${q}`));
+      collected.push(...page);
+      if (page.length < pageSize || collected.length > maxRows) break;
+    }
+    return collected;
+  }
+  const [chunks, embeddings] = await Promise.all([
+    readAll("chunks", "id", "ordinal.asc", MAX_CHUNKS),
+    readAll("chunk_embeddings", "chunk_id,model_id,provider,dimensions,input_format_version", "chunk_id.asc,model_id.asc", MAX_CHUNKS * 3),
   ]);
-  const chunks = rows(chunksRaw);
-  const embeddings = rows(embeddingsRaw);
   if (!chunks.length) throw new Error("verification_no_chunks");
   if (chunks.length > MAX_CHUNKS) throw new Error("verification_chunk_limit");
-  const byChunk = new Map(embeddings.map((item) => [item.chunk_id, item]));
-  const complete = chunks.every((chunk) => {
-    const item = byChunk.get(chunk.id);
-    return item && item.provider === "google" &&
-      ["gemini-embedding-2", "gemini-embedding-001"].includes(item.model_id) &&
-      item.dimensions === 768 && item.input_format_version === "nodus-embedding-v1";
-  });
+  const validChunks = new Set(embeddings.filter((item) =>
+    item.provider === "google" &&
+    ["gemini-embedding-2", "gemini-embedding-001"].includes(item.model_id) &&
+    item.dimensions === 768 &&
+    item.input_format_version === "nodus-embedding-v1"
+  ).map((item) => item.chunk_id));
+  const complete = chunks.every((chunk) => validChunks.has(chunk.id));
   const status = job.checkpoint?.keyword_only || !complete ? "ready_keyword_only" : "ready";
   await renewJobLease(env, job, "verify:document-status");
   await patchDocument(env, job.target_id, job.owner_id, { status, status_detail: null });
