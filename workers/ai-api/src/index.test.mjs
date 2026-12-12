@@ -233,3 +233,52 @@ test("rejects malformed Content-Length values instead of treating them as valid 
     assert.equal(calls, 1);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("verifies embedding coverage across paginated result sets beyond the PostgREST row cap", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const jobId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const token = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const docId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    const path = parsed.pathname;
+    calls.push({ path, method: init.method ?? "GET", offset: parsed.searchParams.get("offset") });
+    if (path.endsWith("/rpc/claim_job")) {
+      if (calls.filter((c) => c.path.endsWith("/rpc/claim_job")).length === 1) {
+        return Response.json({
+          id: jobId, claim_token: token, job_type: "verify", target_id: docId,
+          owner_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", checkpoint: {},
+        });
+      }
+      return Response.json(null);
+    }
+    if (path.endsWith("/rpc/checkpoint_job")) return Response.json(true);
+    if (path.endsWith("/rpc/complete_job")) return Response.json(true);
+    if (path.endsWith("/rest/v1/chunks")) {
+      const offset = Number(parsed.searchParams.get("offset") ?? 0);
+      return Response.json(Array.from({ length: Math.min(500, 1200 - offset) }, (_, i) => ({ id: `chunk-${offset + i}` })));
+    }
+    if (path.endsWith("/rest/v1/chunk_embeddings")) {
+      const offset = Number(parsed.searchParams.get("offset") ?? 0);
+      return Response.json(Array.from({ length: Math.min(500, 1200 - offset) }, (_, i) => ({
+        chunk_id: `chunk-${offset + i}`, model_id: "gemini-embedding-2",
+        provider: "google", dimensions: 768, input_format_version: "nodus-embedding-v1",
+      })));
+    }
+    if (path.endsWith("/rest/v1/documents") && init.method === "PATCH") return Response.json([{ id: docId, status: "ready" }]);
+    throw new Error(`unexpected_route_${path}`);
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, env, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    const chunkPages = calls.filter((c) => c.path.endsWith("/rest/v1/chunks"));
+    const embeddingPages = calls.filter((c) => c.path.endsWith("/rest/v1/chunk_embeddings"));
+    assert.deepEqual(chunkPages.map((c) => c.offset), ["0", "500", "1000"]);
+    assert.deepEqual(embeddingPages.map((c) => c.offset), ["0", "500", "1000"]);
+    assert.equal(calls.some((c) => c.path.endsWith("/rpc/complete_job")), true);
+    assert.equal(calls.some((c) => c.path.endsWith("/rest/v1/documents") && c.method === "PATCH"), true);
+  } finally { globalThis.fetch = original; }
+});
