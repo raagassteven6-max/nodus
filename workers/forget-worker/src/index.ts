@@ -1,5 +1,5 @@
 import { cutSegments } from "./cut.mjs";
-import { normalizeClaimedJob, exceedsTaskLimit } from "./job.mjs";
+import { normalizeClaimedJob, exceedsTaskLimit, selectTaskBatch } from "./job.mjs";
 
 interface Env {
   SUPABASE_URL: string;
@@ -23,7 +23,8 @@ type RedactionTask = {
 };
 
 const DEFAULT_LEASE_SECONDS = 300;
-const MAX_TASKS_PER_RUN = 100;
+const MAX_TASKS_PER_DOCUMENT = 100;
+const MAX_TASKS_PER_INVOCATION = 15;
 
 class RetryableError extends Error {}
 
@@ -283,7 +284,7 @@ async function runForget(env: Env, job: Job): Promise<void> {
     status: "eq.pending",
     evaluated_at: "not.is.null",
     order: "created_at.asc",
-    limit: String(MAX_TASKS_PER_RUN + 1),
+    limit: String(MAX_TASKS_PER_DOCUMENT + 1),
   });
   const tasks = await api(env, `/rest/v1/redaction_tasks?${taskQuery}`) as RedactionTask[];
   if (exceedsTaskLimit(tasks.length, MAX_TASKS_PER_RUN)) {
@@ -295,7 +296,7 @@ async function runForget(env: Env, job: Job): Promise<void> {
     await checkpoint(env, job, "redacting", {
       document_id: job.target_id,
       completed_tasks: completedTasks,
-      total_tasks: tasks.length,
+      total_tasks: tasks.length,\n      batch_tasks: batch.length,
     });
     await processTask(env, job, task);
     completedTasks += 1;
@@ -311,7 +312,7 @@ async function runForget(env: Env, job: Job): Promise<void> {
     limit: "1",
   })}`) as unknown[];
   if (remaining.length > 0) {
-    throw new RetryableError("Forget still has unevaluated redaction tasks");
+    throw new RetryableError(`Forget batch continuation: ${remaining.length} pending redaction task(s) remain`);
   }
 
   await checkpoint(env, job, "deleting_storage", {
