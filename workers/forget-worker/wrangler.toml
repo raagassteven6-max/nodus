@@ -1,0 +1,9 @@
+name = "nodus-forget-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-12"
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+WORKER_LEASE_SECONDS = "300"
