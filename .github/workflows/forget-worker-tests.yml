@@ -1,0 +1,36 @@
+name: Forget Worker tests
+
+on:
+  pull_request:
+    paths:
+      - "workers/forget-worker/**"
+      - ".github/workflows/forget-worker-tests.yml"
+  push:
+    branches:
+      - main
+      - codex/forget-hardening-2026-12-12
+    paths:
+      - "workers/forget-worker/**"
+      - ".github/workflows/forget-worker-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  worker-unit-tests:
+    name: Worker unit tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: workers/forget-worker
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Bundle Worker entrypoint
+        run: npx --yes esbuild@0.25.12 src/index.ts --bundle --platform=browser --format=esm --target=es2022 --outfile=/tmp/nodus-forget-worker.js
+      - name: Run Worker unit tests
+        run: node --test src/*.test.mjs

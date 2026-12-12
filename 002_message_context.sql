@@ -103,6 +103,10 @@ begin
   select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
   if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
 
+  if m.role <> 'assistant' then
+    raise exception 'only assistant answers may record context' using errcode = '23514';
+  end if;
+
   if exists (select 1 from unnest(want) u where u is null) then
     raise exception 'context list contains a null id' using errcode = '22023';
   end if;
@@ -215,5 +219,108 @@ revoke execute on function
   public._task_evidence(uuid), public._extend_chain(uuid)
   from public, anon, authenticated, service_role;
 grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+
+-- Propagate an owner's explicit review removal through every answer that used it as prompt context.
+-- The message_context graph is acyclic (context must predate the answer) and remains after document deletion.
+create function public._redact_review_descendants(p_root_task uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare root public.redaction_tasks; v_msg uuid; v_task uuid; v_redacted boolean; v_depth int; n int := 0;
+begin
+  select * into root from public.redaction_tasks where id = p_root_task;
+  if not found then raise exception 'task not found' using errcode = 'P0002'; end if;
+
+  -- Serialize context recording and all Forget chain work in this conversation.
+  perform pg_advisory_xact_lock(hashtextextended(
+    (select conversation_id::text from public.messages where id = root.message_id), 7));
+
+  -- Lock every descendant message in a stable order before changing any of them.
+  for v_msg in
+    with recursive walk(message_id, depth, path) as (
+      select mc.message_id, 1, array[root.message_id, mc.message_id]
+        from public.message_context mc
+       where mc.context_message_id = root.message_id and mc.owner_id = root.owner_id
+      union all
+      select mc.message_id, w.depth + 1, w.path || mc.message_id
+        from walk w
+        join public.message_context mc on mc.context_message_id = w.message_id
+       where mc.owner_id = root.owner_id and not mc.message_id = any(w.path)
+    )
+    select distinct message_id from walk order by message_id
+  loop
+    perform 1 from public.messages where id = v_msg for update;
+  end loop;
+
+  -- Every descendant is conservatively removed: its prompt included an answer
+  -- the owner has now explicitly removed. Keep durable, document-independent
+  -- audit tasks even if finish_forget already deleted the source document.
+  for v_msg, v_depth in
+    with recursive walk(message_id, depth, path) as (
+      select mc.message_id, 1, array[root.message_id, mc.message_id]
+        from public.message_context mc
+       where mc.context_message_id = root.message_id and mc.owner_id = root.owner_id
+      union all
+      select mc.message_id, w.depth + 1, w.path || mc.message_id
+        from walk w
+        join public.message_context mc on mc.context_message_id = w.message_id
+       where mc.owner_id = root.owner_id and not mc.message_id = any(w.path)
+    )
+    select message_id, min(depth) from walk group by message_id order by message_id
+  loop
+    select fully_redacted into v_redacted from public.messages where id = v_msg;
+    if not coalesce(v_redacted, true) then
+      insert into public.redaction_tasks
+        (owner_id, document_id, message_id, action, origin, depth, status, evaluated_at)
+      values
+        (root.owner_id, root.document_id, v_msg, 'redact_whole_message', 'derived',
+         v_depth, 'pending', clock_timestamp())
+      on conflict (document_id, message_id) do update
+        set action = 'redact_whole_message',
+            origin = 'derived',
+            depth = excluded.depth,
+            status = 'pending',
+            evaluated_at = clock_timestamp(),
+            done_at = null,
+            resolved_by = null
+      returning id into v_task;
+
+      perform public._redact_whole(v_task, 'system');
+      n := n + 1;
+    end if;
+  end loop;
+  return n;
+end $$;
+
+-- Replace the original review action so its graph lock is acquired before
+-- locking the root message, then propagate removal atomically.
+create or replace function public.review_remove_answer(p_task uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+declare t public.redaction_tasks; v_conversation uuid;
+begin
+  select m.conversation_id into v_conversation
+    from public.redaction_tasks rt join public.messages m on m.id = rt.message_id
+   where rt.id = p_task;
+  if v_conversation is null then raise exception 'task not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock(hashtextextended(v_conversation::text, 7));
+
+  begin
+    t := public._lock_message_tasks(p_task);
+  exception when sqlstate 'P0002' then
+    raise exception 'task not found' using errcode = 'P0002';
+  end;
+  if t.owner_id is distinct from auth.uid() then
+    raise exception 'task not found' using errcode = 'P0002';
+  end if;
+  if t.status = 'done' and t.resolved_by = 'user' then return; end if;
+  if t.status <> 'awaiting_review' then
+    raise exception 'task is not awaiting review' using errcode = '55000';
+  end if;
+
+  perform public._redact_whole(t.id, 'user');
+  perform public._redact_review_descendants(t.id);
+end $$;
+
+
+revoke all on function public._redact_review_descendants(uuid) from public, anon, authenticated, service_role;
 
 commit;

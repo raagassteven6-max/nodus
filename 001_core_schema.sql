@@ -485,10 +485,16 @@ end; $$;
 -- Renew the lease and save progress. Returns false if someone else now owns the job: stop working.
 create function public.checkpoint_job(p_job uuid, p_token uuid, p_stage text, p_checkpoint jsonb, p_lease interval default interval '5 minutes')
 returns boolean language plpgsql security definer set search_path = '' as $$
+declare jj public.processing_jobs;
 begin
+  select * into jj from public.processing_jobs where id = p_job for update;
+  if not found or jj.claim_token is distinct from p_token or jj.status <> 'processing'
+     or jj.locked_until is null or jj.locked_until <= clock_timestamp() then
+    return false;
+  end if;
   update public.processing_jobs
-     set stage = p_stage, checkpoint = coalesce(p_checkpoint, checkpoint), locked_until = now() + p_lease
-   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
+     set stage = p_stage, checkpoint = coalesce(p_checkpoint, checkpoint), locked_until = clock_timestamp() + p_lease
+   where id = p_job and claim_token = p_token and status = 'processing';
   return found;
 end; $$;
 
@@ -496,25 +502,35 @@ create function public.complete_job(p_job uuid, p_token uuid)
 returns boolean language plpgsql security definer set search_path = '' as $$
 declare jj public.processing_jobs;
 begin
-  select * into jj from public.processing_jobs where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now() for update;
-  if found and jj.job_type = 'forget' and exists (select 1 from public.documents where id = jj.target_id) then
+  select * into jj from public.processing_jobs where id = p_job for update;
+  if not found or jj.claim_token is distinct from p_token or jj.status <> 'processing'
+     or jj.locked_until is null or jj.locked_until <= clock_timestamp() then
+    return false;
+  end if;
+  if jj.job_type = 'forget' and exists (select 1 from public.documents where id = jj.target_id) then
     raise exception 'forget job cannot complete: the document still exists (finish_forget has not run)' using errcode = '55000';
   end if;
   update public.processing_jobs
      set status = 'completed', claim_token = null, locked_until = null, locked_by = null
-   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
+   where id = p_job and claim_token = p_token and status = 'processing';
   return found;
 end; $$;
 
 create function public.fail_job(p_job uuid, p_token uuid, p_error text, p_permanent boolean default false)
 returns boolean language plpgsql security definer set search_path = '' as $$
+declare jj public.processing_jobs;
 begin
+  select * into jj from public.processing_jobs where id = p_job for update;
+  if not found or jj.claim_token is distinct from p_token or jj.status <> 'processing'
+     or jj.locked_until is null or jj.locked_until <= clock_timestamp() then
+    return false;
+  end if;
   update public.processing_jobs
      set status = case when p_permanent or attempt_count >= max_attempts then 'permanent_failure' else 'retryable_failure' end,
          last_error = left(p_error, 2000),
-         next_retry_at = now() + (least(3600, 30 * power(2, attempt_count)) * (0.5 + random())) * interval '1 second',
+         next_retry_at = clock_timestamp() + (least(3600, 30 * power(2, attempt_count)) * (0.5 + random())) * interval '1 second',
          claim_token = null, locked_until = null, locked_by = null
-   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
+   where id = p_job and claim_token = p_token and status = 'processing';
   return found;
 end; $$;
 
@@ -927,9 +943,11 @@ create function public.mark_storage_purged(p_job uuid, p_token uuid) returns boo
 language plpgsql security definer set search_path = '' as $$
 declare jj public.processing_jobs;
 begin
-  select * into jj from public.processing_jobs
-   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now() and job_type = 'forget' for update;
-  if not found then return false; end if;
+  select * into jj from public.processing_jobs where id = p_job for update;
+  if not found or jj.claim_token is distinct from p_token or jj.status <> 'processing'
+     or jj.job_type <> 'forget' or jj.locked_until is null or jj.locked_until <= clock_timestamp() then
+    return false;
+  end if;
   if not exists (select 1 from public.documents where id = jj.target_id and owner_id = jj.owner_id and deleted_at is not null) then
     raise exception 'document is not tombstoned' using errcode = '55000';
   end if;
@@ -937,21 +955,41 @@ begin
   return true;
 end $$;
 
-create function public.finish_forget(p_document_id uuid, p_owner uuid)
+create function public.finish_forget(p_document_id uuid, p_owner uuid, p_job_id uuid, p_token uuid)
 returns void language plpgsql security definer set search_path = '' as $$
-declare d public.documents;
+declare d public.documents; j public.processing_jobs;
 begin
-  if p_owner is null then raise exception 'owner id required' using errcode = '22023'; end if;
-  select * into d from public.documents where id = p_document_id and owner_id = p_owner for update;
-  if not found then return; end if;                       -- already finished: safe to repeat
-  if d.deleted_at is null then raise exception 'document is not tombstoned' using errcode = '55000'; end if;
+  if p_owner is null or p_job_id is null or p_token is null then
+    raise exception 'owner, job id and lease token are required' using errcode = '22023';
+  end if;
+
+  -- Keep the same document -> job lock order as begin_forget(). The lease is
+  -- checked only after the job row is locked, using wall-clock time.
+  select * into d from public.documents
+   where id = p_document_id and owner_id = p_owner for update;
+  if not found then return; end if;
+  if d.deleted_at is null then
+    raise exception 'document is not tombstoned' using errcode = '55000';
+  end if;
+
+  select * into j from public.processing_jobs where id = p_job_id for update;
+  if not found
+     or j.owner_id is distinct from p_owner
+     or j.target_id is distinct from d.id
+     or j.job_type <> 'forget'
+     or j.status <> 'processing'
+     or j.claim_token is distinct from p_token
+     or j.locked_until is null
+     or j.locked_until <= clock_timestamp() then
+    raise exception 'Forget job lease is missing, expired, or no longer owned' using errcode = '55000';
+  end if;
+  if j.storage_purged_at is null then
+    raise exception 'Storage deletion has not been recorded for this document (mark_storage_purged)' using errcode = '55000';
+  end if;
   if exists (select 1 from public.redaction_tasks where document_id = d.id and status = 'pending') then
     raise exception 'redaction tasks still pending' using errcode = '55000';
   end if;
-  if not exists (select 1 from public.processing_jobs j
-                  where j.job_type = 'forget' and j.target_id = d.id and j.owner_id = d.owner_id and j.storage_purged_at is not null) then
-    raise exception 'Storage deletion has not been recorded for this document (mark_storage_purged)' using errcode = '55000';
-  end if;
+
   delete from public.segment_sources where document_id = d.id;
   delete from public.message_sources where document_id = d.id;
   delete from public.documents where id = d.id;           -- cascades chunks, vectors, contents, links
@@ -1120,7 +1158,7 @@ grant execute on function
   public.task_cut_input(uuid, uuid),
   public.complete_redaction_task(uuid, uuid, text, text, jsonb),
   public.mark_storage_purged(uuid, uuid),
-  public.finish_forget(uuid, uuid)
+  public.finish_forget(uuid, uuid, uuid, uuid)
   to service_role;
 -- the one-tap review actions and search are the only functions the browser may call (owner-checked inside / RLS applies)
 grant execute on function public.review_remove_answer(uuid), public.review_keep_answer(uuid),
@@ -1145,7 +1183,7 @@ begin
   end if;
 
   -- any policy we did not write could silently widen access to storage.objects
-  for p in select policyname from pg_policies where schemaname = 'storage' and tablename = 'objects' and policyname not like 'vault\_%' loop
+  for p in select policyname from pg_policies where schemaname = 'storage' and tablename = 'objects' loop
     raise exception 'unexpected storage policy "%": review it before continuing', p.policyname;
   end loop;
 end $$;
