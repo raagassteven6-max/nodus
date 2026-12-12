@@ -8,13 +8,9 @@
  * Secrets are read only from Worker env bindings. Never pass secrets in input.
  */
 const GOOGLE_CHAT = [
+  // Confirmed current Google API model identifiers as of 2026-12-13.
   "gemini-3.8-flash",
-  // gemini-3.6-flash was retired on 2026-11-19; replaced with current stable 3.5.
-  "gemini-3.5-flash",
   "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite",
-  "gemma-4-31b-it",
-  "gemma-4-26b-a4b-it",
 ];
 const GROQ_CHAT = [
   "openai/gpt-oss-120b",
