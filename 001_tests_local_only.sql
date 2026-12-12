@@ -1298,8 +1298,7 @@ create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expe
 declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
 create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
 begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
--- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
--- uses the real mark_storage_purged() with a claimed job instead.
+-- Test-only worker fixture: create a live lease and simulate confirmed Storage deletion.
 create function t.lease(doc text) returns void language sql as $$
   update public.processing_jobs
      set status='processing', claim_token=coalesce(claim_token,gen_random_uuid()),
