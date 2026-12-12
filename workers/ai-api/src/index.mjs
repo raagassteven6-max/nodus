@@ -1,11 +1,11 @@
-import { chat, embed } from "../../../model_route/ai-router.mjs";
+import { chat, embed, embedBatch } from "../../../model_route/ai-router.mjs";
 import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
 
 const MAX_BODY = 64 * 1024;
 const MAX_CHUNKS = 1200;
 const CHUNK_CHARS = 2200;
-const EMBED_BATCH = 8;
+const EMBED_BATCH = 32;
 const MAX_JOBS_PER_TICK = 4;
 const LEASE_SECONDS = 300;
 const MIME_BY_EXT = {
@@ -305,24 +305,29 @@ async function stageEmbed(env, job) {
     await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: false });
     return;
   }
-  for (const chunk of batch) {
-    await renewJobLease(env, job, `embed:request:${chunk.id}`);
-    const result = await embed(env, chunk.content, { timeoutMs: 15000 });
-    if (result.unavailable) {
-      await renewJobLease(env, job, "embed:provider-unavailable");
-      await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: true, reason: "google_embeddings_unavailable" });
-      return;
-    }
-    await renewJobLease(env, job, `embed:chunk:${chunk.id}`);
-    await fencedJobRpc(env, job, "write_embedding_for_job", {
-      p_row: {
-        chunk_id: chunk.id, document_id: job.target_id, owner_id: job.owner_id,
-        model_id: result.model, provider: result.provider, dimensions: result.dimensions,
-        input_format_version: "nodus-embedding-v1",
-        embedding: `[${result.vector.join(",")}]`,
-      },
+  await renewJobLease(env, job, `embed:provider-batch:${offset}`, { offset });
+  const result = await embedBatch(env, batch.map((chunk) => chunk.content), {
+    timeoutMs: 25000, taskType: "RETRIEVAL_DOCUMENT",
+  });
+  if (result.unavailable) {
+    await renewJobLease(env, job, "embed:provider-unavailable");
+    await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:v1`, {
+      keyword_only: true, reason: "google_embeddings_unavailable",
     });
+    return;
   }
+  if (result.embeddings.length !== batch.length) throw new RetryableError("embedding_batch_length_mismatch");
+  const embeddingRows = batch.map((chunk, i) => {
+    const embedding = result.embeddings[i];
+    return {
+      chunk_id: chunk.id, document_id: job.target_id, owner_id: job.owner_id,
+      model_id: embedding.model, provider: embedding.provider, dimensions: embedding.dimensions,
+      input_format_version: "nodus-embedding-v1",
+      embedding: `[${embedding.vector.join(",")}]`,
+    };
+  });
+  await renewJobLease(env, job, `embed:batch-write:${offset}`, { offset: offset + batch.length });
+  await fencedJobRpc(env, job, "write_embeddings_for_job", { p_rows: embeddingRows });
   if (batch.length === EMBED_BATCH) {
     const next = offset + batch.length;
     await renewJobLease(env, job, `embed:enqueue:${next}`, { offset: next });
@@ -475,7 +480,7 @@ async function handleConversation(request, env, user) {
 }
 async function retrieve(env, user, token, query, scope, workspaceId) {
   let semantic = [];
-  const queryEmbedding = await embed(env, query, { timeoutMs: 15000 });
+  const queryEmbedding = await embed(env, query, { timeoutMs: 15000, taskType: "RETRIEVAL_QUERY" });
   if (!queryEmbedding.unavailable) {
     try {
       semantic = rows(await rpc(env, "search_chunks_vector", {
