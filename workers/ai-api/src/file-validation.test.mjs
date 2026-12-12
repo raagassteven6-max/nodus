@@ -2,15 +2,23 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { validateUpload } from "./file-validation.mjs";
 const enc = new TextEncoder();
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
 function zipDocx() {
   const names = ["[Content_Types].xml", "word/document.xml"], local = [], central = [];
   let offset = 0;
   for (const name of names) {
     const n = enc.encode(name), data = enc.encode("<x/>");
     const l = new Uint8Array(30+n.length+data.length), lv = new DataView(l.buffer);
-    lv.setUint32(0,0x04034b50,true); lv.setUint16(26,n.length,true); l.set(n,30); l.set(data,30+n.length); local.push(l);
+    lv.setUint32(0,0x04034b50,true); lv.setUint32(14,crc32(data),true); lv.setUint32(18,data.length,true); lv.setUint32(22,data.length,true); lv.setUint16(26,n.length,true); l.set(n,30); l.set(data,30+n.length); local.push(l);
     const c = new Uint8Array(46+n.length), cv = new DataView(c.buffer);
-    cv.setUint32(0,0x02014b50,true); cv.setUint16(28,n.length,true); cv.setUint32(20,data.length,true); cv.setUint32(24,data.length,true); cv.setUint32(42,offset,true); c.set(n,46); central.push(c); offset += l.length;
+    cv.setUint32(0,0x02014b50,true); cv.setUint32(16,crc32(data),true); cv.setUint16(28,n.length,true); cv.setUint32(20,data.length,true); cv.setUint32(24,data.length,true); cv.setUint32(42,offset,true); c.set(n,46); central.push(c); offset += l.length;
   }
   const size=central.reduce((a,b)=>a+b.length,0), end=new Uint8Array(22), ev=new DataView(end.buffer);
   ev.setUint32(0,0x06054b50,true); ev.setUint16(8,2,true); ev.setUint16(10,2,true); ev.setUint32(12,size,true); ev.setUint32(16,offset,true);
@@ -30,4 +38,14 @@ test("requires OOXML package entries rather than accepting arbitrary ZIP", () =>
   const mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document";
   assert.equal(validateUpload({bytes:zipDocx(),filename:"a.docx",declaredMime:mime}).extension,"docx");
   assert.throws(()=>validateUpload({bytes:Uint8Array.from([0x50,0x4b,3,4,...new Array(40).fill(0)]),filename:"a.docx",declaredMime:mime}));
+});
+
+test("rejects DOCX central-directory/local-header disagreement", () => {
+  const bytes = zipDocx();
+  // Corrupt the first local-header method while leaving the central directory unchanged.
+  new DataView(bytes.buffer).setUint16(8, 8, true);
+  assert.throws(() => validateUpload({
+    bytes, filename: "a.docx",
+    declaredMime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  }), /invalid_docx_local_header/);
 });
