@@ -88,6 +88,7 @@ Added a Cloudflare Worker under `workers/forget-worker/` and deployed it to the 
 - Cron schedules: none configured; the Worker is intentionally dormant.
 - Bindings configured: `SUPABASE_URL` (plain-text project URL) and `WORKER_LEASE_SECONDS=300`.
 - Secret bindings: none configured yet.
+- Verified Cloudflare encrypted-secret write/read-inventory/delete permissions using a temporary non-sensitive probe binding; the probe was deleted and the final secret inventory is empty.
 - Observability and persisted invocation logs enabled.
 - Claims only `forget` jobs.
 - Uses transactionally lease-fenced RPCs for evaluation and redaction.
