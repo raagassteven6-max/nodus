@@ -668,6 +668,9 @@ select t.chk('CTX identical retry after completion is still a no-op','service_ro
 select t.chk('CTX different list after completion refused (NB001)','service_role',null,$q$select public.record_message_context('{CX}', array['{C1a}']::uuid[])::text$q$,'ERR NB001: context of answer '||t.id('CX')||' was already recorded and cannot change after generation');
 select t.chk('CTX ...list unchanged','postgres',null,$q$select count(*)::text from public.message_context where message_id='{CX}'$q$,'2');
 select t.chk('CTX empty list is a valid first recording','service_role',null,$q$select public.record_message_context((select id from public.messages where id='{C1a}'), array[]::uuid[])::text$q$,'0');
+select t.fails('CTX user message cannot record an empty context list','service_role',null,$q$select public.record_message_context('{C1a_q}', array[]::uuid[])$q$);
+select t.fails('CTX user message cannot record a non-empty context list','service_role',null,$q$select public.record_message_context('{C1a_q}', array['{C1b}']::uuid[])$q$);
+select t.chk('CTX rejected user-message recordings leave no marker or rows','postgres',null,$q$select (context_recorded_at is null)::text||':'||(select count(*) from public.message_context where message_id='{C1a_q}') from public.messages where id='{C1a_q}'$q$,'true:0');
 
 -- ================= direct reads of a document that is being forgotten =================
 select t.works('WSR workspace','authenticated','A',$q$insert into public.workspaces(id,name) values ('{wsr}','wsr')$q$); select t.d('R1','A','rook'); select t.mk_ans('MR1','cv2','About rooks.'); select t.mk_src('sR1','MR1','cR1',false);
