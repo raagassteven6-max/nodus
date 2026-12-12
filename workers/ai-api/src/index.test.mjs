@@ -1,0 +1,111 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker from "./index.mjs";
+
+const env = {
+  SUPABASE_URL: "https://staging.example.supabase.co",
+  SUPABASE_ANON_KEY: "anon-test-key",
+  SUPABASE_SERVICE_ROLE_KEY: "sb_secret_test_key",
+  ALLOWED_ORIGINS: "https://app.example.test",
+};
+
+test("rejects unauthenticated chat requests before database access", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error("should_not_fetch"); };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: "00000000-0000-4000-8000-000000000001", message: "hello" }),
+    }), env);
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: "authentication_required" });
+    assert.equal(calls, 0);
+  } finally { globalThis.fetch = original; }
+});
+
+test("prevents cross-user conversation access", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    if (String(url).includes("/rest/v1/conversations?")) return Response.json([]);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        message: "private data",
+        scope: "vault",
+        idempotencyKey: "cross-user-test-0001",
+      }),
+    }), env);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: "conversation_not_found" });
+    const query = new URL(calls.find((c) => c.url.includes("/rest/v1/conversations?")).url).searchParams;
+    assert.equal(query.get("owner_id"), "eq.aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    assert.equal(calls.length, 2);
+  } finally { globalThis.fetch = original; }
+});
+
+test("prevents cross-user document ingestion and does not enqueue a job", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    if (String(url).includes("/rest/v1/documents?")) return Response.json([]);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/documents/ingest", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ documentId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }),
+    }), env);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: "document_not_found" });
+    assert.equal(calls.some((c) => c.url.includes("/processing_jobs")), false);
+  } finally { globalThis.fetch = original; }
+});
+
+test("returns CORS headers only to configured origins", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: true });
+  try {
+    const allowed = await worker.fetch(new Request("https://api.example.test/health", {
+      headers: { origin: "https://app.example.test" },
+    }), env);
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers.get("access-control-allow-origin"), "https://app.example.test");
+    const blocked = await worker.fetch(new Request("https://api.example.test/health", {
+      headers: { origin: "https://attacker.example" },
+    }), env);
+    assert.equal(blocked.status, 403);
+  } finally { globalThis.fetch = original; }
+});
+
+test("scheduled queue poll safely treats an empty queue as no work", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (String(url).includes("/rpc/claim_job")) return Response.json(null);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, env, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].includes("/rpc/claim_job"));
+  } finally { globalThis.fetch = original; }
+});
