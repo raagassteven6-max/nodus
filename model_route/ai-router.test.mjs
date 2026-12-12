@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chat, embed, routerModels } from "./ai-router.mjs";
+import { chat, embed, embedBatch, routerModels } from "./ai-router.mjs";
 
 const ok = (body) => new Response(JSON.stringify(body), { status: 200 });
 const fail = (status) => new Response("provider error", { status });
@@ -166,4 +166,54 @@ test("timeout setting is bounded", async () => {
     chat({}, { messages: [{ role: "user", content: "hi" }] }, { timeoutMs: 90_000 }),
     /timeoutMs/,
   );
+});
+
+
+test("Google batch embeddings use one bounded provider request and validate every 768-vector", async () => {
+  const calls = [];
+  const result = await embedBatch({ GEMINI_API_KEY: "g" }, ["one", "two"], {
+    logger: null, taskType: "RETRIEVAL_DOCUMENT",
+    fetch: async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) });
+      if (calls.length === 1) return fail(429);
+      return ok({ embeddings: [
+        { values: Array(768).fill(0.1) },
+        { values: Array(768).fill(0.2) },
+      ] });
+    },
+  });
+  assert.equal(result.unavailable, undefined);
+  assert.equal(result.embeddings.length, 2);
+  assert.ok(result.embeddings.every((item) => item.provider === "google" && item.dimensions === 768));
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every((call) => call.url.includes(":batchEmbedContents")));
+  assert.equal(calls[1].body.requests.length, 2);
+  assert.equal(calls[1].body.requests[0].taskType, "RETRIEVAL_DOCUMENT");
+  assert.equal(calls[1].body.requests[0].outputDimensionality, 768);
+});
+
+test("Google batch embeddings fail closed on incomplete or malformed provider output", async () => {
+  const calls = [];
+  const result = await embedBatch({ GEMINI_API_KEY: "g" }, ["one", "two"], {
+    logger: null,
+    fetch: async (url) => {
+      calls.push(url);
+      return ok({ embeddings: [{ values: Array(768).fill(0.1) }] });
+    },
+  });
+  assert.equal(result.unavailable, true);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every((url) => url.includes("generativelanguage")));
+});
+
+test("Google single embeddings use retrieval-query task type when requested", async () => {
+  let body;
+  await embed({ GEMINI_API_KEY: "g" }, "query", {
+    logger: null, taskType: "RETRIEVAL_QUERY",
+    fetch: async (_url, init) => {
+      body = JSON.parse(init.body);
+      return ok({ embedding: { values: Array(768).fill(0.3) } });
+    },
+  });
+  assert.equal(body.taskType, "RETRIEVAL_QUERY");
 });
