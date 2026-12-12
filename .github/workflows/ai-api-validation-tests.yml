@@ -1,0 +1,18 @@
+name: AI API validation tests
+on:
+  push:
+    branches: [main, "codex/backend-readiness-remediation"]
+    paths:
+      - "workers/ai-api/**"
+  pull_request:
+    paths:
+      - "workers/ai-api/**"
+jobs:
+  upload-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test workers/ai-api/src/file-validation.test.mjs
