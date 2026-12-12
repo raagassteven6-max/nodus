@@ -164,18 +164,29 @@ export async function chat(env, input, options = {}) {
       provider: "google", model,
       run: () => callGoogleChat(env, model, input, fetchImpl, ms),
     })),
-    ...GROQ_CHAT.map((model) => ({
+  ];
+  // Groq is eligible only after the account's Zero Data Retention setting has
+  // been independently verified and explicitly recorded in this Worker variable.
+  if (env.GROQ_ZDR_CONFIRMED === "true") {
+    attempts.push(...GROQ_CHAT.map((model) => ({
       provider: "groq", model,
       run: () => callOpenAiCompatible(GROQ_CHAT_URL, env.GROQ_API_KEY, model, input, fetchImpl, ms),
-    })),
-  ];
-  if (env.ALLOW_PAID === "true") {
+    })));
+  } else {
+    for (const model of GROQ_CHAT) skipped.push({ model, reason: "groq_zdr_not_confirmed" });
+  }
+
+  // OpenRouter is restricted to synthetic data. dataClass is an internal
+  // server-side option; callers must never derive it from a client request.
+  if (env.ALLOW_PAID === "true" && options.dataClass === "synthetic") {
     attempts.push({
       provider: "openrouter", model: PAID_CHAT, paid: true,
       run: () => callOpenAiCompatible(OPENROUTER_CHAT_URL, env.OPENROUTER_API_KEY, PAID_CHAT, input, fetchImpl, ms, true),
     });
-  } else {
+  } else if (env.ALLOW_PAID !== "true") {
     skipped.push({ model: PAID_CHAT, reason: "paid_fallback_disabled" });
+  } else {
+    skipped.push({ model: PAID_CHAT, reason: "openrouter_synthetic_only" });
   }
 
   for (const candidate of attempts) {
