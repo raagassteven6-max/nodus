@@ -31,6 +31,14 @@ function required(value: string | undefined, name: string): string {
   return value;
 }
 
+function supabaseAuthHeaders(key: string): Record<string, string> {
+  const headers: Record<string, string> = { apikey: key };
+  // New sb_secret_* keys are API keys, not JWTs; Supabase expects them on apikey only.
+  // Legacy service_role keys are JWTs and continue to use Authorization as well.
+  if (!key.startsWith("sb_secret_")) headers.Authorization = `Bearer ${key}`;
+  return headers;
+}
+
 function normalizeOne<T>(value: T | T[] | null): T | null {
   if (Array.isArray(value)) return value[0] ?? null;
   return value;
@@ -48,8 +56,7 @@ async function api(
     response = await fetch(`${base}${path}`, {
       ...init,
       headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
+        ...supabaseAuthHeaders(key),
         "Content-Type": "application/json",
         ...(init.headers ?? {}),
       },
@@ -135,7 +142,7 @@ async function storageObjectExists(env: Env, key: string): Promise<boolean> {
   let response: Response;
   try {
     response = await fetch(`${base}/storage/v1/object/info/vault/${encodedPath}`, {
-      headers: { apikey: secret, Authorization: `Bearer ${secret}` },
+      headers: supabaseAuthHeaders(secret),
     });
   } catch (error) {
     throw new RetryableError(`Storage metadata lookup failed: ${error instanceof Error ? error.message : String(error)}`);
