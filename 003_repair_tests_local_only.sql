@@ -1626,8 +1626,7 @@ create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expe
 declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
 create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
 begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
--- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
--- uses the real mark_storage_purged() with a claimed job instead.
+-- Test-only worker fixture: create a live lease and simulate confirmed Storage deletion.
 create function t.lease(doc text) returns void language sql as $$
   update public.processing_jobs
      set status='processing', claim_token=coalesce(claim_token,gen_random_uuid()),
@@ -1855,6 +1854,7 @@ select t.chk('F6 J2 purge recorded','service_role',null,$q$select public.mark_st
 update public.processing_jobs set status='permanent_failure', last_error='db down' where target_id=t.id('J2');
 select public.begin_forget(t.id('J2'), t.id('A'));
 select t.chk('F6 revived job keeps the Storage checkpoint','postgres',null,$q$select (storage_purged_at is not null)::text||':'||status from public.processing_jobs where target_id='{J2}'$q$,'true:queued');
+select t.purge('J2');
 select t.works('F6 finish_forget after revival','service_role',null,$q$select t.finish('J2','A')$q$);
 update public.processing_jobs set status='completed', claim_token=null, locked_until=null where target_id=t.id('J2');  -- (J2's own job closed, so it does not hold the per-owner Forget slot)
 -- lease lost: a stale worker cannot record the step
@@ -1893,6 +1893,7 @@ select t.chk('F4 ...and nothing was evaluated','postgres',null,$q$select count(*
 select public.evaluate_forget(t.id('O1'), t.id('A'));
 select t.chk('F4 other owner cannot read cut input','service_role',null,$q$select public.task_cut_input((select id from public.redaction_tasks where document_id='{O1}'),'{B}')::text$q$,'ERR P0002: task not found');
 select t.fails('F4 other owner cannot complete a task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where document_id='{O1}'),'{B}')$q$);
+select t.lease('O1');
 select t.works('F4 other owner finish_forget is a silent no-op','service_role',null,$q$select t.finish('O1','B')$q$);
 select t.chk('F4 ...and the document is still there','postgres',null,$q$select count(*)::text from public.documents where id='{O1}'$q$,'1');
 select t.fails('F4 browser cannot call begin_forget','authenticated','A',$q$select public.begin_forget('{O1}','{A}')$q$);
