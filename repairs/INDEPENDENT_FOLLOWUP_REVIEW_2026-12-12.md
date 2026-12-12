@@ -146,3 +146,38 @@ A first, deliberately narrow remediation pass has been applied on branch `codex/
 During controlled Neon validation, the review-branch copy of `001_core_schema.sql` was found to contain three malformed function terminators: `end; $;` instead of `end; $$;`. These occurred at the ends of `checkpoint_job`, `complete_job`, and `fail_job`. This is a source syntax defect, not a Neon parser quirk. The three terminators have now been corrected on this review branch only. The test harness had previously needed a temporary in-memory correction to get past this syntax error; that workaround is no longer needed for the current branch source. No change was made to `main`.
 
 **Validation note:** the prior partially executed Neon test branch is contaminated and its assertion totals are not valid as a full-suite result. A new clean Neon branch will be used for the next run. The earlier nine reported assertion failures were caused by missing test-helper schema privileges in the harness, but because the run was partial and the fixtures were subsequently mutated, those results are not counted as a pass or failure of the application SQL.
+
+
+## Controlled Neon validation — 2026-12-12
+
+**Environment:** Neon project `nodus-sql-lab` (`late-sound-74679454`), PostgreSQL 17.12, disposable branch `nodus-clean-validation-20261212` (`br-lively-cherry-bip4y9r2`), database `nodus_dev`. No Supabase project was accessed or changed.
+
+### Migration application
+
+- Supabase test stubs: 16 statements applied.
+- Root `001_core_schema.sql`: 127 parsed statements applied successfully after the three malformed `$;` terminators were corrected in the review branch. No temporary in-memory delimiter patch was needed for this run.
+- Root `002_message_context.sql`: 18 statements applied successfully.
+- Test helpers: 26 statements applied, with explicit scratch-role grants for the helper harness.
+
+This confirms the corrected root migrations parse and apply on PostgreSQL 17.12 with the test stubs. It is not proof of full Supabase compatibility.
+
+### Repair-suite execution outcome
+
+The repair test section parsed into 428 statements. The harness completed the run sequence, but it is **not a clean passing suite**:
+
+- Recorded assertions: **290 total — 268 pass, 22 fail**.
+- Three fixture statements for O1 documents (`OS1`, `OS2`, `OS3`) hit duplicate primary keys. The surrounding suite therefore has fixture-order/re-execution contamination and those statements did not complete on their individual retries.
+- Ten R3 malformed-remap assertions passed in the first R3 block. A second copy of those malformed-remap assertions appears after the valid mapping has already completed the task. Since `complete_redaction_task()` intentionally returns immediately for a task already marked `done`, those later duplicate assertions fail. This is a test-order/duplication defect, not evidence that the earlier validation checks failed. The first R3 block also verifies the exact one-to-one mapping successfully.
+- O1 has one count assertion failure: the fixture expected five remaining objects but observed six. The branch contained objects created by earlier storage-path tests, so this aggregate count is not isolated to the O1 fixture. The three orphan candidate names themselves matched the expected list.
+- Q1's “job unchanged” assertion failed because the test role `postgres` lacked SELECT privilege on helper table `t.q1`. This is a test-harness grant omission. The missing grant was added after the assertion, but the exact historical snapshot assertion could not be replayed after the Q1 test had advanced the job to a reclaimed/new lease.
+
+The run is therefore useful diagnostic evidence, but it must **not** be reported as a full-suite pass or a reliable final total for the SQL implementation. The duplicate R3 block, O1 fixture isolation/count, Q1 helper grants, and O1 duplicate fixture inserts must be corrected before a clean rerun. The test file should be executed once, from a fresh empty database, with a deterministic reset/fixture order.
+
+### Still not tested
+
+- Two-session lock-wait crossing lease expiry. The Neon SQL action used here does not provide a reliable way to hold two independent SQL sessions concurrently, so F-01's critical race remains unverified.
+- F-02 descendant propagation after review removal.
+- F-05 lease fencing for `finish_forget()`.
+- Real Supabase JWT/RLS/storage policy behavior, actual Storage API deletion, Worker behavior, and performance under realistic data volume.
+
+**Disposition:** Keep PR #1 draft and do not merge/deploy. The source delimiter correction is retained on the review branch. The current validation is partial and diagnostic only.
