@@ -226,14 +226,14 @@ This section supersedes the earlier diagnostic-only result of 290 assertions (26
 | Root `001_core_schema.sql` | 127 statements |
 | Root `002_message_context.sql` | 20 statements |
 | Test helper definitions | 28 statements |
-| Repair test section | 454 statements |
-| Recorded assertions | **275 / 275 passed** |
+| Repair test section | 459 statements |
+| Recorded assertions | **277 / 277 passed** |
 
-The final repair run recorded **275 total, 275 passed, 0 failed**. It completed once from the reset test-fixture state. No R3 assertions were removed to achieve this result.
+The final repair run recorded **277 total, 277 passed, 0 failed**. It completed once from the reset test-fixture state. No R3 assertions were removed to achieve this result.
 
 Specific regression coverage includes:
 - F-02: root answer removed after its source document is already deleted; first- and second-generation descendants redacted; unrelated sibling preserved; two durable derived tasks recorded at depths 1 and 2; retry creates no duplicate tasks.
-- F-05: expired lease cannot finish Forget and leaves the document present; existing F6 tests cover missing Storage checkpoint, valid lease, and successful finish.
+- F-05: wrong token and expired lease cannot finish Forget and both leave the document present; existing F6 tests cover missing Storage checkpoint, valid lease, and successful finish.
 - O1: isolated orphan candidates, exact bucket/key survivor count, minimum-age and limit bounds, idempotent sweep behavior.
 - Q1: helper snapshot grants and lease reclaim assertions.
 - R3: malformed remaps are rejected and the exact surviving-segment mapping assertions pass.
