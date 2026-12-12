@@ -47,8 +47,10 @@ begin
   if not found or j.job_type <> 'chunk' or j.status <> 'processing'
      or j.claim_token is distinct from p_token or j.locked_until is null
      or j.locked_until <= clock_timestamp() then return false; end if;
-  if jsonb_typeof(p_rows) <> 'array' or jsonb_array_length(p_rows) < 1
-     or jsonb_array_length(p_rows) > 50 then
+  if jsonb_typeof(p_rows) is distinct from 'array' then
+    raise exception 'chunk batch must be a JSON array' using errcode = '22023';
+  end if;
+  if jsonb_array_length(p_rows) < 1 or jsonb_array_length(p_rows) > 50 then
     raise exception 'invalid chunk batch size' using errcode = '22023';
   end if;
   if exists (
@@ -123,7 +125,7 @@ begin
   select * into j from public.processing_jobs where id = p_job for update;
   if not found or j.status <> 'processing' or j.claim_token is distinct from p_token
      or j.locked_until is null or j.locked_until <= clock_timestamp() then return false; end if;
-  if p_status not in ('indexing','ready','ready_keyword_only','failed') then
+  if p_status is null or p_status not in ('indexing','ready','ready_keyword_only','failed') then
     raise exception 'invalid job document status' using errcode = '22023';
   end if;
   update public.documents set status = p_status, status_detail = left(p_detail,120),
