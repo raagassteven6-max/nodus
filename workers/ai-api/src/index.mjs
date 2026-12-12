@@ -264,14 +264,15 @@ async function stageExtract(env, job) {
   if (valid.size !== Number(doc.file_size)) throw new Error("file_size_mismatch");
   if (await sha256(bytes) !== doc.sha256) throw new Error("file_hash_mismatch");
   const extracted = await extractDocument(bytes, valid.extension);
-  const extractedKey = `${job.owner_id}/extracted/${doc.id}.txt`;
+  const extractedHash = await sha256(new TextEncoder().encode(extracted.text));
+  const extractedKey = `${job.owner_id}/extracted/${doc.id}/${extractedHash}.txt`;
   await renewJobLease(env, job, "extract:storage-write");
   await storageUploadText(env, extractedKey, extracted.text);
   await renewJobLease(env, job, "extract:document-contents");
   await fencedJobRpc(env, job, "write_document_contents_for_job", {
     p_row: {
       document_id: doc.id, owner_id: job.owner_id, text_object_key: extractedKey,
-      structure: extracted.structure ?? {}, content_sha256: await sha256(new TextEncoder().encode(extracted.text)),
+      structure: extracted.structure ?? {}, content_sha256: extractedHash,
       warnings: [], parser_name: extracted.parser, parser_version: extracted.version,
     },
   });
