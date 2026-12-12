@@ -1412,7 +1412,7 @@ select t.fails('A cannot post a message with fully_redacted preset','authenticat
 select t.fails('A cannot read embeddings','authenticated','A',$q$select count(*) from public.chunk_embeddings$q$);
 select t.fails('A cannot call begin_forget','authenticated','A',$q$select public.begin_forget('{d1}', '{A}')$q$);
 select t.fails('A cannot call claim_job','authenticated','A',$q$select public.claim_job('x')$q$);
-select t.fails('A cannot call finish_forget','authenticated','A',$q$select t.finish('{d1}','A')$q$);
+select t.fails('A cannot call finish_forget','authenticated','A',$q$select t.finish('d1','A')$q$);
 select t.fails('A cannot set last_activity_at','authenticated','A',$q$update public.conversations set last_activity_at=now()+interval '1 year' where id='{cvA}'$q$);
 select t.fails('anon cannot read documents','anon',null,$q$select count(*) from public.documents$q$);
 select t.fails('anon cannot search','anon',null,$q$select * from public.search_chunks_keyword('banana')$q$);
@@ -1513,7 +1513,7 @@ select t.works('lineage for forget scenario','service_role',null,$q$
 select t.works('segment sources','service_role',null,$q$insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id) values
   ('{seg1}','{sF1}','{mF1}','{d3}','{A}'),('{seg2}','{sG1}','{mF1}','{d4}','{A}')$q$);
 select t.fails('hard delete blocked while lineage exists','service_role',null,$q$delete from public.documents where id='{d3}'$q$);
-select t.fails('finish_forget refused before tombstone','service_role',null,$q$select t.finish('{d3}','A')$q$);
+select t.fails('finish_forget refused before tombstone','service_role',null,$q$select t.finish('d3','A')$q$);
 insert into t.kv select 'act_before_forget', last_activity_at::text from public.conversations where id=t.id('cvA');
 insert into t.ids select 'fjobid', public.begin_forget(t.id('d3'), t.id('A'));
 select t.chk('doc tombstoned','service_role',null,$q$select status||(deleted_at is not null)::text from public.documents where id='{d3}'$q$,'deletingtrue');
@@ -1534,10 +1534,10 @@ select t.works('A rename of tombstoned doc is a silent no-op','authenticated','A
 select t.chk('tombstoned title unchanged','service_role',null,$q$select title from public.documents where id='{d3}'$q$,'Forget me');
 select t.chk('search hides tombstoned doc','authenticated','A',$q$select count(*) from public.search_chunks_keyword('mango','vault')$q$,'0');
 select t.chk('search hides tombstoned doc (workspace)','authenticated','A',$q$select count(*) from public.search_chunks_keyword('mango','workspace','{w1}')$q$,'0');
-select t.fails('finish_forget blocked by pending tasks','service_role',null,$q$select t.finish('{d3}','A')$q$);
+select t.fails('finish_forget blocked by pending tasks','service_role',null,$q$select t.finish('d3','A')$q$);
 select t.fails('direct delete blocked (lineage + pending tasks)','service_role',null,$q$delete from public.documents where id='{d3}'$q$);
 select t.fails('redaction refused before comparison (evaluate_forget not run)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{mF1}'), '{A}', md5((select content from public.messages where id='{mF1}')), 'x')$q$);
-select t.fails('finish_forget refused before comparison','service_role',null,$q$select t.finish('{d3}','A')$q$);
+select t.fails('finish_forget refused before comparison','service_role',null,$q$select t.finish('d3','A')$q$);
 select t.chk('A cannot call evaluate_forget','authenticated','A',$q$select public.evaluate_forget('{d3}', '{A}')::text$q$,'ERR 42501: permission denied for function evaluate_forget');
 insert into t.kv select 'eval1', public.evaluate_forget(t.id('d3'), t.id('A'))::text;
 select t.chk('evaluated 3, none deferred','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'3/0');
@@ -1556,7 +1556,7 @@ select t.chk('mF1 text is the first redaction','service_role',null,$q$select con
 select t.chk('mF1 marked redacted','service_role',null,$q$select (redacted_at is not null)::text from public.messages where id='{mF1}'$q$,'true');
 select t.chk('seg1 (d3) gone, seg2 (d4) kept & remapped','service_role',null,$q$select count(*)||':'||min(start_offset)||'-'||min(end_offset) from public.message_segments where message_id='{mF1}'$q$,'1:0-19');
 select t.chk('d4 attribution untouched','service_role',null,$q$select count(*)::text from public.segment_sources where document_id='{d4}'$q$,'1');
-select t.fails('finish still blocked (2 tasks pending)','service_role',null,$q$select t.finish('{d3}','A')$q$);
+select t.fails('finish still blocked (2 tasks pending)','service_role',null,$q$select t.finish('d3','A')$q$);
 select t.works('redact mF3 whole','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{mF3}'), '{A}', md5((select content from public.messages where id='{mF3}')), '[Answer removed: its source was deleted]')$q$);
 insert into t.ids select 'tk_mF2', id from public.redaction_tasks where message_id=t.id('mF2');
 select t.chk('A sees exactly the review item (mF2)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'1');
@@ -1568,7 +1568,7 @@ select t.fails('A cannot remove after keeping','authenticated','A',$q$select pub
 select t.chk('mF2 text untouched','service_role',null,$q$select content from public.messages where id='{mF2}'$q$,'Unrelated answer from retrieved context.');
 select t.ok('redaction + finish did not move conversation activity', (select last_activity_at = (select v::timestamptz from t.kv where k='act_mid') from public.conversations where id=t.id('cvA')));
 select t.purge('d3');
-select t.works('finish_forget','service_role',null,$q$select t.finish('{d3}','A')$q$);
+select t.works('finish_forget','service_role',null,$q$select t.finish('d3','A')$q$);
 select t.chk('doc gone','service_role',null,$q$select count(*)::text from public.documents where id='{d3}'$q$,'0');
 select t.chk('chunks gone','service_role',null,$q$select count(*)::text from public.chunks where document_id='{d3}'$q$,'0');
 select t.chk('embeddings gone','service_role',null,$q$select count(*)::text from public.chunk_embeddings where document_id='{d3}'$q$,'0');
@@ -1581,7 +1581,7 @@ select t.chk('audit rows survive (ids only)','service_role',null,$q$select strin
 select t.chk('mF3 replaced by fixed placeholder','service_role',null,$q$select content from public.messages where id='{mF3}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
 select t.chk('forgotten text is in no message','service_role',null,$q$select count(*)::text from public.messages where content ilike '%mango%'$q$,'0');
 select t.purge('d3');
-select t.works('finish_forget twice is a no-op','service_role',null,$q$select t.finish('{d3}','A')$q$);
+select t.works('finish_forget twice is a no-op','service_role',null,$q$select t.finish('d3','A')$q$);
 select t.chk('begin_forget on gone doc errors','service_role',null,$q$select public.begin_forget('{d3}', '{A}')::text$q$,'ERR P0002: document not found');
 
 -- forgetting while the document is still being prepared in the browser
@@ -1595,7 +1595,7 @@ select t.works('browser status move on tombstoned doc is a silent no-op','authen
 select t.chk('d5 still deleting','service_role',null,$q$select status from public.documents where id='{d5}'$q$,'deleting');
 select t.works('evaluate (nothing to do)','service_role',null,$q$select public.evaluate_forget('{d5}', '{A}')$q$);
 select t.purge('d5');
-select t.works('finish_forget (no lineage)','service_role',null,$q$select t.finish('{d5}','A')$q$);
+select t.works('finish_forget (no lineage)','service_role',null,$q$select t.finish('d5','A')$q$);
 select t.chk('d5 and its chunk gone','service_role',null,$q$select ((select count(*) from public.documents where id='{d5}')+(select count(*) from public.chunks where document_id='{d5}'))::text$q$,'0');
 
 -- ===== 8. other integrity =====
