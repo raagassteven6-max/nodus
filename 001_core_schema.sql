@@ -956,7 +956,7 @@ begin
 end $$;
 
 create function public.finish_forget(p_document_id uuid, p_owner uuid, p_job_id uuid, p_token uuid)
-returns void language plpgsql security definer set search_path = '' as $
+returns void language plpgsql security definer set search_path = '' as $$
 declare d public.documents; j public.processing_jobs;
 begin
   if p_owner is null or p_job_id is null or p_token is null then
@@ -993,7 +993,7 @@ begin
   delete from public.segment_sources where document_id = d.id;
   delete from public.message_sources where document_id = d.id;
   delete from public.documents where id = d.id;           -- cascades chunks, vectors, contents, links
-end; $;
+end; $$;
 
 -- =====================================================================
 -- ACCESS: table grants + Row Level Security
