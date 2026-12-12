@@ -1,0 +1,16 @@
+{
+  "name": "nodus-ai-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/*.test.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "mammoth": "1.13.1",
+    "pdfjs-dist": "6.5.438"
+  },
+  "devDependencies": {
+    "wrangler": "4.56.0"
+  }
+}
