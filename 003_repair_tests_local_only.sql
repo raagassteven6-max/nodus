@@ -2160,6 +2160,13 @@ select t.chk('F2 propagation records graph depth','postgres',null,$q$select stri
 select t.works('F2 repeat owner removal is idempotent','authenticated','A',$q$select public.review_remove_answer('{FROOT_TASK}')$q$);
 select t.chk('F2 repeat does not duplicate descendants','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{FD}' and origin='derived'$q$,'2');
 
+-- ================= F5: a valid lease is required, not merely a matching job =================
+select t.d('F5_BAD','A','a source used to test a stale worker token');
+select t.be('F5_BAD');
+select t.purge('F5_BAD');
+select t.chk('F5 wrong token cannot finish Forget','service_role',null,$q$select public.finish_forget('{F5_BAD}','{A}',(select id from public.processing_jobs where target_id='{F5_BAD}'),gen_random_uuid())::text$q$,'ERR 55000: Forget job lease is missing, expired, or no longer owned');
+select t.chk('F5 wrong token leaves document present','postgres',null,$q$select count(*)::text from public.documents where id='{F5_BAD}'$q$,'1');
+
 -- ================= P1: approved placeholder wording, exact =================
 select t.ok('P1 _redact_whole uses the approved wording', position('[Answer removed because it may contain information derived from a deleted source.]' in pg_get_functiondef('public._redact_whole(uuid,text)'::regprocedure)) > 0);
 select t.ok('P1 the old wording is gone from every public function', not exists (select 1 from pg_proc p join pg_namespace n on n.oid=p.pronamespace and n.nspname='public' where p.prosrc like '%it may have used a source you deleted%'));
