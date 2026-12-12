@@ -25,7 +25,7 @@ The service-role key must never be committed or placed in client code. Set `WORK
 
 ## Local unit tests
 
-Run `node --test src/cut.test.mjs`.
+Run `node --test src/*.test.mjs`.
 
 These tests cover deterministic citation-span cutting and offset remapping. They do not replace staging tests against Auth, RLS, Storage, or concurrent workers.
 
