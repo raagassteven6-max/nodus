@@ -52,9 +52,9 @@ jobs:
         working-directory: workers/ai-api
     env:
       CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CF_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
       SUPABASE_URL_SECRET: ${{ secrets.SUPABASE_URL }}
       SUPABASE_ANON_KEY_SECRET: ${{ secrets.SUPABASE_ANON_KEY }}
       SUPABASE_SERVICE_ROLE_KEY_SECRET: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -67,7 +67,7 @@ jobs:
           node-version: 22
       - run: npm install --ignore-scripts
       - name: Deploy only when the staging deploy token and runtime credentials are configured
-        if: ${{ env.CF_API_TOKEN != '' && env.CF_ACCOUNT_ID != '' && env.SUPABASE_URL_SECRET != '' && env.SUPABASE_ANON_KEY_SECRET != '' && env.SUPABASE_SERVICE_ROLE_KEY_SECRET != '' && env.GEMINI_API_KEY_SECRET != '' }}
+        if: ${{ env.CF_API_TOKEN != '' && env.SUPABASE_URL_SECRET != '' && env.SUPABASE_ANON_KEY_SECRET != '' && env.SUPABASE_SERVICE_ROLE_KEY_SECRET != '' && env.GEMINI_API_KEY_SECRET != '' }}
         run: |
           npx wrangler deploy
           put_secret() {
@@ -81,6 +81,6 @@ jobs:
           put_secret GEMINI_API_KEY "$GEMINI_API_KEY_SECRET"
           put_secret GROQ_API_KEY "$GROQ_API_KEY_SECRET"
       - name: Report missing deployment credentials
-        if: ${{ env.CF_API_TOKEN == '' || env.CF_ACCOUNT_ID == '' || env.SUPABASE_URL_SECRET == '' || env.SUPABASE_ANON_KEY_SECRET == '' || env.SUPABASE_SERVICE_ROLE_KEY_SECRET == '' || env.GEMINI_API_KEY_SECRET == '' }}
+        if: ${{ env.CF_API_TOKEN == '' || env.SUPABASE_URL_SECRET == '' || env.SUPABASE_ANON_KEY_SECRET == '' || env.SUPABASE_SERVICE_ROLE_KEY_SECRET == '' || env.GEMINI_API_KEY_SECRET == '' }}
         run: |
-          echo "Staging deploy skipped: configure Cloudflare token/account and Supabase URL/anon/service-role plus Gemini API key in the nodus-staging GitHub environment."
+          echo "Staging deploy skipped: configure Cloudflare API token and Supabase URL/anon/service-role plus Gemini API key in the nodus-staging GitHub environment."
