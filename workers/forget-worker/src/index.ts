@@ -287,27 +287,29 @@ async function runForget(env: Env, job: Job): Promise<void> {
     limit: String(MAX_TASKS_PER_DOCUMENT + 1),
   });
   const tasks = await api(env, `/rest/v1/redaction_tasks?${taskQuery}`) as RedactionTask[];
-  if (exceedsTaskLimit(tasks.length, MAX_TASKS_PER_RUN)) {
-    throw new RetryableError("Forget has more than one bounded batch of redaction tasks; split-batch support is required before proceeding");
+  if (exceedsTaskLimit(tasks.length, MAX_TASKS_PER_DOCUMENT)) {
+    throw new Error("Forget has more than 100 pending redaction tasks; refusing to process an unbounded document");
   }
 
+  const batch = selectTaskBatch(tasks, MAX_TASKS_PER_INVOCATION);
   let completedTasks = 0;
-  for (const task of tasks) {
+  for (const task of batch) {
     await checkpoint(env, job, "redacting", {
       document_id: job.target_id,
       completed_tasks: completedTasks,
-      total_tasks: tasks.length,\n      batch_tasks: batch.length,
+      total_tasks: tasks.length,
+      batch_tasks: batch.length,
     });
     await processTask(env, job, task);
     completedTasks += 1;
   }
 
-  // Awaiting-review tasks intentionally remain intact and are visible to the owner.
+  // Pending evaluated tasks may span several invocations; do not purge Storage or
+  // finalize the document until every pending redaction task has completed.
   const remaining = await api(env, `/rest/v1/redaction_tasks?${new URLSearchParams({
     select: "id",
     document_id: `eq.${job.target_id}`,
     owner_id: `eq.${job.owner_id}`,
-    evaluated_at: "is.null",
     status: "eq.pending",
     limit: "1",
   })}`) as unknown[];
