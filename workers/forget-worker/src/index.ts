@@ -1,5 +1,5 @@
 import { cutSegments } from "./cut.mjs";
-import { normalizeClaimedJob } from "./job.mjs";
+import { normalizeClaimedJob, exceedsTaskLimit } from "./job.mjs";
 
 interface Env {
   SUPABASE_URL: string;
@@ -283,10 +283,10 @@ async function runForget(env: Env, job: Job): Promise<void> {
     status: "eq.pending",
     evaluated_at: "not.is.null",
     order: "created_at.asc",
-    limit: String(MAX_TASKS_PER_RUN),
+    limit: String(MAX_TASKS_PER_RUN + 1),
   });
   const tasks = await api(env, `/rest/v1/redaction_tasks?${taskQuery}`) as RedactionTask[];
-  if (tasks.length >= MAX_TASKS_PER_RUN) {
+  if (exceedsTaskLimit(tasks.length, MAX_TASKS_PER_RUN)) {
     throw new RetryableError("Forget has more than one bounded batch of redaction tasks; split-batch support is required before proceeding");
   }
 
