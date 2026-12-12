@@ -7,7 +7,7 @@ Cloudflare Worker that consumes only `forget` jobs from Nodus' durable PostgreSQ
 - Scheduled execution only; there is no public HTTP handler.
 - One job is claimed per scheduled invocation.
 - The Worker uses the Supabase service-role key only from encrypted Worker secrets.
-- Every database transition is performed through the lease-fenced RPCs in migrations 001/002.
+- Every database transition is performed through the lease-fenced RPCs in migrations 001/002/003.
 - Document objects are removed through the Supabase Storage API; the Worker never deletes rows from `storage.objects`.
 - Review-pending answers are intentionally left for the owner. They do not block document deletion.
 - A lost/expired lease stops the Worker before any subsequent mutation. SQL RPCs independently fence every sensitive transition.
