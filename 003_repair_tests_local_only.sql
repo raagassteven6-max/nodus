@@ -1660,6 +1660,28 @@ end $$;
 
 grant usage on schema storage, auth, public to postgres;
 
+-- ===== 005_worker_batch_continuation.sql =====
+begin;
+create or replace function public.fail_job(p_job uuid,p_token uuid,p_error text,p_permanent boolean default false)
+returns boolean language plpgsql security definer set search_path = '' as $
+declare jj public.processing_jobs;
+begin
+  select * into jj from public.processing_jobs where id=p_job for update;
+  if not found or jj.claim_token is distinct from p_token or jj.status <> 'processing'
+     or jj.locked_until is null or jj.locked_until <= clock_timestamp() then return false; end if;
+  update public.processing_jobs
+     set status=case when p_permanent or attempt_count >= max_attempts then 'permanent_failure' else 'retryable_failure' end,
+         last_error=left(p_error,2000),
+         next_retry_at=case when p_error like 'Forget batch continuation:%' then clock_timestamp()
+           else clock_timestamp()+(least(3600,30*power(2,attempt_count))*(0.5+random()))*interval '1 second' end,
+         claim_token=null,locked_until=null,locked_by=null
+   where id=p_job and claim_token=p_token and status='processing';
+  return found;
+end; $;
+revoke all on function public.fail_job(uuid,uuid,text,boolean) from public,anon,authenticated;
+grant execute on function public.fail_job(uuid,uuid,text,boolean) to service_role;
+commit;
+
 -- ===== vhelpers.sql =====
 create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
   insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
@@ -2225,6 +2247,20 @@ select t.chk('Q1 ...every refused call left the job exactly as it was','postgres
 select t.chk('Q1 another worker can reclaim it (token changes, attempt counted)','service_role',null,$q$select ((public.claim_job('wr', interval '5 minutes', array['forget'])).id = '{lqj}')::text$q$,'true');
 select t.chk('Q1 the old token stays dead after the reclaim','service_role',null,$q$select public.checkpoint_job('{lqj}','{lqt}','stage3','{}'::jsonb)::text$q$,'false');
 select t.chk('Q1 the new owner of the lease works normally','service_role',null,$q$select public.checkpoint_job('{lqj}',(select claim_token from public.processing_jobs where id='{lqj}'),'stage4','{"n":4}'::jsonb)::text$q$,'true');
+
+-- ================= Worker continuation: a bounded batch is immediately eligible =================
+select t.d('BC','A','badger');
+select public.begin_forget(t.id('BC'),t.id('A'));
+select t.lease('BC');
+select t.ok('BC fail_job accepts a continuation release',
+  (select public.fail_job(id,claim_token,'Forget batch continuation: 5 pending redaction tasks remain',false)
+     from public.processing_jobs where target_id=t.id('BC') and job_type='forget'));
+select t.chk('BC continuation does not incur exponential retry delay','postgres',null,
+  $q$select status||':'||(next_retry_at<=clock_timestamp())::text from public.processing_jobs where target_id='{BC}'$q$,
+  'retryable_failure:true');
+select t.purge('BC');
+select t.works('BC continuation fixture can still finish after a fresh lease','service_role',null,
+  $q$select t.finish('BC','A')$q$);
 
 -- ===== summary.sql =====
 \echo ===== SUMMARY =====
