@@ -6,7 +6,7 @@ begin;
 create or replace function public.write_document_contents_for_job(
   p_job uuid, p_token uuid, p_row jsonb
 ) returns boolean
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security invoker set search_path = '' as $
 declare j public.processing_jobs; r record;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
@@ -33,6 +33,7 @@ begin
     warnings = excluded.warnings, parser_name = excluded.parser_name,
     parser_version = excluded.parser_version, extracted_at = clock_timestamp()
   where public.document_contents.owner_id = excluded.owner_id;
+  if not found then raise exception 'document-content upsert conflict' using errcode = '23505'; end if;
   return true;
 end;
 $$;
@@ -40,7 +41,7 @@ $$;
 create or replace function public.write_chunks_for_job(
   p_job uuid, p_token uuid, p_rows jsonb
 ) returns boolean
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security invoker set search_path = '' as $
 declare j public.processing_jobs; n integer;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
@@ -73,6 +74,9 @@ begin
     chunker_version = excluded.chunker_version, content_sha256 = excluded.content_sha256
   where public.chunks.owner_id = excluded.owner_id;
   get diagnostics n = row_count;
+  if n <> jsonb_array_length(p_rows) then
+    raise exception 'chunk upsert scope conflict' using errcode = '23505';
+  end if;
   return true;
 end;
 $$;
@@ -80,7 +84,7 @@ $$;
 create or replace function public.write_embedding_for_job(
   p_job uuid, p_token uuid, p_row jsonb
 ) returns boolean
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security invoker set search_path = '' as $
 declare j public.processing_jobs; r record;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
@@ -111,6 +115,7 @@ begin
     input_format_version = excluded.input_format_version, embedding = excluded.embedding
   where public.chunk_embeddings.owner_id = excluded.owner_id
     and public.chunk_embeddings.document_id = excluded.document_id;
+  if not found then raise exception 'embedding upsert scope conflict' using errcode = '23505'; end if;
   return true;
 end;
 $$;
@@ -119,7 +124,7 @@ create or replace function public.set_document_status_for_job(
   p_job uuid, p_token uuid, p_status text, p_detail text default null,
   p_parser_name text default null, p_parser_version text default null
 ) returns boolean
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security invoker set search_path = '' as $
 declare j public.processing_jobs;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
@@ -139,7 +144,7 @@ $$;
 create or replace function public.enqueue_job_for_job(
   p_job uuid, p_token uuid, p_type text, p_idempotency_key text, p_checkpoint jsonb default '{}'::jsonb
 ) returns boolean
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security invoker set search_path = '' as $
 declare j public.processing_jobs; inserted_id uuid; existing public.processing_jobs;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
