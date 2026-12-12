@@ -24,6 +24,11 @@ begin
   end if;
 end $$;
 
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
 -- ---------- configurable history length (per conversation; the backend default is 2) ----------
 alter table public.conversations
   add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
@@ -74,13 +79,18 @@ end $$;
 create trigger message_context_check before insert on public.message_context
   for each row execute function public.check_message_context();
 
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
 -- Backend records exactly what it put in the prompt. p_context is in prompt order.
 -- Rules (the list is a fact about one prompt, so it is not editable after the fact):
 --   * the same list again                      -> no-op (safe retry)
 --   * first recording for this answer          -> stored
 --   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
 --     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
---   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
 --   * nulls, duplicates, the answer itself in the list              -> refused
 -- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
 create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
@@ -102,8 +112,12 @@ begin
   if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
 
   existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
-  if existing = want then return coalesce(array_length(want, 1), 0); end if;
-  if cardinality(existing) > 0 then
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
     if m.status not in ('pending', 'processing') then
       raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
     end if;
@@ -113,6 +127,7 @@ begin
     insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
     values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
   end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
   return coalesce(array_length(want, 1), 0);
 end $$;
 

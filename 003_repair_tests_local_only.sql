@@ -8,7 +8,7 @@ create schema auth; create schema storage;
 create table auth.users (id uuid primary key default gen_random_uuid(), email text);
 create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true),'')::uuid $$;
 create table storage.buckets (id text primary key, name text, public boolean, file_size_limit bigint);
-create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text);
+create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text, created_at timestamptz not null default now());
 alter table storage.objects enable row level security;
 create function storage.foldername(name text) returns text[] language sql as $$ select string_to_array(name,'/') $$;
 grant usage on schema auth, storage, public to anon, authenticated;
@@ -20,7 +20,7 @@ alter default privileges in schema public grant execute on functions to anon, au
 grant usage on schema public, auth, storage to service_role;
 grant all on all tables in schema storage to service_role;
 
--- ===== /home/claude/notebook-db/001_core_schema.sql =====
+-- ===== 001_core_schema.sql =====
 -- =====================================================================
 -- Personal Notebook - Migration 001 (v2): core schema
 -- STATUS: PROPOSED. Not approved. Tested only on a local scratch Postgres,
@@ -52,6 +52,13 @@ grant all on all tables in schema storage to service_role;
 -- =====================================================================
 
 begin;
+
+do $$
+begin
+  if current_setting('server_version_num')::int < 150000 then
+    raise exception 'Postgres 15+ required (composite ON DELETE SET NULL (column)); this server is %', current_setting('server_version');
+  end if;
+end $$;
 
 create schema if not exists extensions;
 create extension if not exists vector with schema extensions;
@@ -250,9 +257,16 @@ create table public.conversations (
   last_activity_at timestamptz not null default now(),   -- moved only by new messages / message status changes
   created_at       timestamptz not null default now(),
   updated_at       timestamptz not null default now(),  -- any row change (rename, etc.)
+  -- Set only by the workspace-delete trigger below: the conversation was detached from a workspace that no longer exists.
+  former_workspace_name text,
+  workspace_deleted_at  timestamptz,
   constraint conversations_id_owner_uq unique (id, owner_id),
-  -- RESTRICT: a workspace with conversations cannot be deleted until the owner decides what happens to them
-  foreign key (workspace_id, owner_id) references public.workspaces(id, owner_id) on delete restrict
+  -- both or neither. (Not tied to workspace_id: the delete trigger writes them while the row still points at the workspace;
+  -- the browser has no write access to either column and cannot change workspace_id.)
+  constraint conversations_detached_state check ((former_workspace_name is null) = (workspace_deleted_at is null)),
+  -- Deleting a workspace DETACHES its conversations (workspace_id -> null, owner_id kept). Messages, context, citations and
+  -- Vault documents are untouched. This is not Forget and never redacts anything.
+  foreign key (workspace_id, owner_id) references public.workspaces(id, owner_id) on delete set null (workspace_id)
 );
 create index conversations_owner_activity_idx on public.conversations (owner_id, last_activity_at desc);
 
@@ -367,6 +381,19 @@ create index redaction_tasks_review_idx on public.redaction_tasks (owner_id) whe
 create trigger documents_updated_at       before update on public.documents       for each row execute function public.set_updated_at();
 create trigger workspaces_updated_at      before update on public.workspaces      for each row execute function public.set_updated_at();
 create trigger conversations_updated_at   before update on public.conversations   for each row execute function public.set_updated_at();
+
+-- BEFORE DELETE fires before the foreign key's SET NULL, so the conversation still points at the workspace here:
+-- remember its name and the moment it was deleted so the app can show "Workspace deleted: <name>".
+create function public._workspace_remember_name() returns trigger
+language plpgsql security definer set search_path = '' as $$
+begin
+  update public.conversations
+     set former_workspace_name = old.name, workspace_deleted_at = now()
+   where workspace_id = old.id and owner_id = old.owner_id;
+  return old;
+end $$;
+create trigger workspaces_remember_name before delete on public.workspaces
+  for each row execute function public._workspace_remember_name();
 create trigger processing_jobs_updated_at before update on public.processing_jobs for each row execute function public.set_updated_at();
 
 -- Conversation activity: one mechanism. New message, or a message's status change, moves it.
@@ -484,7 +511,7 @@ returns boolean language plpgsql security definer set search_path = '' as $$
 begin
   update public.processing_jobs
      set stage = p_stage, checkpoint = coalesce(p_checkpoint, checkpoint), locked_until = now() + p_lease
-   where id = p_job and claim_token = p_token and status = 'processing';
+   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
   return found;
 end; $$;
 
@@ -492,13 +519,13 @@ create function public.complete_job(p_job uuid, p_token uuid)
 returns boolean language plpgsql security definer set search_path = '' as $$
 declare jj public.processing_jobs;
 begin
-  select * into jj from public.processing_jobs where id = p_job and claim_token = p_token and status = 'processing' for update;
+  select * into jj from public.processing_jobs where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now() for update;
   if found and jj.job_type = 'forget' and exists (select 1 from public.documents where id = jj.target_id) then
     raise exception 'forget job cannot complete: the document still exists (finish_forget has not run)' using errcode = '55000';
   end if;
   update public.processing_jobs
      set status = 'completed', claim_token = null, locked_until = null, locked_by = null
-   where id = p_job and claim_token = p_token and status = 'processing';
+   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
   return found;
 end; $$;
 
@@ -510,7 +537,7 @@ begin
          last_error = left(p_error, 2000),
          next_retry_at = now() + (least(3600, 30 * power(2, attempt_count)) * (0.5 + random())) * interval '1 second',
          claim_token = null, locked_until = null, locked_by = null
-   where id = p_job and claim_token = p_token and status = 'processing';
+   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
   return found;
 end; $$;
 
@@ -748,7 +775,7 @@ declare t public.redaction_tasks;
 begin
   select * into t from public.redaction_tasks where id = p_task;
   update public.messages
-     set content = '[Answer removed: it may have used a source you deleted.]', redacted_at = now(), fully_redacted = true
+     set content = '[Answer removed because it may contain information derived from a deleted source.]', redacted_at = now(), fully_redacted = true
    where id = t.message_id;
   delete from public.segment_sources where message_id = t.message_id;
   delete from public.message_segments where message_id = t.message_id;
@@ -812,13 +839,34 @@ begin
   -- surviving segments = those with a source other than this document
   select count(*) into n_surv from public.message_segments g where g.message_id = m.id
      and exists (select 1 from public.segment_sources x where x.segment_id = g.id and x.document_id <> t.document_id);
+  if p_remap is null or jsonb_typeof(p_remap) <> 'array' then
+    raise exception 'remap must be a JSON array' using errcode = '22023';
+  end if;
+  -- every entry well-formed: three integer fields, nothing missing (a missing field would make the range test NULL, not false)
+  if exists (select 1 from jsonb_array_elements(p_remap) e
+              where jsonb_typeof(e) <> 'object'
+                 or e->>'segment_id' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                 or e->>'start' !~ '^[0-9]{1,9}$' or e->>'end' !~ '^[0-9]{1,9}$') then
+    raise exception 'remap entries must be {segment_id, start, end} with a uuid and non-negative integers' using errcode = '22023';
+  end if;
   select count(*) into n_remap from jsonb_array_elements(p_remap);
-  if n_remap <> n_surv or exists (
+  -- exactly the surviving set: no repeats, nothing missing, nothing extra, ranges inside the new text, and each range holds
+  -- the SAME text the segment had before (a surviving citation must still point at the words it was written for)
+  if n_remap <> n_surv
+     or (select count(distinct e->>'segment_id') from jsonb_array_elements(p_remap) e) <> n_remap
+     or exists (
        select 1 from jsonb_array_elements(p_remap) e
         where not exists (select 1 from public.message_segments g where g.id = (e->>'segment_id')::uuid and g.message_id = m.id
                             and exists (select 1 from public.segment_sources x where x.segment_id = g.id and x.document_id <> t.document_id))
-           or (e->>'start')::int < 0 or (e->>'end')::int <= (e->>'start')::int or (e->>'end')::int > length(p_new_content)) then
+           or (e->>'end')::int <= (e->>'start')::int or (e->>'end')::int > length(p_new_content)) then
     raise exception 'remap must list every surviving segment exactly once, inside the new text' using errcode = '22023';
+  end if;
+  if exists (
+       select 1 from jsonb_array_elements(p_remap) e
+         join public.message_segments g on g.id = (e->>'segment_id')::uuid
+        where substr(p_new_content, (e->>'start')::int + 1, (e->>'end')::int - (e->>'start')::int)
+              is distinct from substr(m.content, g.start_offset + 1, g.end_offset - g.start_offset)) then
+    raise exception 'a surviving segment''s text changed: its new range must hold the same words' using errcode = '22023';
   end if;
   -- the passages being removed must really be gone from the new text
   for cutseg in select substr(m.content, g.start_offset + 1, g.end_offset - g.start_offset) as txt
@@ -903,7 +951,7 @@ language plpgsql security definer set search_path = '' as $$
 declare jj public.processing_jobs;
 begin
   select * into jj from public.processing_jobs
-   where id = p_job and claim_token = p_token and status = 'processing' and job_type = 'forget' for update;
+   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now() and job_type = 'forget' for update;
   if not found then return false; end if;
   if not exists (select 1 from public.documents where id = jj.target_id and owner_id = jj.owner_id and deleted_at is not null) then
     raise exception 'document is not tombstoned' using errcode = '55000';
@@ -1014,7 +1062,7 @@ create policy workspace_documents_upd on public.workspace_documents for update t
 create policy workspace_documents_del on public.workspace_documents for delete to authenticated using (owner_id = (select auth.uid()));
 
 -- conversations: create, rename/end, delete
-grant insert, delete on public.conversations to authenticated;
+grant insert (id, owner_id, workspace_id, title, session_status), delete on public.conversations to authenticated;
 grant update (title, session_status) on public.conversations to authenticated;
 create policy conversations_ins on public.conversations for insert to authenticated with check (owner_id = (select auth.uid()));
 create policy conversations_upd on public.conversations for update to authenticated
@@ -1136,13 +1184,47 @@ create policy vault_select_own on storage.objects for select to authenticated
                 and d.id::text = substring(name from '/(?:original|extracted)/([0-9a-f-]{36})\.[a-z0-9]{1,8}$')));
 create policy vault_insert_own on storage.objects for insert to authenticated
   with check (bucket_id = 'vault'
-    and name ~ ('^' || (select auth.uid())::text || '/(original|extracted)/[0-9a-f-]{36}\.[a-z0-9]{1,8}$')
+    and name ~ ('^' || (select auth.uid())::text || '/(original|extracted)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,8}$')
     and exists (select 1 from public.documents d where d.owner_id = (select auth.uid()) and d.deleted_at is null
                 and d.id::text = substring(name from '/(?:original|extracted)/([0-9a-f-]{36})\.[a-z0-9]{1,8}$')));
 
+-- Orphan sweep support (backend only). Lists vault files whose document row no longer exists: the leftover of an upload that
+-- was in flight when Forget deleted the document (policies cannot lock the document row, so this race cannot be closed in SQL).
+-- SQL only NAMES candidates. The Worker deletes them through the Storage API (deleting storage.objects rows in SQL would leave
+-- the bytes behind), then calls this again; an empty list means the sweep is done. Safe to repeat.
+-- A file is listed only if ALL hold: bucket 'vault'; name is exactly <owner uuid>/(original|extracted)/<doc uuid>.<ext>;
+-- no documents row with that id AND that owner (live OR tombstoned: a tombstoned document is the Forget job's business);
+-- older than p_min_age (default 1 hour, never under 10 minutes). Files with any other name are never listed or touched.
+create function public.orphan_vault_objects(p_min_age interval default interval '1 hour', p_limit int default 200)
+returns table (object_name text, owner_id uuid, document_id uuid, created_at timestamptz)
+language plpgsql stable security definer set search_path = '' as $$
+begin
+  if p_min_age is null or p_min_age < interval '10 minutes' then
+    raise exception 'p_min_age must be at least 10 minutes' using errcode = '22023';
+  end if;
+  if p_limit is null or p_limit not between 1 and 1000 then
+    raise exception 'p_limit must be between 1 and 1000' using errcode = '22023';
+  end if;
+  return query
+    select o.name, o.o_owner, o.o_doc, o.created_at
+      from (select x.name, x.created_at,
+                   substring(x.name from '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/')::uuid as o_owner,
+                   substring(x.name from '/(?:original|extracted)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.[a-z0-9]{1,8}$')::uuid as o_doc
+              from storage.objects x
+             where x.bucket_id = 'vault'
+               and x.name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(original|extracted)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,8}$'
+               and x.created_at < now() - p_min_age) o
+     where not exists (select 1 from public.documents d where d.id = o.o_doc and d.owner_id = o.o_owner)
+     order by o.created_at, o.name
+     limit p_limit;
+end $$;
+-- defined after the blanket revoke above, so it gets its own (default privileges would otherwise open it to anon/authenticated)
+revoke all on function public.orphan_vault_objects(interval, int) from public, anon, authenticated, service_role;
+grant execute on function public.orphan_vault_objects(interval, int) to service_role;
+
 commit;
 
--- ===== /home/claude/notebook-db/002_message_context.sql =====
+-- ===== 002_message_context.sql =====
 -- =====================================================================
 -- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
 -- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
@@ -1168,6 +1250,11 @@ begin
     raise exception 'migration 001 (revised) must be applied first';
   end if;
 end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
 
 -- ---------- configurable history length (per conversation; the backend default is 2) ----------
 alter table public.conversations
@@ -1219,13 +1306,18 @@ end $$;
 create trigger message_context_check before insert on public.message_context
   for each row execute function public.check_message_context();
 
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
 -- Backend records exactly what it put in the prompt. p_context is in prompt order.
 -- Rules (the list is a fact about one prompt, so it is not editable after the fact):
 --   * the same list again                      -> no-op (safe retry)
 --   * first recording for this answer          -> stored
 --   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
 --     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
---   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
 --   * nulls, duplicates, the answer itself in the list              -> refused
 -- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
 create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
@@ -1247,8 +1339,12 @@ begin
   if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
 
   existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
-  if existing = want then return coalesce(array_length(want, 1), 0); end if;
-  if cardinality(existing) > 0 then
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
     if m.status not in ('pending', 'processing') then
       raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
     end if;
@@ -1258,6 +1354,7 @@ begin
     insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
     values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
   end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
   return coalesce(array_length(want, 1), 0);
 end $$;
 
@@ -1708,7 +1805,7 @@ with expected(fn, roles) as (values
   ('claim_job','service_role'),('checkpoint_job','service_role'),('complete_job','service_role'),('fail_job','service_role'),
   ('begin_forget','service_role'),('evaluate_forget','service_role'),('task_cut_input','service_role'),
   ('complete_redaction_task','service_role'),('mark_storage_purged','service_role'),('finish_forget','service_role'),
-  ('record_message_context','service_role'),('select_history','service_role'),
+  ('record_message_context','service_role'),('select_history','service_role'),('orphan_vault_objects','service_role'),
   ('review_remove_answer','authenticated'),('review_keep_answer','authenticated'),('search_chunks_keyword','authenticated')),
 actual as (
   select p.proname fn, r.rolname,
@@ -1750,15 +1847,169 @@ select t.works('WS workspace','authenticated','A',$q$insert into public.workspac
 select t.works('WS conversation in it','authenticated','A',$q$insert into public.conversations(id,workspace_id,title) values ('{cvw}','{wsx}','c')$q$);
 select t.d('W1','A','walrus seals gather fifty glass buoys near northern icebergs'); select t.mk_ans('MW1','cvw','Walrus seals gather fifty glass buoys near northern icebergs, they say.'); select t.mk_src('sW1','MW1','cW1',false);
 select t.mk_ans('MW2','cvw','Follow-up.','processing'); select t.mk_ctx('MW2', array['MW1']);
-select t.fails('WS workspace with a conversation cannot be deleted (decision C still open)','authenticated','A',$q$delete from public.workspaces where id='{wsx}'$q$);
+-- R1: deleting a workspace DETACHES its conversations; nothing is lost, nothing is redacted
+select t.works('WS link W1 into the workspace','authenticated','A',$q$insert into public.workspace_documents(workspace_id,document_id) values ('{wsx}','{W1}')$q$);
+select t.works('WS second workspace + conversation (must stay attached)','authenticated','A',$q$insert into public.workspaces(id,name) values ('{wsy}','other')$q$);
+select t.works('WS ...its conversation','authenticated','A',$q$insert into public.conversations(id,workspace_id,title) values ('{cvy}','{wsy}','c2')$q$);
+select t.chk('WS before: citation rows for MW1','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{MW1}'$q$,'1');
+select t.fails('WS B cannot detach A''s conversation','authenticated','B',$q$update public.conversations set workspace_id = null where id='{cvw}'$q$);
+select t.fails('WS A cannot forge the former-workspace label','authenticated','A',$q$update public.conversations set former_workspace_name='x', workspace_deleted_at=now() where id='{cvw}'$q$);
+select t.fails('WS A cannot insert a conversation with a forged former-workspace label','authenticated','A',$q$insert into public.conversations(id,title,former_workspace_name,workspace_deleted_at) values ('{cvz}','z','x',now())$q$);
+select t.chk('WS B''s delete of A''s workspace removes nothing','authenticated','B',$q$with d as (delete from public.workspaces where id='{wsx}' returning 1) select count(*)::text from d$q$,'0');
+select t.chk('WS B did not delete it (1 row remains)','postgres',null,$q$select count(*)::text from public.workspaces where id='{wsx}'$q$,'1');
+select t.works('WS owner deletes the workspace (conversation exists)','authenticated','A',$q$delete from public.workspaces where id='{wsx}'$q$);
+select t.chk('WS R1 workspace is gone','postgres',null,$q$select count(*)::text from public.workspaces where id='{wsx}'$q$,'0');
+select t.chk('WS R1 its document links are gone','postgres',null,$q$select count(*)::text from public.workspace_documents where workspace_id='{wsx}'$q$,'0');
+select t.chk('WS R1 conversation survives, detached, same owner','postgres',null,$q$select (workspace_id is null)::text||':'||(owner_id='{A}')::text from public.conversations where id='{cvw}'$q$,'true:true');
+select t.chk('WS R1 its messages and context survive intact','postgres',null,$q$select (select count(*) from public.messages where conversation_id='{cvw}')||':'||(select count(*) from public.message_context where conversation_id='{cvw}')$q$,'4:1');
+select t.chk('WS R1 conversation text is not redacted by a workspace deletion','postgres',null,$q$select (content = 'Walrus seals gather fifty glass buoys near northern icebergs, they say.')::text||':'||coalesce(redacted_at::text,'none') from public.messages where id='{MW1}'$q$,'true:none');
+select t.chk('WS R1 former workspace label and deletion time are kept','postgres',null,$q$select former_workspace_name||':'||(workspace_deleted_at is not null)::text from public.conversations where id='{cvw}'$q$,'ws:true');
+select t.chk('WS R1 the owner can still read the detached conversation (browser view)','authenticated','A',$q$select (select count(*) from public.conversations where id='{cvw}')||':'||(select count(*) from public.messages where conversation_id='{cvw}')$q$,'1:4');
+select t.chk('WS R1 another owner cannot see it','authenticated','B',$q$select (select count(*) from public.conversations where id='{cvw}')||':'||(select count(*) from public.messages where conversation_id='{cvw}')$q$,'0:0');
+select t.chk('WS R1 the other workspace''s conversation stays attached, no label','postgres',null,$q$select (workspace_id='{wsy}')::text||':'||coalesce(former_workspace_name,'none') from public.conversations where id='{cvy}'$q$,'true:none');
+select t.fails('WS R1 the deleted workspace can no longer be a retrieval scope','authenticated','A',$q$select count(*) from public.search_chunks_keyword('walrus','workspace_plus_vault','{wsx}')$q$);
+select t.chk('WS R1 the Vault document is still searchable on its own','authenticated','A',$q$select count(*)::text from public.search_chunks_keyword('walrus','vault')$q$,'1');
+select t.chk('WS R1 Vault document, text, chunk and embedding data survive','postgres',null,$q$select (select count(*) from public.documents where id='{W1}')||':'||(select count(*) from public.chunks where document_id='{W1}')$q$,'1:1');
+select t.chk('WS R1 historical citation rows still point at the document','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{MW1}' and document_id='{W1}'$q$,'1');
 select t.be('W1');
-select t.chk('WS the Forget created a pending task + a derived task for the follow-up','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{W1}'$q$,'2');
+select t.chk('WS the Forget still reaches the detached conversation: pending task + derived task for the follow-up','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{W1}'$q$,'2');
 select t.works('WS delete the conversation','authenticated','A',$q$delete from public.conversations where id='{cvw}'$q$);
 select t.chk('WS cascade removed messages, context, tasks','postgres',null,$q$select ((select count(*) from public.messages where conversation_id='{cvw}')+(select count(*) from public.message_context where conversation_id='{cvw}')+(select count(*) from public.redaction_tasks where document_id='{W1}'))::text$q$,'0');
-select t.works('WS now the workspace can be deleted','authenticated','A',$q$delete from public.workspaces where id='{wsx}'$q$);
 select t.chk('WS the document survived the workspace deletion','postgres',null,$q$select count(*)::text from public.documents where id='{W1}'$q$,'1');
 update public.processing_jobs set storage_purged_at = now() where target_id = t.id('W1');
 select t.works('WS finish_forget is not blocked by the vanished conversation','service_role',null,$q$select public.finish_forget('{W1}','{A}')$q$);
+
+
+-- ================= R2: an EMPTY recorded context is still a recorded context =================
+select t.works('R2 conversation','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvr2}','r2')$q$);
+select t.mk_ans('RP','cvr2','Earlier answer.'); 
+select t.mk_ans('RC','cvr2','Answer being generated.','processing');
+select t.chk('R2 never recorded: no marker','postgres',null,$q$select (context_recorded_at is null)::text from public.messages where id='{RC}'$q$,'true');
+select t.chk('R2 first recording is the empty list','service_role',null,$q$select public.record_message_context('{RC}', array[]::uuid[])::text$q$,'0');
+select t.chk('R2 ...marker set although there are 0 rows','postgres',null,$q$select (context_recorded_at is not null)::text||':'||(select count(*) from public.message_context where message_id='{RC}') from public.messages where id='{RC}'$q$,'true:0');
+select t.chk('R2 identical empty retry while processing is a no-op','service_role',null,$q$select public.record_message_context('{RC}', array[]::uuid[])::text$q$,'0');
+update public.messages set status='completed' where id = t.id('RC');
+select t.chk('R2 identical empty retry after completion is a no-op','service_role',null,$q$select public.record_message_context('{RC}', array[]::uuid[])::text$q$,'0');
+select t.chk('R2 non-empty list after completion is refused (NB001)','service_role',null,$q$select public.record_message_context('{RC}', array['{RP}']::uuid[])::text$q$,'ERR NB001: context of answer '||t.id('RC')||' was already recorded and cannot change after generation');
+select t.chk('R2 ...stored context is still empty','postgres',null,$q$select count(*)::text from public.message_context where message_id='{RC}'$q$,'0');
+select t.mk_ans('RD','cvr2','Second answer.','processing');
+select t.chk('R2 RD: first recording is empty','service_role',null,$q$select public.record_message_context('{RD}', array[]::uuid[])::text$q$,'0');
+select t.chk('R2 empty then non-empty WHILE processing replaces','service_role',null,$q$select public.record_message_context('{RD}', array['{RP}']::uuid[])::text$q$,'1');
+select t.chk('R2 ...then back to empty while processing','service_role',null,$q$select public.record_message_context('{RD}', array[]::uuid[])::text$q$,'0');
+select t.chk('R2 ...no rows left','postgres',null,$q$select count(*)::text from public.message_context where message_id='{RD}'$q$,'0');
+update public.messages set status='failed' where id = t.id('RD');
+select t.chk('R2 a failed answer also refuses a different list after an empty recording','service_role',null,$q$select public.record_message_context('{RD}', array['{RP}']::uuid[])::text$q$,'ERR NB001: context of answer '||t.id('RD')||' was already recorded and cannot change after generation');
+select t.mk_ans('RE','cvr2','Completed and never recorded.');
+select t.chk('R2 a completed answer with NO recording can still be recorded once (unchanged rule)','service_role',null,$q$select public.record_message_context('{RE}', array['{RP}']::uuid[])::text$q$,'1');
+select t.works('R2 other conversation + message','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvr3}','r3')$q$);
+select t.mk_ans('RX','cvr3','Elsewhere.');
+select t.mk_ans('RF','cvr2','Fresh answer.','processing');
+select t.fails('R2 a message from another conversation is refused as context','service_role',null,$q$select public.record_message_context('{RF}', array['{RX}']::uuid[])$q$);
+select t.chk('R2 ...and nothing was recorded','postgres',null,$q$select (select count(*) from public.message_context where message_id='{RF}')||':'||(context_recorded_at is null)::text from public.messages where id='{RF}'$q$,'0:true');
+select t.mk_ans('RG','cvr2','Marker survives a refused call.','processing');
+select t.fails('R2 duplicate ids refused on a never-recorded answer','service_role',null,$q$select public.record_message_context('{RG}', array['{RP}','{RP}']::uuid[])$q$);
+select t.chk('R2 ...still no marker','postgres',null,$q$select (context_recorded_at is null)::text from public.messages where id='{RG}'$q$,'true');
+
+-- ================= R3: remap must be exactly the surviving set, with the same words =================
+select t.d('RX1','A','xenon alpha'); select t.d('RY1','A','yttrium beta'); select t.d('RZ1','A','zinc gamma');
+select t.mk_ans('MR3','cv','Alpha from X here. Beta from Y here. Gamma from Z here.');
+select t.mk_src('sRX','MR3','cRX1',true); select t.mk_src('sRY','MR3','cRY1',true); select t.mk_src('sRZ','MR3','cRZ1',true);
+select t.mk_seg('sega','MR3','Alpha from X here.',array['sRX']);
+select t.mk_seg('segb','MR3','Beta from Y here.',array['sRY']);
+select t.mk_seg('segc','MR3','Gamma from Z here.',array['sRZ']);
+select t.mk_ans('MR3o','cv','Some other answer text here.'); select t.mk_src('sRO','MR3o','cRY1',true); select t.mk_seg('sego','MR3o','Some other answer text here.',array['sRO']);
+select t.be('RX1');
+select t.task_is('R3 setup: cut task pending for MR3','MR3','redact_cited_segments:pending');
+-- snapshot of everything a refused call must leave alone
+create function t.r3snap() returns text language sql as $$
+  select md5(coalesce((select content from public.messages where id=t.id('MR3')),'')
+    ||coalesce((select string_agg(id::text||':'||start_offset||'-'||end_offset||':'||ordinal, ',' order by id) from public.message_segments where message_id=t.id('MR3')),'')
+    ||coalesce((select string_agg(segment_id::text||':'||document_id::text, ',' order by segment_id, document_id) from public.segment_sources where message_id=t.id('MR3')),'')
+    ||coalesce((select string_agg(status, ',') from public.redaction_tasks where message_id=t.id('MR3') and document_id=t.id('RX1')),'')) $$;
+create table t.r3 (k text primary key, v text);
+insert into t.r3 values ('base', t.r3snap());
+create function t.r3call(p_remap text, p_text text default '[removed] Beta from Y here. Gamma from Z here.') returns text language plpgsql as $$
+begin return t.err('service_role', format($f$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{MR3}' and document_id='{RX1}'), '{A}', md5((select content from public.messages where id='{MR3}')), %L, %L::jsonb)$f$, p_text, p_remap)); end $$;
+select t.ok('R3 duplicate id (right count, one survivor repeated, one omitted) is refused', t.r3call('[{"segment_id":"{segb}","start":10,"end":27},{"segment_id":"{segb}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 ...nothing changed', t.r3snap() = (select v from t.r3 where k='base'));
+select t.ok('R3 the SAME survivor twice with the SAME range (second survivor omitted) is refused', t.r3call('[{"segment_id":"{segb}","start":10,"end":27},{"segment_id":"{segb}","start":10,"end":27}]') like '22023:%');
+select t.ok('R3 ...nothing changed (identical duplicate)', t.r3snap() = (select v from t.r3 where k='base'));
+select t.ok('R3 omitted survivor refused', t.r3call('[{"segment_id":"{segb}","start":10,"end":27}]') like '22023:%');
+select t.ok('R3 empty remap refused (two survivors)', t.r3call('[]') like '22023:%');
+select t.ok('R3 extra: the segment being removed is not a survivor', t.r3call('[{"segment_id":"{segb}","start":10,"end":27},{"segment_id":"{segc}","start":28,"end":46},{"segment_id":"{sega}","start":0,"end":9}]') like '22023:%');
+select t.ok('R3 a segment of another message is refused', t.r3call('[{"segment_id":"{segb}","start":10,"end":27},{"segment_id":"{sego}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 an unknown segment id is refused', t.r3call('[{"segment_id":"{segb}","start":10,"end":27},{"segment_id":"00000000-0000-4000-8000-000000000000","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 end beyond the new text refused', t.r3call('[{"segment_id":"{segb}","start":10,"end":27},{"segment_id":"{segc}","start":28,"end":47}]') like '22023:%');
+select t.ok('R3 empty range refused', t.r3call('[{"segment_id":"{segb}","start":10,"end":10},{"segment_id":"{segc}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 reversed range refused', t.r3call('[{"segment_id":"{segb}","start":27,"end":10},{"segment_id":"{segc}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 negative start refused', t.r3call('[{"segment_id":"{segb}","start":-1,"end":27},{"segment_id":"{segc}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 missing field refused (not silently accepted)', t.r3call('[{"segment_id":"{segb}","end":27},{"segment_id":"{segc}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 text instead of a number gives the clean error code', t.r3call('[{"segment_id":"{segb}","start":"abc","end":27},{"segment_id":"{segc}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 a fractional offset gives the clean error code', t.r3call('[{"segment_id":"{segb}","start":10.5,"end":27},{"segment_id":"{segc}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 a segment_id that is not a uuid gives the clean error code', t.r3call('[{"segment_id":"nope","start":10,"end":27},{"segment_id":"{segc}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 non-array refused', t.r3call('{"segment_id":"{segb}","start":10,"end":27}') like '22023:%');
+select t.ok('R3 ranges that swap the two survivors (valid ids, in range, WRONG words) are refused', t.r3call('[{"segment_id":"{segb}","start":28,"end":46},{"segment_id":"{segc}","start":10,"end":27}]') like '22023:%');
+select t.ok('R3 a range that is one character off is refused', t.r3call('[{"segment_id":"{segb}","start":10,"end":26},{"segment_id":"{segc}","start":28,"end":46}]') like '22023:%');
+select t.ok('R3 all refusals left message, segments, links and task untouched', t.r3snap() = (select v from t.r3 where k='base'));
+select t.works('R3 the exact one-to-one mapping works','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{MR3}' and document_id='{RX1}'), '{A}', md5((select content from public.messages where id='{MR3}')), '[removed] Beta from Y here. Gamma from Z here.', '[{"segment_id":"{segb}","start":10,"end":27},{"segment_id":"{segc}","start":28,"end":46}]'::jsonb)$q$);
+select t.chk('R3 ...survivors point at their own words','postgres',null,$q$select string_agg(substr(m.content, g.start_offset+1, g.end_offset-g.start_offset), ' | ' order by g.ordinal) from public.message_segments g join public.messages m on m.id=g.message_id where g.message_id='{MR3}'$q$,'Beta from Y here. | Gamma from Z here.');
+select t.chk('R3 ...task done, removed passage gone','postgres',null,$q$select (select status from public.redaction_tasks where message_id='{MR3}' and document_id='{RX1}')||':'||(position('Alpha from X' in content)=0)::text from public.messages where id='{MR3}'$q$,'done:true');
+
+-- ================= P1: approved placeholder wording, exact =================
+select t.ok('P1 _redact_whole uses the approved wording', position('[Answer removed because it may contain information derived from a deleted source.]' in pg_get_functiondef('public._redact_whole(uuid,text)'::regprocedure)) > 0);
+select t.ok('P1 the old wording is gone from every public function', not exists (select 1 from pg_proc p join pg_namespace n on n.oid=p.pronamespace and n.nspname='public' where p.prosrc like '%it may have used a source you deleted%'));
+
+-- ================= O1: orphan sweep candidates (names only; the Worker deletes through the Storage API) =================
+select t.d('OS1','A','live doc'); select t.d('OS2','A','forgotten doc'); select t.d('OS3','A','third doc');
+select public.begin_forget(t.id('OS2'), t.id('A'));
+select t.works('O1 live document object (old)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{OS1}.pdf', now()-interval '2 days')$q$);
+select t.works('O1 tombstoned document object (old)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{OS2}.pdf', now()-interval '2 days')$q$);
+select t.works('O1 ORPHAN original (old, no document row)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{orph1}.pdf', now()-interval '2 days')$q$);
+select t.works('O1 ORPHAN extracted (old)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{B}/extracted/{orph2}.txt', now()-interval '3 hours')$q$);
+select t.works('O1 young orphan (5 minutes: could be an upload that just landed)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{orph3}.pdf', now()-interval '5 minutes')$q$);
+select t.works('O1 other bucket','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('other','{A}/original/{orph4}.pdf', now()-interval '2 days')$q$);
+select t.works('O1 malformed name in vault','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/notes.txt', now()-interval '2 days')$q$);
+select t.works('O1 owner folder differs from the document''s owner','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{B}/original/{OS3}.pdf', now()-interval '2 days')$q$);
+select t.chk('O1 candidates: exactly the three old orphans','service_role',null,$q$select string_agg(object_name, ',' order by object_name) from public.orphan_vault_objects()$q$,(select string_agg(x, ',' order by x) from unnest(array[t.id('A')||'/original/'||t.id('orph1')||'.pdf', t.id('B')||'/extracted/'||t.id('orph2')||'.txt', t.id('B')||'/original/'||t.id('OS3')||'.pdf']) x));
+select t.chk('O1 owner and document ids are returned','service_role',null,$q$select (owner_id='{A}' and document_id='{orph1}')::text from public.orphan_vault_objects() where object_name like '%{orph1}%'$q$,'true');
+select t.chk('O1 even the shortest allowed age (10 min) does not list a 5-minute-old file','service_role',null,$q$select count(*)::text from public.orphan_vault_objects(interval '10 minutes') where object_name like '%{orph3}%'$q$,'0');
+select t.chk('O1 limit is honoured','service_role',null,$q$select count(*)::text from public.orphan_vault_objects(interval '1 hour', 1)$q$,'1');
+select t.fails('O1 age under 10 minutes refused','service_role',null,$q$select * from public.orphan_vault_objects(interval '1 minute')$q$);
+select t.fails('O1 limit 0 refused','service_role',null,$q$select * from public.orphan_vault_objects(interval '1 hour', 0)$q$);
+select t.fails('O1 limit above 1000 refused','service_role',null,$q$select * from public.orphan_vault_objects(interval '1 hour', 5000)$q$);
+select t.fails('O1 signed-in users cannot call it','authenticated','A',$q$select * from public.orphan_vault_objects()$q$);
+select t.fails('O1 anon cannot call it','anon',null,$q$select * from public.orphan_vault_objects()$q$);
+-- the Worker removes the three through the Storage API; here that is a plain delete from the stand-in table
+delete from storage.objects where name in (select object_name from public.orphan_vault_objects());
+select t.chk('O1 after removal nothing is listed (idempotent)','service_role',null,$q$select count(*)::text from public.orphan_vault_objects()$q$,'0');
+select t.chk('O1 repeated sweep lists nothing again','service_role',null,$q$select count(*)::text from public.orphan_vault_objects()$q$,'0');
+select t.chk('O1 live, tombstoned, young, other-bucket and malformed objects were never listed (all five still present)','postgres',null,$q$select count(*)::text from storage.objects where name in ('{A}/original/{OS1}.pdf','{A}/original/{OS2}.pdf','{A}/original/{orph3}.pdf','{A}/original/{orph4}.pdf','{A}/notes.txt')$q$,'5');
+-- once the document row is gone (finish_forget) the tombstoned document's leftover file becomes a candidate
+select public.begin_forget(t.id('OS2'), t.id('A')); select t.be('OS2'); select t.purge('OS2');
+select t.works('O1 finish_forget OS2','service_role',null,$q$select public.finish_forget('{OS2}','{A}')$q$);
+select t.chk('O1 ...now its leftover file is a candidate','service_role',null,$q$select count(*)::text from public.orphan_vault_objects() where object_name like '%{OS2}%'$q$,'1');
+select t.chk('O1 ...and the live document''s file still is not','service_role',null,$q$select count(*)::text from public.orphan_vault_objects() where object_name like '%{OS1}%'$q$,'0');
+
+-- ================= Q1: an expired lease is no authority, even if nobody reclaimed the job =================
+select t.d('LQ','A','lynx'); select t.mk_ans('MLQ','cv','About lynxes.'); select t.mk_src('sLQ','MLQ','cLQ',false);
+select t.be('LQ');
+-- earlier sections left other forget jobs open; close them so claim_job can only hand out LQ's job
+update public.processing_jobs set status='completed', claim_token=null, locked_until=null, locked_by=null where job_type='forget' and target_id <> t.id('LQ') and status in ('queued','processing','retryable_failure');
+insert into t.ids select 'lqj', id from public.processing_jobs where target_id=t.id('LQ') and job_type='forget';
+insert into t.ids select 'lqt', (public.claim_job('wq', interval '5 minutes', array['forget'])).claim_token;
+select t.chk('Q1 a live lease renews','service_role',null,$q$select public.checkpoint_job('{lqj}','{lqt}','stage1','{"n":1}'::jsonb)::text$q$,'true');
+select t.chk('Q1 a live lease can record the Storage step','service_role',null,$q$select public.mark_storage_purged('{lqj}','{lqt}')::text$q$,'true');
+update public.processing_jobs set locked_until = now() - interval '1 minute', storage_purged_at = null where id = t.id('lqj');
+create table t.q1 (k text primary key, v text);
+insert into t.q1 select 'before', md5(row(stage, checkpoint, status, attempt_count, claim_token, locked_until, storage_purged_at)::text) from public.processing_jobs where id = t.id('lqj');
+select t.chk('Q1 expired, not reclaimed: checkpoint refused (cannot resurrect the lease)','service_role',null,$q$select public.checkpoint_job('{lqj}','{lqt}','stage2','{"n":2}'::jsonb)::text$q$,'false');
+select t.chk('Q1 expired: mark_storage_purged refused','service_role',null,$q$select public.mark_storage_purged('{lqj}','{lqt}')::text$q$,'false');
+select t.chk('Q1 expired: fail_job refused','service_role',null,$q$select public.fail_job('{lqj}','{lqt}','late')::text$q$,'false');
+select t.chk('Q1 expired: complete_job refused','service_role',null,$q$select public.complete_job('{lqj}','{lqt}')::text$q$,'false');
+select t.chk('Q1 ...every refused call left the job exactly as it was','postgres',null,$q$select (md5(row(stage, checkpoint, status, attempt_count, claim_token, locked_until, storage_purged_at)::text) = (select v from t.q1 where k='before'))::text from public.processing_jobs where id='{lqj}'$q$,'true');
+select t.chk('Q1 another worker can reclaim it (token changes, attempt counted)','service_role',null,$q$select ((public.claim_job('wr', interval '5 minutes', array['forget'])).id = '{lqj}')::text$q$,'true');
+select t.chk('Q1 the old token stays dead after the reclaim','service_role',null,$q$select public.checkpoint_job('{lqj}','{lqt}','stage3','{}'::jsonb)::text$q$,'false');
+select t.chk('Q1 the new owner of the lease works normally','service_role',null,$q$select public.checkpoint_job('{lqj}',(select claim_token from public.processing_jobs where id='{lqj}'),'stage4','{"n":4}'::jsonb)::text$q$,'true');
 
 -- ===== summary.sql =====
 \echo ===== SUMMARY =====

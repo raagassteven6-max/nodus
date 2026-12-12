@@ -8,7 +8,7 @@ create schema auth; create schema storage;
 create table auth.users (id uuid primary key default gen_random_uuid(), email text);
 create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true),'')::uuid $$;
 create table storage.buckets (id text primary key, name text, public boolean, file_size_limit bigint);
-create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text);
+create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text, created_at timestamptz not null default now());
 alter table storage.objects enable row level security;
 create function storage.foldername(name text) returns text[] language sql as $$ select string_to_array(name,'/') $$;
 grant usage on schema auth, storage, public to anon, authenticated;
@@ -20,7 +20,7 @@ alter default privileges in schema public grant execute on functions to anon, au
 grant usage on schema public, auth, storage to service_role;
 grant all on all tables in schema storage to service_role;
 
--- ===== /home/claude/notebook-db/001_core_schema.sql =====
+-- ===== 001_core_schema.sql =====
 -- =====================================================================
 -- Personal Notebook - Migration 001 (v2): core schema
 -- STATUS: PROPOSED. Not approved. Tested only on a local scratch Postgres,
@@ -52,6 +52,13 @@ grant all on all tables in schema storage to service_role;
 -- =====================================================================
 
 begin;
+
+do $$
+begin
+  if current_setting('server_version_num')::int < 150000 then
+    raise exception 'Postgres 15+ required (composite ON DELETE SET NULL (column)); this server is %', current_setting('server_version');
+  end if;
+end $$;
 
 create schema if not exists extensions;
 create extension if not exists vector with schema extensions;
@@ -250,9 +257,16 @@ create table public.conversations (
   last_activity_at timestamptz not null default now(),   -- moved only by new messages / message status changes
   created_at       timestamptz not null default now(),
   updated_at       timestamptz not null default now(),  -- any row change (rename, etc.)
+  -- Set only by the workspace-delete trigger below: the conversation was detached from a workspace that no longer exists.
+  former_workspace_name text,
+  workspace_deleted_at  timestamptz,
   constraint conversations_id_owner_uq unique (id, owner_id),
-  -- RESTRICT: a workspace with conversations cannot be deleted until the owner decides what happens to them
-  foreign key (workspace_id, owner_id) references public.workspaces(id, owner_id) on delete restrict
+  -- both or neither. (Not tied to workspace_id: the delete trigger writes them while the row still points at the workspace;
+  -- the browser has no write access to either column and cannot change workspace_id.)
+  constraint conversations_detached_state check ((former_workspace_name is null) = (workspace_deleted_at is null)),
+  -- Deleting a workspace DETACHES its conversations (workspace_id -> null, owner_id kept). Messages, context, citations and
+  -- Vault documents are untouched. This is not Forget and never redacts anything.
+  foreign key (workspace_id, owner_id) references public.workspaces(id, owner_id) on delete set null (workspace_id)
 );
 create index conversations_owner_activity_idx on public.conversations (owner_id, last_activity_at desc);
 
@@ -367,6 +381,19 @@ create index redaction_tasks_review_idx on public.redaction_tasks (owner_id) whe
 create trigger documents_updated_at       before update on public.documents       for each row execute function public.set_updated_at();
 create trigger workspaces_updated_at      before update on public.workspaces      for each row execute function public.set_updated_at();
 create trigger conversations_updated_at   before update on public.conversations   for each row execute function public.set_updated_at();
+
+-- BEFORE DELETE fires before the foreign key's SET NULL, so the conversation still points at the workspace here:
+-- remember its name and the moment it was deleted so the app can show "Workspace deleted: <name>".
+create function public._workspace_remember_name() returns trigger
+language plpgsql security definer set search_path = '' as $$
+begin
+  update public.conversations
+     set former_workspace_name = old.name, workspace_deleted_at = now()
+   where workspace_id = old.id and owner_id = old.owner_id;
+  return old;
+end $$;
+create trigger workspaces_remember_name before delete on public.workspaces
+  for each row execute function public._workspace_remember_name();
 create trigger processing_jobs_updated_at before update on public.processing_jobs for each row execute function public.set_updated_at();
 
 -- Conversation activity: one mechanism. New message, or a message's status change, moves it.
@@ -484,7 +511,7 @@ returns boolean language plpgsql security definer set search_path = '' as $$
 begin
   update public.processing_jobs
      set stage = p_stage, checkpoint = coalesce(p_checkpoint, checkpoint), locked_until = now() + p_lease
-   where id = p_job and claim_token = p_token and status = 'processing';
+   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
   return found;
 end; $$;
 
@@ -492,13 +519,13 @@ create function public.complete_job(p_job uuid, p_token uuid)
 returns boolean language plpgsql security definer set search_path = '' as $$
 declare jj public.processing_jobs;
 begin
-  select * into jj from public.processing_jobs where id = p_job and claim_token = p_token and status = 'processing' for update;
+  select * into jj from public.processing_jobs where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now() for update;
   if found and jj.job_type = 'forget' and exists (select 1 from public.documents where id = jj.target_id) then
     raise exception 'forget job cannot complete: the document still exists (finish_forget has not run)' using errcode = '55000';
   end if;
   update public.processing_jobs
      set status = 'completed', claim_token = null, locked_until = null, locked_by = null
-   where id = p_job and claim_token = p_token and status = 'processing';
+   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
   return found;
 end; $$;
 
@@ -510,7 +537,7 @@ begin
          last_error = left(p_error, 2000),
          next_retry_at = now() + (least(3600, 30 * power(2, attempt_count)) * (0.5 + random())) * interval '1 second',
          claim_token = null, locked_until = null, locked_by = null
-   where id = p_job and claim_token = p_token and status = 'processing';
+   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
   return found;
 end; $$;
 
@@ -748,7 +775,7 @@ declare t public.redaction_tasks;
 begin
   select * into t from public.redaction_tasks where id = p_task;
   update public.messages
-     set content = '[Answer removed: it may have used a source you deleted.]', redacted_at = now(), fully_redacted = true
+     set content = '[Answer removed because it may contain information derived from a deleted source.]', redacted_at = now(), fully_redacted = true
    where id = t.message_id;
   delete from public.segment_sources where message_id = t.message_id;
   delete from public.message_segments where message_id = t.message_id;
@@ -812,13 +839,34 @@ begin
   -- surviving segments = those with a source other than this document
   select count(*) into n_surv from public.message_segments g where g.message_id = m.id
      and exists (select 1 from public.segment_sources x where x.segment_id = g.id and x.document_id <> t.document_id);
+  if p_remap is null or jsonb_typeof(p_remap) <> 'array' then
+    raise exception 'remap must be a JSON array' using errcode = '22023';
+  end if;
+  -- every entry well-formed: three integer fields, nothing missing (a missing field would make the range test NULL, not false)
+  if exists (select 1 from jsonb_array_elements(p_remap) e
+              where jsonb_typeof(e) <> 'object'
+                 or e->>'segment_id' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                 or e->>'start' !~ '^[0-9]{1,9}$' or e->>'end' !~ '^[0-9]{1,9}$') then
+    raise exception 'remap entries must be {segment_id, start, end} with a uuid and non-negative integers' using errcode = '22023';
+  end if;
   select count(*) into n_remap from jsonb_array_elements(p_remap);
-  if n_remap <> n_surv or exists (
+  -- exactly the surviving set: no repeats, nothing missing, nothing extra, ranges inside the new text, and each range holds
+  -- the SAME text the segment had before (a surviving citation must still point at the words it was written for)
+  if n_remap <> n_surv
+     or (select count(distinct e->>'segment_id') from jsonb_array_elements(p_remap) e) <> n_remap
+     or exists (
        select 1 from jsonb_array_elements(p_remap) e
         where not exists (select 1 from public.message_segments g where g.id = (e->>'segment_id')::uuid and g.message_id = m.id
                             and exists (select 1 from public.segment_sources x where x.segment_id = g.id and x.document_id <> t.document_id))
-           or (e->>'start')::int < 0 or (e->>'end')::int <= (e->>'start')::int or (e->>'end')::int > length(p_new_content)) then
+           or (e->>'end')::int <= (e->>'start')::int or (e->>'end')::int > length(p_new_content)) then
     raise exception 'remap must list every surviving segment exactly once, inside the new text' using errcode = '22023';
+  end if;
+  if exists (
+       select 1 from jsonb_array_elements(p_remap) e
+         join public.message_segments g on g.id = (e->>'segment_id')::uuid
+        where substr(p_new_content, (e->>'start')::int + 1, (e->>'end')::int - (e->>'start')::int)
+              is distinct from substr(m.content, g.start_offset + 1, g.end_offset - g.start_offset)) then
+    raise exception 'a surviving segment''s text changed: its new range must hold the same words' using errcode = '22023';
   end if;
   -- the passages being removed must really be gone from the new text
   for cutseg in select substr(m.content, g.start_offset + 1, g.end_offset - g.start_offset) as txt
@@ -903,7 +951,7 @@ language plpgsql security definer set search_path = '' as $$
 declare jj public.processing_jobs;
 begin
   select * into jj from public.processing_jobs
-   where id = p_job and claim_token = p_token and status = 'processing' and job_type = 'forget' for update;
+   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now() and job_type = 'forget' for update;
   if not found then return false; end if;
   if not exists (select 1 from public.documents where id = jj.target_id and owner_id = jj.owner_id and deleted_at is not null) then
     raise exception 'document is not tombstoned' using errcode = '55000';
@@ -1014,7 +1062,7 @@ create policy workspace_documents_upd on public.workspace_documents for update t
 create policy workspace_documents_del on public.workspace_documents for delete to authenticated using (owner_id = (select auth.uid()));
 
 -- conversations: create, rename/end, delete
-grant insert, delete on public.conversations to authenticated;
+grant insert (id, owner_id, workspace_id, title, session_status), delete on public.conversations to authenticated;
 grant update (title, session_status) on public.conversations to authenticated;
 create policy conversations_ins on public.conversations for insert to authenticated with check (owner_id = (select auth.uid()));
 create policy conversations_upd on public.conversations for update to authenticated
@@ -1136,9 +1184,43 @@ create policy vault_select_own on storage.objects for select to authenticated
                 and d.id::text = substring(name from '/(?:original|extracted)/([0-9a-f-]{36})\.[a-z0-9]{1,8}$')));
 create policy vault_insert_own on storage.objects for insert to authenticated
   with check (bucket_id = 'vault'
-    and name ~ ('^' || (select auth.uid())::text || '/(original|extracted)/[0-9a-f-]{36}\.[a-z0-9]{1,8}$')
+    and name ~ ('^' || (select auth.uid())::text || '/(original|extracted)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,8}$')
     and exists (select 1 from public.documents d where d.owner_id = (select auth.uid()) and d.deleted_at is null
                 and d.id::text = substring(name from '/(?:original|extracted)/([0-9a-f-]{36})\.[a-z0-9]{1,8}$')));
+
+-- Orphan sweep support (backend only). Lists vault files whose document row no longer exists: the leftover of an upload that
+-- was in flight when Forget deleted the document (policies cannot lock the document row, so this race cannot be closed in SQL).
+-- SQL only NAMES candidates. The Worker deletes them through the Storage API (deleting storage.objects rows in SQL would leave
+-- the bytes behind), then calls this again; an empty list means the sweep is done. Safe to repeat.
+-- A file is listed only if ALL hold: bucket 'vault'; name is exactly <owner uuid>/(original|extracted)/<doc uuid>.<ext>;
+-- no documents row with that id AND that owner (live OR tombstoned: a tombstoned document is the Forget job's business);
+-- older than p_min_age (default 1 hour, never under 10 minutes). Files with any other name are never listed or touched.
+create function public.orphan_vault_objects(p_min_age interval default interval '1 hour', p_limit int default 200)
+returns table (object_name text, owner_id uuid, document_id uuid, created_at timestamptz)
+language plpgsql stable security definer set search_path = '' as $$
+begin
+  if p_min_age is null or p_min_age < interval '10 minutes' then
+    raise exception 'p_min_age must be at least 10 minutes' using errcode = '22023';
+  end if;
+  if p_limit is null or p_limit not between 1 and 1000 then
+    raise exception 'p_limit must be between 1 and 1000' using errcode = '22023';
+  end if;
+  return query
+    select o.name, o.o_owner, o.o_doc, o.created_at
+      from (select x.name, x.created_at,
+                   substring(x.name from '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/')::uuid as o_owner,
+                   substring(x.name from '/(?:original|extracted)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.[a-z0-9]{1,8}$')::uuid as o_doc
+              from storage.objects x
+             where x.bucket_id = 'vault'
+               and x.name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(original|extracted)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,8}$'
+               and x.created_at < now() - p_min_age) o
+     where not exists (select 1 from public.documents d where d.id = o.o_doc and d.owner_id = o.o_owner)
+     order by o.created_at, o.name
+     limit p_limit;
+end $$;
+-- defined after the blanket revoke above, so it gets its own (default privileges would otherwise open it to anon/authenticated)
+revoke all on function public.orphan_vault_objects(interval, int) from public, anon, authenticated, service_role;
+grant execute on function public.orphan_vault_objects(interval, int) to service_role;
 
 commit;
 
@@ -1359,7 +1441,7 @@ select t.works('lineage for forget scenario','service_role',null,$q$
     ('{sF1}','{mF1}','{A}','{d3}','{cf1}',true),('{sG1}','{mF1}','{A}','{d4}','{cg1}',true),
     ('{sF2}','{mF2}','{A}','{d3}','{cf2}',false),('{sF3}','{mF3}','{A}','{d3}','{cf1}',true) returning 1),
   g as (insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset) values
-    ('{seg1}','{mF1}','{A}',0,0,18),('{seg2}','{mF1}','{A}',1,19,37) returning 1)
+    ('{seg1}','{mF1}','{A}',0,0,18),('{seg2}','{mF1}','{A}',1,18,37) returning 1)
   select 1$q$);
 select t.works('segment sources','service_role',null,$q$insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id) values
   ('{seg1}','{sF1}','{mF1}','{d3}','{A}'),('{seg2}','{sG1}','{mF1}','{d4}','{A}')$q$);
@@ -1401,11 +1483,11 @@ select t.fails('backend cannot complete a review task','service_role',null,$q$se
 select t.works('conversation still open: A can post','authenticated','A',$q$insert into public.messages(conversation_id,role,content,retrieval_scope) values ('{cvA}','user','still chatting during forget','vault')$q$);
 -- interruption: run redaction for mF1, "crash", then repeat everything
 insert into t.kv select 'act_mid', last_activity_at::text from public.conversations where id=t.id('cvA');
-select t.works('redact mF1 + remap','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{mF1}'), '{A}', md5((select content from public.messages where id='{mF1}')), 'Durian facts there.','[{"segment_id":"{seg2}","start":0,"end":18}]'::jsonb)$q$);
+select t.works('redact mF1 + remap','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{mF1}'), '{A}', md5((select content from public.messages where id='{mF1}')), 'Durian facts there.','[{"segment_id":"{seg2}","start":0,"end":19}]'::jsonb)$q$);
 select t.works('redact mF1 again (idempotent)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{mF1}'), '{A}', md5((select content from public.messages where id='{mF1}')), 'IGNORED','[]'::jsonb)$q$);
 select t.chk('mF1 text is the first redaction','service_role',null,$q$select content from public.messages where id='{mF1}'$q$,'Durian facts there.');
 select t.chk('mF1 marked redacted','service_role',null,$q$select (redacted_at is not null)::text from public.messages where id='{mF1}'$q$,'true');
-select t.chk('seg1 (d3) gone, seg2 (d4) kept & remapped','service_role',null,$q$select count(*)||':'||min(start_offset)||'-'||min(end_offset) from public.message_segments where message_id='{mF1}'$q$,'1:0-18');
+select t.chk('seg1 (d3) gone, seg2 (d4) kept & remapped','service_role',null,$q$select count(*)||':'||min(start_offset)||'-'||min(end_offset) from public.message_segments where message_id='{mF1}'$q$,'1:0-19');
 select t.chk('d4 attribution untouched','service_role',null,$q$select count(*)::text from public.segment_sources where document_id='{d4}'$q$,'1');
 select t.fails('finish still blocked (2 tasks pending)','service_role',null,$q$select public.finish_forget('{d3}', '{A}')$q$);
 select t.works('redact mF3 whole','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{mF3}'), '{A}', md5((select content from public.messages where id='{mF3}')), '[Answer removed: its source was deleted]')$q$);
@@ -1429,7 +1511,7 @@ select t.chk('answers survive (3 messages)','service_role',null,$q$select count(
 select t.chk('d4 + its chunk intact','service_role',null,$q$select (select count(*) from public.documents where id='{d4}')||'/'||(select count(*) from public.chunks where document_id='{d4}')$q$,'1/1');
 select t.chk('d4 lineage intact','service_role',null,$q$select count(*)::text from public.message_sources where document_id='{d4}'$q$,'1');
 select t.chk('audit rows survive (ids only)','service_role',null,$q$select string_agg(status,',' order by status) from public.redaction_tasks where document_id='{d3}'$q$,'dismissed,done,done');
-select t.chk('mF3 replaced by fixed placeholder','service_role',null,$q$select content from public.messages where id='{mF3}'$q$,'[Answer removed: it may have used a source you deleted.]');
+select t.chk('mF3 replaced by fixed placeholder','service_role',null,$q$select content from public.messages where id='{mF3}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
 select t.chk('forgotten text is in no message','service_role',null,$q$select count(*)::text from public.messages where content ilike '%mango%'$q$,'0');
 select t.purge('d3');
 select t.works('finish_forget twice is a no-op','service_role',null,$q$select public.finish_forget('{d3}', '{A}')$q$);
@@ -1454,7 +1536,7 @@ select t.works('delete chunk referenced by a citation (re-chunking)','service_ro
 select t.chk('citation kept, chunk_id nulled, owner/doc intact','service_role',null,$q$select (chunk_id is null)||':'||(document_id='{d4}')||':'||(owner_id='{A}') from public.message_sources where id='{sG1}'$q$,'true:true:true');
 select t.works('delete parent message','service_role',null,$q$delete from public.messages where id='{mu1}'$q$);
 select t.chk('reply survives with in_reply_to null, conversation intact','service_role',null,$q$select (in_reply_to is null)||':'||(conversation_id='{cvA}')||':'||(owner_id='{A}') from public.messages where id='{ma1}'$q$,'true:true:true');
-select t.fails('delete workspace that has conversations','authenticated','A',$q$delete from public.workspaces where id='{w1}'$q$);
+select t.works('delete workspace that has conversations: allowed, conversations are detached (REWRITTEN: was expected to fail under RESTRICT; detail in the repair suite)','authenticated','A',$q$delete from public.workspaces where id='{w1}'$q$);
 select t.works('create+delete empty workspace','authenticated','A',$q$with w as (insert into public.workspaces(id,name) values ('{w9}','tmp') returning id) select 1$q$);
 select t.works('delete empty workspace','authenticated','A',$q$delete from public.workspaces where id='{w9}'$q$);
 select t.works('A deletes conversation cvA2','authenticated','A',$q$delete from public.conversations where id='{cvA2}'$q$);
