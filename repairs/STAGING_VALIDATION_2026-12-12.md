@@ -382,3 +382,37 @@ Recommended next sequence:
 5. Before production: enable leaked-password protection, verify backups/restore and retention behavior, secrets and deployment separation, monitoring/alerting, and a production migration/deployment checklist.
 
 No primary Supabase Nodus or Postloom project was accessed or modified. No production deployment, production data change, secret rotation, or application code change was made during this post-merge check.
+
+
+## Follow-up verification — 2026-12-13 04:25 PHT
+
+### Deployed Cron trigger — PASS
+
+A fresh Cloudflare architecture/configuration read at 04:25:28 PHT confirms the every-minute schedule remains attached to `nodus-forget-worker`:
+
+- Account: `245fb1239ad7d1a9de17280766745649`
+- Cron: `* * * * *`
+- Active deployment: `cd02916b-f2e0-4a96-94ec-7f667c0ba4c5`
+- Active version: `bb6af2f3-e5d0-44e9-bbee-7cef5ed9f476` (100% traffic)
+- workers.dev remains disabled; logs enabled, traces disabled.
+
+No code, deployment, bindings, or secrets were changed during this verification.
+
+### Fresh scheduled invocations — PASS (execution observed; empty-queue semantics not proven)
+
+Cloudflare Workers Observability queries completed successfully for 2026-12-13 04:10:00–04:25:44 PHT (2026-12-12 20:10:00–20:25:44 UTC), filtered to this Worker. Six fresh scheduled events were returned, at approximately 04:20:18, 04:21:18, 04:22:18, 04:23:18, 04:24:18, and 04:25:18 PHT. Each event reports:
+
+- `eventType: scheduled`, `origin: scheduled`, and trigger `* * * * *`;
+- the active version ID above;
+- `outcome: ok`;
+- wall time between 330 ms and 1,655 ms; CPU time 0–1 ms.
+
+A separate error-event query for the same Worker and time window returned **0 events**. The invocation/event query returned six records. However, the returned event payloads contain only the platform scheduled-event record (message is the Cron expression); there are no application-level log lines or queue counters in the available telemetry. Thus these records prove the scheduled handler ran and completed without a reported platform exception, but they do **not** prove the queue was empty or that the handler performed no database writes.
+
+The last read-only Nodus-Staging residue check documented earlier in this report found zero documents, jobs, redaction tasks, and workspaces, but that check was not repeated as part of this Cloudflare-only verification. No Supabase project was accessed in this run. The prior successful scheduled no-job/no-op test remains separate historical evidence; it is not upgraded by these new events.
+
+**Gate result:** Cron configuration **PASS**; fresh scheduled execution **PASS**; no telemetry-reported errors **PASS**; fresh empty-queue/no-unintended-write proof **NOT VERIFIED**. Do not claim the last item is closed.
+
+### Scope and next step
+
+This was read-only verification after the earlier Cron activation. No Worker code, deployment, bindings, secrets, unrelated Worker, Supabase schema/data, primary project, or production resource was changed. The next backend step remains the Backend Readiness & API Contract milestone, but first close the observability gap for empty-queue proof using an approved staging-only test with explicit before/after queue-state evidence and application-level outcome evidence. Do not infer no writes solely from `outcome: ok`.
