@@ -6,7 +6,7 @@ begin;
 create or replace function public.write_document_contents_for_job(
   p_job uuid, p_token uuid, p_row jsonb
 ) returns boolean
-language plpgsql security invoker set search_path = '' as $
+language plpgsql security invoker set search_path = '' as $$
 declare j public.processing_jobs; r record;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
@@ -41,7 +41,7 @@ $$;
 create or replace function public.write_chunks_for_job(
   p_job uuid, p_token uuid, p_rows jsonb
 ) returns boolean
-language plpgsql security invoker set search_path = '' as $
+language plpgsql security invoker set search_path = '' as $$
 declare j public.processing_jobs; n integer;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
@@ -84,7 +84,7 @@ $$;
 create or replace function public.write_embedding_for_job(
   p_job uuid, p_token uuid, p_row jsonb
 ) returns boolean
-language plpgsql security invoker set search_path = '' as $
+language plpgsql security invoker set search_path = '' as $$
 declare j public.processing_jobs; r record;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
@@ -124,7 +124,7 @@ create or replace function public.set_document_status_for_job(
   p_job uuid, p_token uuid, p_status text, p_detail text default null,
   p_parser_name text default null, p_parser_version text default null
 ) returns boolean
-language plpgsql security invoker set search_path = '' as $
+language plpgsql security invoker set search_path = '' as $$
 declare j public.processing_jobs;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
@@ -144,7 +144,7 @@ $$;
 create or replace function public.enqueue_job_for_job(
   p_job uuid, p_token uuid, p_type text, p_idempotency_key text, p_checkpoint jsonb default '{}'::jsonb
 ) returns boolean
-language plpgsql security invoker set search_path = '' as $
+language plpgsql security invoker set search_path = '' as $$
 declare j public.processing_jobs; inserted_id uuid; existing public.processing_jobs;
 begin
   select * into j from public.processing_jobs where id = p_job for update;
