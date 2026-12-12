@@ -14,7 +14,7 @@ function openAiSuccess(text = "hello") {
 
 test("Google first-model 429 falls through to next Google model", async () => {
   const calls = [];
-  const result = await chat({ GEMINI_API_KEY: "g", GROQ_API_KEY: "r" }, {
+  const result = await chat({ GEMINI_API_KEY: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true" }, {
     system: "sys", messages: [{ role: "user", content: "hi" }],
   }, {
     logger: null,
@@ -57,8 +57,8 @@ test("paid OpenRouter fallback is used only when explicitly enabled", async () =
 
   let paidBody;
   const result = await chat({
-    GEMINI_API_KEY: "g", GROQ_API_KEY: "r", OPENROUTER_API_KEY: "o", ALLOW_PAID: "true",
-  }, { messages: [{ role: "user", content: "hi" }] }, {
+    GEMINI_API_KEY: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true", OPENROUTER_API_KEY: "o", ALLOW_PAID: "true",
+  }, { messages: [{ role: "user", content: "hi" }] }, { dataClass: "synthetic",
     logger: null,
     fetch: async (url, init) => {
       if (url.includes("openrouter")) {
@@ -129,6 +129,36 @@ test("blocked and empty responses are treated as model failures", async () => {
   });
   assert.equal(result.text, "recovered");
   assert.equal(result.skipped.find((item) => item.model === routerModels.chat.google[0]).reason, "blocked_or_incomplete_safety");
+});
+
+
+test("Groq is skipped unless account-level ZDR is explicitly confirmed", async () => {
+  const calls = [];
+  await assert.rejects(
+    chat({ GEMINI_API_KEY: "g", GROQ_API_KEY: "r" }, {
+      messages: [{ role: "user", content: "private vault text" }],
+    }, {
+      logger: null,
+      fetch: async (url) => { calls.push(url); return fail(503); },
+    }),
+    /groq_zdr_not_confirmed/,
+  );
+  assert.ok(calls.every((url) => url.includes("generativelanguage")));
+});
+
+test("OpenRouter remains unavailable for non-synthetic data even when paid fallback is enabled", async () => {
+  const calls = [];
+  await assert.rejects(
+    chat({
+      GEMINI_API_KEY: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true",
+      OPENROUTER_API_KEY: "o", ALLOW_PAID: "true",
+    }, { messages: [{ role: "user", content: "private vault text" }] }, {
+      logger: null,
+      fetch: async (url) => { calls.push(url); return fail(503); },
+    }),
+    /openrouter_synthetic_only/,
+  );
+  assert.equal(calls.some((url) => url.includes("openrouter")), false);
 });
 
 test("timeout setting is bounded", async () => {
