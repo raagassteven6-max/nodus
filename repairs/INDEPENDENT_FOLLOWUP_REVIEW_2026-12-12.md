@@ -139,3 +139,10 @@ A first, deliberately narrow remediation pass has been applied on branch `codex/
 - **F-05 not implemented:** finalizer lease-fencing remains open pending the explicit contract and caller/test update.
 
 **Validation limitation:** No local PostgreSQL server/client or Docker runtime was available in this editing environment. The modified SQL has been inspected statically, but the SQL suites and concurrency tests have not been executed. Do not treat this branch as validated or deployable. The test bundles have not yet been regenerated from the changed root migrations; the added F-04 assertions are present in the repair bundle, but a clean regeneration/synchronization pass is still required before relying on the bundles.
+
+
+### Follow-up source correction — malformed PL/pgSQL delimiters
+
+During controlled Neon validation, the review-branch copy of `001_core_schema.sql` was found to contain three malformed function terminators: `end; $;` instead of `end; $$;`. These occurred at the ends of `checkpoint_job`, `complete_job`, and `fail_job`. This is a source syntax defect, not a Neon parser quirk. The three terminators have now been corrected on this review branch only. The test harness had previously needed a temporary in-memory correction to get past this syntax error; that workaround is no longer needed for the current branch source. No change was made to `main`.
+
+**Validation note:** the prior partially executed Neon test branch is contaminated and its assertion totals are not valid as a full-suite result. A new clean Neon branch will be used for the next run. The earlier nine reported assertion failures were caused by missing test-helper schema privileges in the harness, but because the run was partial and the fixtures were subsequently mutated, those results are not counted as a pass or failure of the application SQL.
