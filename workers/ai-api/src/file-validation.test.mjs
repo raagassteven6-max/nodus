@@ -64,7 +64,9 @@ test("rejects a DOCX with a central-directory CRC that does not match decompress
   const central = bytes.findIndex((_, i) => i + 4 <= bytes.length &&
     view.getUint32(i, true) === 0x02014b50);
   assert.ok(central > 0);
-  view.setUint32(central + 16, view.getUint32(central + 16, true) ^ 1, true);
+  const badCrc = view.getUint32(central + 16, true) ^ 1;
+  view.setUint32(central + 16, badCrc, true);
+  view.setUint32(14, badCrc, true);
   await assert.rejects(validateUpload({
     bytes, filename: "a.docx",
     declaredMime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -76,6 +78,7 @@ test("rejects a DOCX expansion bomb from central-directory metadata before decom
   const central = bytes.findIndex((_, i) => i + 4 <= bytes.length &&
     view.getUint32(i, true) === 0x02014b50);
   view.setUint32(central + 24, 40 * 1024 * 1024, true);
+  view.setUint32(22, 40 * 1024 * 1024, true);
   await assert.rejects(validateUpload({
     bytes, filename: "a.docx",
     declaredMime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
