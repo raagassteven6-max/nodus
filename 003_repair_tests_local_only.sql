@@ -1835,16 +1835,16 @@ select t.chk('F2 claim_job hands the revived job to a worker','service_role',nul
 insert into t.ids select 'tok', claim_token from public.processing_jobs where id=(select id from t.ids where name='jid');
 select t.chk('F2 forget job cannot complete while the document exists','service_role',null,$q$select public.complete_job('{jid}','{tok}')::text$q$,'ERR 55000: forget job cannot complete: the document still exists (finish_forget has not run)');
 select t.chk('F2 ...and stays processing','postgres',null,$q$select status from public.processing_jobs where id='{jid}'$q$,'processing');
-select t.fails('F6 finish_forget refused: Storage deletion not recorded','service_role',null,$q$select t.finish('{J1}','A')$q$);
-select t.chk('F6 ... with the right reason','service_role',null,$q$select t.finish('{J1}','A')::text$q$,'ERR 55000: Storage deletion has not been recorded for this document (mark_storage_purged)');
+select t.fails('F6 finish_forget refused: Storage deletion not recorded','service_role',null,$q$select t.finish('J1','A')$q$);
+select t.chk('F6 ... with the right reason','service_role',null,$q$select t.finish('J1','A')::text$q$,'ERR 55000: Storage deletion has not been recorded for this document (mark_storage_purged)');
 select t.chk('F6 wrong lease token cannot record the step','service_role',null,$q$select public.mark_storage_purged('{jid}', gen_random_uuid())::text$q$,'false');
 select t.fails('F6 browser cannot call mark_storage_purged','authenticated','A',$q$select public.mark_storage_purged('{jid}', '{tok}')$q$);
 select t.chk('F6 holder of the lease records it','service_role',null,$q$select public.mark_storage_purged('{jid}','{tok}')::text$q$,'true');
 insert into t.kv select 'purged1', storage_purged_at::text from public.processing_jobs where id=(select id from t.ids where name='jid');
 select t.works('F6 recording twice is accepted','service_role',null,$q$select public.mark_storage_purged('{jid}','{tok}')$q$);
 select t.chk('F6 ...and keeps the first timestamp (retry-safe)','postgres',null,$q$select (storage_purged_at::text = (select v from t.kv where k='purged1'))::text from public.processing_jobs where id='{jid}'$q$,'true');
-select t.works('F6 finish_forget now succeeds','service_role',null,$q$select t.finish('{J1}','A')$q$);
-select t.works('F6 finish_forget again is a no-op','service_role',null,$q$select t.finish('{J1}','A')$q$);
+select t.works('F6 finish_forget now succeeds','service_role',null,$q$select t.finish('J1','A')$q$);
+select t.works('F6 finish_forget again is a no-op','service_role',null,$q$select t.finish('J1','A')$q$);
 select t.chk('F2 job can complete once the document is gone','service_role',null,$q$select public.complete_job('{jid}','{tok}')::text$q$,'true');
 select t.chk('F2 completed job is NOT revived: begin_forget on a finished document errors','service_role',null,$q$select public.begin_forget('{J1}','{A}')::text$q$,'ERR P0002: document not found');
 select t.chk('F2 job stays completed','postgres',null,$q$select status from public.processing_jobs where id='{jid}'$q$,'completed');
@@ -1855,7 +1855,7 @@ select t.chk('F6 J2 purge recorded','service_role',null,$q$select public.mark_st
 update public.processing_jobs set status='permanent_failure', last_error='db down' where target_id=t.id('J2');
 select public.begin_forget(t.id('J2'), t.id('A'));
 select t.chk('F6 revived job keeps the Storage checkpoint','postgres',null,$q$select (storage_purged_at is not null)::text||':'||status from public.processing_jobs where target_id='{J2}'$q$,'true:queued');
-select t.works('F6 finish_forget after revival','service_role',null,$q$select t.finish('{J2}','A')$q$);
+select t.works('F6 finish_forget after revival','service_role',null,$q$select t.finish('J2','A')$q$);
 update public.processing_jobs set status='completed', claim_token=null, locked_until=null where target_id=t.id('J2');  -- (J2's own job closed, so it does not hold the per-owner Forget slot)
 -- lease lost: a stale worker cannot record the step
 select t.d('J3','A','jay'); select t.mk_ans('MJ3','cv','About jays.'); select t.mk_src('sJ3','MJ3','cJ3',false); select t.be('J3');
@@ -1864,7 +1864,7 @@ insert into t.ids select 'oldtok', claim_token from public.processing_jobs where
 update public.processing_jobs set locked_until = now() - interval '1 minute' where target_id=t.id('J3');
 select t.chk('F6 J3 reclaimed by another worker','service_role',null,$q$select ((public.claim_job('w4', interval '5 minutes', array['forget'])).target_id = '{J3}')::text$q$,'true');
 select t.chk('F6 the worker that lost its lease cannot record Storage success','service_role',null,$q$select public.mark_storage_purged((select id from public.processing_jobs where target_id='{J3}'),'{oldtok}')::text$q$,'false');
-select t.chk('F6 J3 not purged -> finish refused','service_role',null,$q$select t.finish('{J3}','A')::text$q$,'ERR 55000: Storage deletion has not been recorded for this document (mark_storage_purged)');
+select t.chk('F6 J3 not purged -> finish refused','service_role',null,$q$select t.finish('J3','A')::text$q$,'ERR 55000: Storage deletion has not been recorded for this document (mark_storage_purged)');
 
 -- ================= claim_job: one Forget at a time per owner =================
 update public.processing_jobs set status='cancelled', claim_token=null, locked_until=null where status in ('queued','processing','retryable_failure');
@@ -1893,7 +1893,7 @@ select t.chk('F4 ...and nothing was evaluated','postgres',null,$q$select count(*
 select public.evaluate_forget(t.id('O1'), t.id('A'));
 select t.chk('F4 other owner cannot read cut input','service_role',null,$q$select public.task_cut_input((select id from public.redaction_tasks where document_id='{O1}'),'{B}')::text$q$,'ERR P0002: task not found');
 select t.fails('F4 other owner cannot complete a task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where document_id='{O1}'),'{B}')$q$);
-select t.works('F4 other owner finish_forget is a silent no-op','service_role',null,$q$select t.finish('{O1}','B')$q$);
+select t.works('F4 other owner finish_forget is a silent no-op','service_role',null,$q$select t.finish('O1','B')$q$);
 select t.chk('F4 ...and the document is still there','postgres',null,$q$select count(*)::text from public.documents where id='{O1}'$q$,'1');
 select t.fails('F4 browser cannot call begin_forget','authenticated','A',$q$select public.begin_forget('{O1}','{A}')$q$);
 select t.fails('F4 B cannot keep A''s review item','authenticated','B',$q$select public.review_keep_answer((select id from public.redaction_tasks where document_id='{O1}'))$q$);
@@ -1902,7 +1902,7 @@ select t.chk('F4 B sees no review items of A','authenticated','B',$q$select coun
 select t.chk('F4 A sees the review item','authenticated','A',$q$select count(*)::text from public.redaction_tasks where message_id='{MO1}'$q$,'1');
 select t.works('review list: finish the document while the item stays open','service_role',null,$q$select 1$q$);
 update public.processing_jobs set storage_purged_at = now() where target_id = t.id('O1');
-select t.works('review list: finish_forget','service_role',null,$q$select t.finish('{O1}','A')$q$);
+select t.works('review list: finish_forget','service_role',null,$q$select t.finish('O1','A')$q$);
 select t.chk('review list: item survives document deletion and is still the owner''s','authenticated','A',$q$select count(*)::text||':'||min(status) from public.redaction_tasks where message_id='{MO1}'$q$,'1:awaiting_review');
 select t.chk('review list: B still sees nothing','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
 select t.works('review list: A removes the answer after the document is gone','authenticated','A',$q$select public.review_remove_answer((select id from public.redaction_tasks where message_id='{MO1}'))$q$);
@@ -2054,7 +2054,7 @@ select t.works('WS delete the conversation','authenticated','A',$q$delete from p
 select t.chk('WS cascade removed messages, context, tasks','postgres',null,$q$select ((select count(*) from public.messages where conversation_id='{cvw}')+(select count(*) from public.message_context where conversation_id='{cvw}')+(select count(*) from public.redaction_tasks where document_id='{W1}'))::text$q$,'0');
 select t.chk('WS the document survived the workspace deletion','postgres',null,$q$select count(*)::text from public.documents where id='{W1}'$q$,'1');
 update public.processing_jobs set storage_purged_at = now() where target_id = t.id('W1');
-select t.works('WS finish_forget is not blocked by the vanished conversation','service_role',null,$q$select t.finish('{W1}','A')$q$);
+select t.works('WS finish_forget is not blocked by the vanished conversation','service_role',null,$q$select t.finish('W1','A')$q$);
 
 
 -- ================= R2: an EMPTY recorded context is still a recorded context =================
@@ -2187,7 +2187,7 @@ select t.chk('O1 repeated sweep lists nothing again','service_role',null,$q$sele
 select t.chk('O1 live, tombstoned, young, other-bucket and malformed objects were never listed (all five still present)','postgres',null,$q$select count(*)::text from storage.objects where (bucket_id,name) in (('vault','{A}/original/{O1_OS1}.pdf'),('vault','{A}/original/{O1_OS2}.pdf'),('vault','{A}/original/{O1_orph3}.pdf'),('other','{A}/original/{O1_orph4}.pdf'),('vault','{A}/notes.txt'))$q$,'5');
 -- once the document row is gone (finish_forget) the tombstoned document's leftover file becomes a candidate
 select public.begin_forget(t.id('O1_OS2'), t.id('A')); select t.be('O1_OS2'); select t.purge('O1_OS2');
-select t.works('O1 finish_forget O1_OS2','service_role',null,$q$select t.finish('{O1_OS2}','A')$q$);
+select t.works('O1 finish_forget O1_OS2','service_role',null,$q$select t.finish('O1_OS2','A')$q$);
 select t.chk('O1 ...now its leftover file is a candidate','service_role',null,$q$select count(*)::text from public.orphan_vault_objects() where object_name like '%{O1_OS2}%'$q$,'1');
 select t.chk('O1 ...and the live document''s file still is not','service_role',null,$q$select count(*)::text from public.orphan_vault_objects() where object_name like '%{O1_OS1}%'$q$,'0');
 
