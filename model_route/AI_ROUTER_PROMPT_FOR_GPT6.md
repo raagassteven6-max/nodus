@@ -44,6 +44,11 @@ Excluded: `openai/gpt-oss-safeguard-20b`, `meta-llama/llama-prompt-guard-2-*`, `
     Direct alternative: `POST https://api.anthropic.com/v1/messages`, model `claude-haiku-5-5`, headers `x-api-key` + `anthropic-version`.
     Default to OpenRouter (the key has a spend limit). Cap `max_tokens` here and mark the result `paid: true`.
 
+### Data-handling gates added for Nodus Vault
+- Groq is eligible only after account-level Zero Data Retention has been independently verified. The Worker must keep `GROQ_ZDR_CONFIRMED=false` by default and skip Groq unless the trusted operator sets it to `true` after verification.
+- OpenRouter Claude Haiku 5.5 is restricted to synthetic test data. It requires both `ALLOW_PAID=true` and a server-internal `dataClass: "synthetic"` option. Never derive that option from client input; private Vault content must not reach OpenRouter under this policy.
+- Gemini free-tier use for private Vault data was explicitly accepted by the owner. Keep provider disclosures and the ability to disable Gemini use in the product design.
+
 ### Embedding order (Groq and Anthropic have no embedding models)
 1. `gemini-embedding-2`
 2. `gemini-embedding-001`
