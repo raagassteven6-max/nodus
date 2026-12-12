@@ -260,7 +260,7 @@ async function stageExtract(env, job) {
   const bytes = await storageDownload(env, doc.storage_object_key);
   const ext = doc.original_filename.split(".").pop()?.toLowerCase();
   const declared = doc.mime_type || MIME_BY_EXT[ext];
-  const valid = validateUpload({ bytes, filename: doc.original_filename, declaredMime: declared });
+  const valid = await validateUpload({ bytes, filename: doc.original_filename, declaredMime: declared });
   if (valid.size !== Number(doc.file_size)) throw new Error("file_size_mismatch");
   if (await sha256(bytes) !== doc.sha256) throw new Error("file_hash_mismatch");
   const extracted = await extractDocument(bytes, valid.extension);
