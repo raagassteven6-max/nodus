@@ -77,29 +77,37 @@ These are local Node tests for the helper logic, not a deployed Worker integrati
   - RLS-enabled tables `chunk_embeddings` and `message_context` have no policies by design; they are backend-only.
   - `review_keep_answer` and `review_remove_answer` are authenticated SECURITY DEFINER functions by design; they check the caller's owner identity internally and are the owner-facing review actions.
 
-## Worker implementation
+## Worker implementation and Cloudflare staging deployment
 
-Added a Cloudflare Worker under `workers/forget-worker/`:
+Added a Cloudflare Worker under `workers/forget-worker/` and deployed it to the connected Cloudflare account:
 
-- Scheduled-only entry point; no public HTTP handler.
+- Worker: `nodus-forget-worker`
+- Deployment ID: `2939db018cb6417c95c97b1adefc9ab9`
+- Entry point: scheduled-only; no public HTTP handler.
+- Worker subdomain: disabled.
+- Cron schedules: none configured; the Worker is intentionally dormant.
+- Bindings configured: `SUPABASE_URL` (plain-text project URL) and `WORKER_LEASE_SECONDS=300`.
+- Secret bindings: none configured yet.
+- Observability and persisted invocation logs enabled.
 - Claims only `forget` jobs.
-- Uses the Supabase service-role key from encrypted Cloudflare Worker secrets.
-- Renews leases and uses transactionally lease-fenced RPCs for evaluation and redaction.
+- Uses transactionally lease-fenced RPCs for evaluation and redaction.
+- Supports both legacy JWT `service_role` keys and modern `sb_secret_*` API keys (the latter are sent only in the `apikey` header).
 - Uses the Supabase Storage API for exact object-key deletion; it never deletes `storage.objects` rows directly.
 - Leaves `awaiting_review` answers for the owner.
 - Retries transient network/API failures and stops on stale leases.
-- Includes a five-minute default lease and a bounded redaction batch per invocation.
 
-The Worker source has **not** been deployed to Cloudflare. No Cloudflare account integration or Worker secrets were available in this staging session. The Storage API deletion path therefore remains untested with a real object.
+The deployed Worker is not scheduled and has no public URL. Its required privileged Supabase key has not been configured because the Supabase connector exposes publishable keys but does not expose the staging project's secret/service-role key value. No key was copied into chat or source control. The Worker is therefore not yet processing jobs.
+
+The Worker TypeScript compiled successfully with the installed TypeScript compiler, and the four citation-cut unit tests passed again (4/4). The source's document-row type assertion was corrected to include `deleted_at`.
 
 ## Remaining release gates
 
 This PR is **not merge-ready yet**. The remaining checks are:
 
-1. Deploy the Worker to a staging Cloudflare account and configure `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` as encrypted secrets.
+1. Create or retrieve a dedicated service-role-capable Supabase secret key for `Nodus-Staging`, then add it to the Cloudflare Worker as encrypted secret `SUPABASE_SERVICE_ROLE_KEY`. The Worker already has the staging project URL.
 2. Upload a disposable test file through the real Supabase Storage API, run Forget end-to-end, and verify the object is absent through the Storage API after completion.
 3. Run an Auth-issued JWT test (real sign-in/session) for owner isolation and denied cross-owner access; current RLS tests simulate claims at the database role level.
-4. Run a two-worker staging race with real Worker invocations, including lease expiry/reclaim during evaluation, redaction, and Storage deletion.
+4. Enable the one-minute Cron trigger only after the secret is configured, then run a two-worker staging race with real Worker invocations, including lease expiry/reclaim during evaluation, redaction, and Storage deletion.
 5. Re-run advisors and inspect Worker logs after the real integration run.
 
 No production Nodus or Postloom project was touched. PR #1 remains a draft, unmerged, and undeployed.
