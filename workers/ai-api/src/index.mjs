@@ -95,10 +95,33 @@ function originHeaders(request, env) {
   };
 }
 async function readJson(request) {
-  const length = Number(request.headers.get("content-length") ?? 0);
-  if (length > MAX_BODY) throw new HttpError(413, "request_too_large");
-  const text = await request.text();
-  if (text.length > MAX_BODY) throw new HttpError(413, "request_too_large");
+  const declared = request.headers.get("content-length");
+  if (declared !== null && (!/^\\d+$/.test(declared) || Number(declared) > MAX_BODY)) {
+    throw new HttpError(413, "request_too_large");
+  }
+  if (!request.body) throw new HttpError(400, "invalid_json");
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let size = 0;
+  let text = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY) {
+        await reader.cancel("request_too_large").catch(() => {});
+        throw new HttpError(413, "request_too_large");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(400, "invalid_json");
+  } finally {
+    reader.releaseLock();
+  }
   try { return JSON.parse(text); } catch { throw new HttpError(400, "invalid_json"); }
 }
 function uuid(value) {
