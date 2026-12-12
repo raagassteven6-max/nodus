@@ -201,7 +201,7 @@ export async function embed(env, text, options = {}) {
   if (typeof text !== "string" || !text.trim()) throw new TypeError("embedding text must be non-empty");
   const ms = timeoutMs(options);
   const fetchImpl = options.fetch ?? fetch;
-  const logger = options.logger ?? console;
+  const logger = options.logger === null ? null : (options.logger ?? console);
   const skipped = [];
 
   for (const model of EMBEDDING_MODELS) {
