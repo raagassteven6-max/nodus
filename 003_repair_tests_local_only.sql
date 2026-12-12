@@ -1901,7 +1901,7 @@ select t.fails('F4 B cannot remove A''s review item','authenticated','B',$q$sele
 select t.chk('F4 B sees no review items of A','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
 select t.chk('F4 A sees the review item','authenticated','A',$q$select count(*)::text from public.redaction_tasks where message_id='{MO1}'$q$,'1');
 select t.works('review list: finish the document while the item stays open','service_role',null,$q$select 1$q$);
-update public.processing_jobs set storage_purged_at = now() where target_id = t.id('O1');
+select t.purge('O1');
 select t.works('review list: finish_forget','service_role',null,$q$select t.finish('O1','A')$q$);
 select t.chk('review list: item survives document deletion and is still the owner''s','authenticated','A',$q$select count(*)::text||':'||min(status) from public.redaction_tasks where message_id='{MO1}'$q$,'1:awaiting_review');
 select t.chk('review list: B still sees nothing','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
@@ -1964,7 +1964,7 @@ select t.chk('READ during Forget: ...(workspace_plus_vault)','authenticated','A'
 select t.chk('READ during Forget: owner still sees the document row (status deleting)','authenticated','A',$q$select status from public.documents where id='{R1}'$q$,'deleting');
 select t.chk('READ the chunk still exists for the backend comparison','postgres',null,$q$select count(*)::text from public.chunks where document_id='{R1}'$q$,'1');
 select t.chk('READ B never saw it','authenticated','B',$q$select count(*)::text from public.chunks$q$,'0');
-select public.evaluate_forget(t.id('R1'), t.id('A')); update public.processing_jobs set storage_purged_at = now() where target_id = t.id('R1'); select t.finish('R1','A');
+select public.evaluate_forget(t.id('R1'), t.id('A')); select t.purge('R1'); select t.finish('R1','A');
 select t.chk('READ after Forget: nothing','authenticated','A',$q$select (select count(*) from public.chunks where document_id='{R1}')+(select count(*) from public.document_contents where document_id='{R1}')+(select count(*) from public.documents where id='{R1}')$q$,'0');
 
 -- ================= Storage files only for live documents =================
@@ -2053,7 +2053,7 @@ select t.chk('WS the Forget still reaches the detached conversation: pending tas
 select t.works('WS delete the conversation','authenticated','A',$q$delete from public.conversations where id='{cvw}'$q$);
 select t.chk('WS cascade removed messages, context, tasks','postgres',null,$q$select ((select count(*) from public.messages where conversation_id='{cvw}')+(select count(*) from public.message_context where conversation_id='{cvw}')+(select count(*) from public.redaction_tasks where document_id='{W1}'))::text$q$,'0');
 select t.chk('WS the document survived the workspace deletion','postgres',null,$q$select count(*)::text from public.documents where id='{W1}'$q$,'1');
-update public.processing_jobs set storage_purged_at = now() where target_id = t.id('W1');
+select t.purge('W1');
 select t.works('WS finish_forget is not blocked by the vanished conversation','service_role',null,$q$select t.finish('W1','A')$q$);
 
 
