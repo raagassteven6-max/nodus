@@ -53,12 +53,12 @@ grant all on all tables in schema storage to service_role;
 
 begin;
 
-do $$
+do $
 begin
   if current_setting('server_version_num')::int < 150000 then
     raise exception 'Postgres 15+ required (composite ON DELETE SET NULL (column)); this server is %', current_setting('server_version');
   end if;
-end $$;
+end $;
 
 create schema if not exists extensions;
 create extension if not exists vector with schema extensions;
@@ -66,7 +66,7 @@ create extension if not exists vector with schema extensions;
 -- The vector type must live in schema "extensions" (the table below refers to extensions.halfvec) and the roles
 -- that use it need USAGE on that schema. We grant it ourselves (idempotent; Supabase already does) and then CHECK it,
 -- so nothing depends on privileges that happened to be there already.
-do $$
+do $
 declare r text; v_schema text;
 begin
   foreach r in array array['authenticated','service_role'] loop
@@ -83,10 +83,10 @@ begin
       raise exception 'role % has no USAGE on schema extensions', r;
     end if;
   end loop;
-end $$;
+end $;
 
 -- ---------- version guard ----------
-do $$
+do $
 begin
   if current_setting('server_version_num')::int < 150000 then
     raise exception 'Postgres 15+ required (this is %)', current_setting('server_version');
@@ -94,12 +94,12 @@ begin
   if (select string_to_array(extversion, '.')::int[] from pg_extension where extname = 'vector') < array[0,7] then
     raise exception 'pgvector 0.7+ required for halfvec';
   end if;
-end $$;
+end $;
 
 -- ---------- helper: keep updated_at fresh ----------
 create or replace function public.set_updated_at()
-returns trigger language plpgsql set search_path = '' as $$
-begin new.updated_at = now(); return new; end; $$;
+returns trigger language plpgsql set search_path = '' as $
+begin new.updated_at = now(); return new; end; $;
 
 -- =====================================================================
 -- TABLES
@@ -115,7 +115,563 @@ create table public.documents (
   mime_type          text,
   file_size          bigint not null check (file_size > 0 and file_size <= 26214400),
   storage_object_key text,
-  sha256             text not null check (sha256 ~ '^[0-9a-f]{64}$'),
+  sha256             text not null check (sha256 ~ '^[0-9a-f]{64}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if m.role <> 'assistant' then
+    raise exception 'only assistant answers may record context' using errcode = '23514';
+  end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+),
   status             text not null default 'uploading' check (status in (
                        'uploading','uploaded','extracting','indexing',
                        'ready','ready_keyword_only','failed','deleting')),
@@ -132,7 +688,559 @@ create table public.documents (
   constraint documents_ready_has_file check (status not in ('ready','ready_keyword_only') or storage_object_key is not null),
   -- the key is pinned to this owner and this document: <owner>/original/<doc>.<ext>
   constraint documents_key_shape check (storage_object_key is null
-    or storage_object_key ~ ('^' || owner_id::text || '/original/' || id::text || '\.[a-z0-9]{1,8}$'))
+    or storage_object_key ~ ('^' || owner_id::text || '/original/' || id::text || '\.[a-z0-9]{1,8}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+))
 );
 create unique index documents_owner_sha_uq on public.documents (owner_id, sha256) where deleted_at is null;
 create index documents_owner_created_idx on public.documents (owner_id, created_at desc);
@@ -149,7 +1257,559 @@ create table public.document_contents (
   extracted_at    timestamptz not null default now(),
   foreign key (document_id, owner_id) references public.documents(id, owner_id) on delete cascade,
   constraint document_contents_key_shape check (text_object_key is null
-    or text_object_key ~ ('^' || owner_id::text || '/extracted/' || document_id::text || '\.txt$'))
+    or text_object_key ~ ('^' || owner_id::text || '/extracted/' || document_id::text || '\.txt
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+))
 );
 
 create table public.chunks (
@@ -385,13 +2045,13 @@ create trigger conversations_updated_at   before update on public.conversations 
 -- BEFORE DELETE fires before the foreign key's SET NULL, so the conversation still points at the workspace here:
 -- remember its name and the moment it was deleted so the app can show "Workspace deleted: <name>".
 create function public._workspace_remember_name() returns trigger
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security definer set search_path = '' as $
 begin
   update public.conversations
      set former_workspace_name = old.name, workspace_deleted_at = now()
    where workspace_id = old.id and owner_id = old.owner_id;
   return old;
-end $$;
+end $;
 create trigger workspaces_remember_name before delete on public.workspaces
   for each row execute function public._workspace_remember_name();
 create trigger processing_jobs_updated_at before update on public.processing_jobs for each row execute function public.set_updated_at();
@@ -399,13 +2059,13 @@ create trigger processing_jobs_updated_at before update on public.processing_job
 -- Conversation activity: one mechanism. New message, or a message's status change, moves it.
 -- Content-only edits (redaction) deliberately do not.
 create function public.bump_conversation_activity()
-returns trigger language plpgsql security definer set search_path = '' as $$
+returns trigger language plpgsql security definer set search_path = '' as $
 begin
   update public.conversations
      set last_activity_at = greatest(last_activity_at, now())
    where id = new.conversation_id;
   return new;
-end; $$;
+end; $;
 create trigger messages_activity_ins after insert on public.messages
   for each row execute function public.bump_conversation_activity();
 create trigger messages_activity_upd after update of status on public.messages
@@ -415,7 +2075,7 @@ create trigger messages_activity_upd after update of status on public.messages
 -- Nothing may attach to a document that is being forgotten. Taking a share lock on the document row
 -- makes this race-free against begin_forget (which locks the same row to tombstone it).
 create function public.assert_document_live()
-returns trigger language plpgsql security definer set search_path = '' as $$
+returns trigger language plpgsql security definer set search_path = '' as $
 declare ok boolean;
 begin
   select true into ok from public.documents where id = new.document_id and deleted_at is null for share;
@@ -423,7 +2083,7 @@ begin
     raise exception 'document % is gone or being forgotten', new.document_id using errcode = '55000';
   end if;
   return new;
-end; $$;
+end; $;
 create trigger chunks_doc_live              before insert on public.chunks              for each row execute function public.assert_document_live();
 create trigger chunk_embeddings_doc_live    before insert on public.chunk_embeddings    for each row execute function public.assert_document_live();
 create trigger document_contents_doc_live   before insert on public.document_contents   for each row execute function public.assert_document_live();
@@ -434,20 +2094,20 @@ create trigger segment_sources_doc_live     before insert on public.segment_sour
 -- A document cannot be hard-deleted while answers still await redaction
 -- (unless the whole account is being deleted, which removes those answers too).
 create function public.block_delete_pending_redaction()
-returns trigger language plpgsql security definer set search_path = '' as $$
+returns trigger language plpgsql security definer set search_path = '' as $
 begin
   if exists (select 1 from auth.users where id = old.owner_id)
      and exists (select 1 from public.redaction_tasks where document_id = old.id and status = 'pending') then
     raise exception 'document % still has answers awaiting redaction', old.id using errcode = '55000';
   end if;
   return old;
-end; $$;
+end; $;
 create trigger documents_block_delete before delete on public.documents
   for each row execute function public.block_delete_pending_redaction();
 
 -- Browser-side status moves are limited to the early pipeline steps. ready / deleting belong to the backend.
 create function public.guard_document_status()
-returns trigger language plpgsql set search_path = '' as $$
+returns trigger language plpgsql set search_path = '' as $
 begin
   if current_user = 'authenticated' and new.status is distinct from old.status then
     if not ( (old.status, new.status) in (
@@ -458,7 +2118,7 @@ begin
     end if;
   end if;
   return new;
-end; $$;
+end; $;
 create trigger documents_guard_status before update on public.documents
   for each row execute function public.guard_document_status();
 
@@ -467,7 +2127,7 @@ create trigger documents_guard_status before update on public.documents
 -- =====================================================================
 
 create function public.claim_job(p_worker text, p_lease interval default interval '5 minutes', p_types text[] default null)
-returns public.processing_jobs language plpgsql security definer set search_path = '' as $$
+returns public.processing_jobs language plpgsql security definer set search_path = '' as $
 declare j public.processing_jobs;
 begin
   -- jobs whose lease ran out with no attempts left are finished off, not retried forever
@@ -503,43 +2163,59 @@ begin
     return j;
   end loop;
   return null;
-end; $$;
+end; $;
 
 -- Renew the lease and save progress. Returns false if someone else now owns the job: stop working.
 create function public.checkpoint_job(p_job uuid, p_token uuid, p_stage text, p_checkpoint jsonb, p_lease interval default interval '5 minutes')
-returns boolean language plpgsql security definer set search_path = '' as $$
-begin
-  update public.processing_jobs
-     set stage = p_stage, checkpoint = coalesce(p_checkpoint, checkpoint), locked_until = now() + p_lease
-   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
-  return found;
-end; $$;
-
-create function public.complete_job(p_job uuid, p_token uuid)
-returns boolean language plpgsql security definer set search_path = '' as $$
+returns boolean language plpgsql security definer set search_path = '' as $
 declare jj public.processing_jobs;
 begin
-  select * into jj from public.processing_jobs where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now() for update;
-  if found and jj.job_type = 'forget' and exists (select 1 from public.documents where id = jj.target_id) then
+  select * into jj from public.processing_jobs where id = p_job for update;
+  if not found or jj.claim_token is distinct from p_token or jj.status <> 'processing'
+     or jj.locked_until is null or jj.locked_until <= clock_timestamp() then
+    return false;
+  end if;
+  update public.processing_jobs
+     set stage = p_stage, checkpoint = coalesce(p_checkpoint, checkpoint), locked_until = clock_timestamp() + p_lease
+   where id = p_job and claim_token = p_token and status = 'processing';
+  return found;
+end; $;
+
+create function public.complete_job(p_job uuid, p_token uuid)
+returns boolean language plpgsql security definer set search_path = '' as $
+declare jj public.processing_jobs;
+begin
+  select * into jj from public.processing_jobs where id = p_job for update;
+  if not found or jj.claim_token is distinct from p_token or jj.status <> 'processing'
+     or jj.locked_until is null or jj.locked_until <= clock_timestamp() then
+    return false;
+  end if;
+  if jj.job_type = 'forget' and exists (select 1 from public.documents where id = jj.target_id) then
     raise exception 'forget job cannot complete: the document still exists (finish_forget has not run)' using errcode = '55000';
   end if;
   update public.processing_jobs
      set status = 'completed', claim_token = null, locked_until = null, locked_by = null
-   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
+   where id = p_job and claim_token = p_token and status = 'processing';
   return found;
-end; $$;
+end; $;
 
 create function public.fail_job(p_job uuid, p_token uuid, p_error text, p_permanent boolean default false)
-returns boolean language plpgsql security definer set search_path = '' as $$
+returns boolean language plpgsql security definer set search_path = '' as $
+declare jj public.processing_jobs;
 begin
+  select * into jj from public.processing_jobs where id = p_job for update;
+  if not found or jj.claim_token is distinct from p_token or jj.status <> 'processing'
+     or jj.locked_until is null or jj.locked_until <= clock_timestamp() then
+    return false;
+  end if;
   update public.processing_jobs
      set status = case when p_permanent or attempt_count >= max_attempts then 'permanent_failure' else 'retryable_failure' end,
          last_error = left(p_error, 2000),
-         next_retry_at = now() + (least(3600, 30 * power(2, attempt_count)) * (0.5 + random())) * interval '1 second',
+         next_retry_at = clock_timestamp() + (least(3600, 30 * power(2, attempt_count)) * (0.5 + random())) * interval '1 second',
          claim_token = null, locked_until = null, locked_by = null
-   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now();
+   where id = p_job and claim_token = p_token and status = 'processing';
   return found;
-end; $$;
+end; $;
 
 -- =====================================================================
 -- FORGET FUNCTIONS (backend only)
@@ -550,7 +2226,7 @@ end; $$;
 -- begin_forget needs no such lock: an answer recorded around it is either refused (its upstream already has a pending
 -- task) or committed before evaluate_forget runs, and evaluate_forget waits for any open recording before it reads context.
 create function public._lock_chains(p_document uuid) returns void
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security definer set search_path = '' as $
 declare c uuid;
 begin
   for c in
@@ -562,12 +2238,12 @@ begin
   loop
     perform pg_advisory_xact_lock(hashtextextended(c::text, 7));
   end loop;
-end $$;
+end $;
 
 -- Lock order used everywhere an answer is rewritten: the message row first, then ALL redaction tasks of that
 -- message in id order. Two Forgets that share an answer therefore queue up instead of deadlocking.
 create function public._lock_message_tasks(p_task uuid) returns public.redaction_tasks
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security definer set search_path = '' as $
 declare v_msg uuid; t public.redaction_tasks;
 begin
   select message_id into v_msg from public.redaction_tasks where id = p_task;
@@ -577,10 +2253,10 @@ begin
   select * into t from public.redaction_tasks where id = p_task;
   if not found then raise exception 'task not found' using errcode = 'P0002'; end if;
   return t;
-end $$;
+end $;
 
 create function public.begin_forget(p_document_id uuid, p_owner uuid)
-returns uuid language plpgsql security definer set search_path = '' as $$
+returns uuid language plpgsql security definer set search_path = '' as $
 declare d public.documents; v_job public.processing_jobs;
 begin
   if p_owner is null then raise exception 'owner id required' using errcode = '22023'; end if;
@@ -626,7 +2302,7 @@ begin
      returning * into v_job;
   end if;
   return v_job.id;
-end; $$;
+end; $;
 
 -- ---------------------------------------------------------------------
 -- Overlap detection (internal helpers; the browser and backend never call them directly).
@@ -640,7 +2316,7 @@ end; $$;
 -- kept and listed for the owner's review. Hyphenated or heavily punctuated text can also be missed.
 -- Runs entirely inside Postgres so answer text never travels to the Worker.
 -- ---------------------------------------------------------------------
-create function public._stopwords() returns text[] language sql immutable set search_path = '' as $$
+create function public._stopwords() returns text[] language sql immutable set search_path = '' as $
   select array['the','a','an','and','or','of','to','in','on','at','is','are','was','were','be','been','it','its',
     'this','that','these','those','for','with','as','by','from','not','but','if','so','than','then','there',
     'their','they','them','he','she','we','you','i','my','your','our','his','her','do','does','did','has','have',
@@ -648,11 +2324,11 @@ create function public._stopwords() returns text[] language sql immutable set se
     'just','into','about','over','under','out','up','down','all','any','some','such',
     'ang','ng','sa','na','ay','mga','ito','iyon','ni','para','may','mayroon','hindi','po','ba','din','rin','lang',
     'naman','kung','kay','si','sina','nang','pa','pang','ko','mo','niya','namin','natin','nila','yung']::text[]
-$$;
+$;
 
 -- all k-word windows of a text that carry enough real content
 create function public._windows(p_text text, p_k int) returns setof text
-language plpgsql immutable set search_path = '' as $$
+language plpgsql immutable set search_path = '' as $
 declare arr text[]; i int; win text[]; real_words int;
 begin
   select coalesce(array_agg(lower(x.token) order by x.ord), '{}') into arr
@@ -663,11 +2339,11 @@ begin
     select count(*) into real_words from unnest(win) u(w) where not (u.w = any (public._stopwords()));
     if real_words >= 3 then return next array_to_string(win, ' '); end if;
   end loop;
-end $$;
+end $;
 
 -- the answer text with the characters of the deleted document's cited segments blanked out
 create function public._mask_segments(p_message uuid, p_document uuid) returns text
-language plpgsql stable security definer set search_path = '' as $$
+language plpgsql stable security definer set search_path = '' as $
 declare txt text; r record; s int; e int;
 begin
   select content into txt from public.messages where id = p_message;
@@ -679,10 +2355,10 @@ begin
     if e > s then txt := overlay(txt placing repeat(' ', e - s) from s + 1 for e - s); end if;
   end loop;
   return txt;
-end $$;
+end $;
 
 create function public.overlap_hits(p_text text, p_document uuid, p_owner uuid, p_evidence text[] default '{}', p_k int default 6)
-returns int language plpgsql stable security definer set search_path = '' as $$
+returns int language plpgsql stable security definer set search_path = '' as $
 declare w text; q tsquery; hits int := 0; ev text[] := '{}'; e text; hit boolean;
 begin
   foreach e in array coalesce(p_evidence, '{}') loop
@@ -701,20 +2377,20 @@ begin
     hits := hits + 1;
   end loop;
   return hits;
-end $$;
+end $;
 
 -- Extension points. Migration 002 replaces these two so follow-up answers (built on a redacted answer)
 -- are evaluated too. Here (001 alone) there is no context lineage, so they do nothing.
 create function public._task_evidence(p_task uuid) returns text[]
-language sql stable security definer set search_path = '' as $$ select '{}'::text[] $$;
+language sql stable security definer set search_path = '' as $ select '{}'::text[] $;
 create function public._extend_chain(p_document uuid) returns int
-language sql security definer set search_path = '' as $$ select 0 $$;
+language sql security definer set search_path = '' as $ select 0 $;
 
 -- COMPARE step. Decides, for every task, whether the answer must be redacted as a whole,
 -- cut at the cited segments only, or kept and offered for review. Writes counts, never text.
 -- Answers still being generated are skipped (deferred) and picked up by the next call.
 create function public.evaluate_forget(p_document_id uuid, p_owner uuid, p_k int default 6, p_min_hits int default 2)
-returns jsonb language plpgsql security definer set search_path = '' as $$
+returns jsonb language plpgsql security definer set search_path = '' as $
 declare d public.documents; t public.redaction_tasks; m public.messages;
         txt text; hits int; ev text[]; n_eval int := 0; round_eval int; n_new int; n_defer int := 0;
 begin
@@ -765,12 +2441,12 @@ begin
   return jsonb_build_object('evaluated', n_eval, 'deferred', n_defer,
     'pending_redactions', (select count(*) from public.redaction_tasks where document_id = d.id and status = 'pending'),
     'awaiting_review',    (select count(*) from public.redaction_tasks where document_id = d.id and status = 'awaiting_review'));
-end $$;
+end $;
 
 -- Replace an answer completely and remove ALL of its attribution, including attribution to other documents.
 -- The caller has already locked the message and all its tasks via _lock_message_tasks (fixed lock order).
 create function public._redact_whole(p_task uuid, p_by text) returns void
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security definer set search_path = '' as $
 declare t public.redaction_tasks;
 begin
   select * into t from public.redaction_tasks where id = p_task;
@@ -785,11 +2461,11 @@ begin
   -- tasks from other deleted documents on the same answer are moot now
   update public.redaction_tasks set status = 'done', done_at = now(), resolved_by = p_by
    where message_id = t.message_id and id <> t.id and status in ('pending', 'awaiting_review');
-end $$;
+end $;
 
 -- What the Worker needs to compute a cut: the CURRENT text, its hash, and the segments (ids and offsets only).
 create function public.task_cut_input(p_task uuid, p_owner uuid) returns jsonb
-language plpgsql stable security definer set search_path = '' as $$
+language plpgsql stable security definer set search_path = '' as $
 declare t public.redaction_tasks; m public.messages;
 begin
   select * into t from public.redaction_tasks where id = p_task and owner_id = p_owner;
@@ -800,7 +2476,7 @@ begin
         'cites_this_document', exists (select 1 from public.segment_sources ss where ss.segment_id = sg.id and ss.document_id = t.document_id),
         'cites_only_this_document', not exists (select 1 from public.segment_sources ss where ss.segment_id = sg.id and ss.document_id <> t.document_id))
         order by sg.ordinal) from public.message_segments sg where sg.message_id = m.id), '[]'::jsonb));
-end $$;
+end $;
 
 -- A cut answer: p_new_content is what the Worker computed FROM the text it read via task_cut_input; p_expected_hash is that
 -- text's hash. If the answer changed in between (another Forget cut it), the call is refused with 40001 and the Worker
@@ -809,7 +2485,7 @@ end $$;
 -- Whole-answer tasks ignore p_new_content: the placeholder is fixed so no text can leak through this call.
 create function public.complete_redaction_task(p_task uuid, p_owner uuid, p_expected_hash text default null,
                                                p_new_content text default null, p_remap jsonb default '[]'::jsonb)
-returns void language plpgsql security definer set search_path = '' as $$
+returns void language plpgsql security definer set search_path = '' as $
 declare t public.redaction_tasks; m public.messages; r jsonb; n_surv int; n_remap int; cutseg record;
 begin
   t := public._lock_message_tasks(p_task);
@@ -845,8 +2521,1664 @@ begin
   -- every entry well-formed: three integer fields, nothing missing (a missing field would make the range test NULL, not false)
   if exists (select 1 from jsonb_array_elements(p_remap) e
               where jsonb_typeof(e) <> 'object'
-                 or e->>'segment_id' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                 or e->>'start' !~ '^[0-9]{1,9}$' or e->>'end' !~ '^[0-9]{1,9}$') then
+                 or e->>'segment_id' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+
+                 or e->>'start' !~ '^[0-9]{1,9}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+ or e->>'end' !~ '^[0-9]{1,9}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+) then
     raise exception 'remap entries must be {segment_id, start, end} with a uuid and non-negative integers' using errcode = '22023';
   end if;
   select count(*) into n_remap from jsonb_array_elements(p_remap);
@@ -890,11 +4222,11 @@ begin
      where id = (r->>'segment_id')::uuid and message_id = t.message_id;
   end loop;
   update public.redaction_tasks set status = 'done', done_at = now(), resolved_by = 'system' where id = t.id;
-end $$;
+end $;
 
 -- One-tap review actions, callable by the signed-in owner (checked against the JWT inside).
 create function public.review_remove_answer(p_task uuid) returns void
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security definer set search_path = '' as $
 declare t public.redaction_tasks;
 begin
   begin
@@ -908,10 +4240,10 @@ begin
   if t.status = 'done' and t.resolved_by = 'user' then return; end if;      -- repeat tap = no-op
   if t.status <> 'awaiting_review' then raise exception 'task is not awaiting review' using errcode = '55000'; end if;
   perform public._redact_whole(t.id, 'user');
-end $$;
+end $;
 
 create function public.review_keep_answer(p_task uuid) returns void
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security definer set search_path = '' as $
 declare t public.redaction_tasks;
 begin
   begin
@@ -925,7 +4257,7 @@ begin
   if t.status = 'dismissed' then return; end if;
   if t.status <> 'awaiting_review' then raise exception 'task is not awaiting review' using errcode = '55000'; end if;
   update public.redaction_tasks set status = 'dismissed', done_at = now(), resolved_by = 'user' where id = t.id;
-end $$;
+end $;
 
 -- Aggregate outcomes only: counts per deleted document. No text, no titles. Backend/service role only.
 create view public.forget_report with (security_invoker = true) as
@@ -947,21 +4279,23 @@ select owner_id, document_id,
 -- Fenced by the job lease: a Worker that lost the lease cannot record anything. SQL cannot see Storage; this is the
 -- durable record that the step happened, not proof.
 create function public.mark_storage_purged(p_job uuid, p_token uuid) returns boolean
-language plpgsql security definer set search_path = '' as $$
+language plpgsql security definer set search_path = '' as $
 declare jj public.processing_jobs;
 begin
-  select * into jj from public.processing_jobs
-   where id = p_job and claim_token = p_token and status = 'processing' and locked_until >= now() and job_type = 'forget' for update;
-  if not found then return false; end if;
+  select * into jj from public.processing_jobs where id = p_job for update;
+  if not found or jj.claim_token is distinct from p_token or jj.status <> 'processing'
+     or jj.job_type <> 'forget' or jj.locked_until is null or jj.locked_until <= clock_timestamp() then
+    return false;
+  end if;
   if not exists (select 1 from public.documents where id = jj.target_id and owner_id = jj.owner_id and deleted_at is not null) then
     raise exception 'document is not tombstoned' using errcode = '55000';
   end if;
   update public.processing_jobs set storage_purged_at = coalesce(storage_purged_at, now()) where id = jj.id;
   return true;
-end $$;
+end $;
 
 create function public.finish_forget(p_document_id uuid, p_owner uuid)
-returns void language plpgsql security definer set search_path = '' as $$
+returns void language plpgsql security definer set search_path = '' as $
 declare d public.documents;
 begin
   if p_owner is null then raise exception 'owner id required' using errcode = '22023'; end if;
@@ -978,7 +4312,7 @@ begin
   delete from public.segment_sources where document_id = d.id;
   delete from public.message_sources where document_id = d.id;
   delete from public.documents where id = d.id;           -- cascades chunks, vectors, contents, links
-end; $$;
+end; $;
 
 -- =====================================================================
 -- ACCESS: table grants + Row Level Security
@@ -1001,7 +4335,7 @@ alter table public.segment_sources     enable row level security;
 alter table public.redaction_tasks     enable row level security;
 
 -- read-only for the browser
-do $$
+do $
 declare t text;
 begin
   foreach t in array array['documents','document_contents','chunks','workspaces','workspace_documents',
@@ -1014,7 +4348,7 @@ begin
            then format(' and exists (select 1 from public.documents d where d.id = %I.document_id and d.deleted_at is null)', t)
            else '' end);
   end loop;
-end $$;
+end $;
 -- chunk_embeddings: RLS on, no browser access at all.
 -- redaction_tasks: the browser sees ONLY its own review items (kept answers awaiting a decision), and only ids/labels.
 grant select (id, message_id, action, origin, status, created_at) on public.redaction_tasks to authenticated;
@@ -1093,7 +4427,7 @@ returns table (
   chunk_id uuid, document_id uuid, ordinal int, page_start int, page_end int,
   heading_path text, content text, rank real
 )
-language plpgsql stable security invoker set search_path = public as $$
+language plpgsql stable security invoker set search_path = public as $
 declare tsq tsquery;
 begin
   if scope = 'approved_memories_only' then
@@ -1127,7 +4461,7 @@ begin
       and (scope in ('vault','workspace_plus_vault') or wd.document_id is not null)
     order by 8 desc
     limit least(greatest(match_count, 1), 30);
-end; $$;
+end; $;
 
 -- FUNCTION PRIVILEGES. Supabase's default privileges give anon, authenticated AND service_role EXECUTE on every new
 -- function in public, so naming only a few roles to revoke from is not enough. Revoke from everyone, then grant exactly
@@ -1152,7 +4486,7 @@ grant execute on function public.review_remove_answer(uuid), public.review_keep_
 -- =====================================================================
 -- STORAGE: private bucket, verified (not assumed), one folder per user
 -- =====================================================================
-do $$
+do $
 declare b record; p record;
 begin
   select * into b from storage.buckets where id = 'vault';
@@ -1168,10 +4502,10 @@ begin
   end if;
 
   -- any policy we did not write could silently widen access to storage.objects
-  for p in select policyname from pg_policies where schemaname = 'storage' and tablename = 'objects' and policyname not like 'vault\_%' loop
+  for p in select policyname from pg_policies where schemaname = 'storage' and tablename = 'objects' loop
     raise exception 'unexpected storage policy "%": review it before continuing', p.policyname;
   end loop;
-end $$;
+end $;
 
 -- Browser can read its own files and upload new ones at a well-formed path. No update/delete from the browser:
 -- overwriting or removing files is a backend job (Forget must use the Storage API).
@@ -1181,12 +4515,1668 @@ end $$;
 create policy vault_select_own on storage.objects for select to authenticated
   using (bucket_id = 'vault' and (storage.foldername(name))[1] = (select auth.uid())::text
     and exists (select 1 from public.documents d where d.owner_id = (select auth.uid()) and d.deleted_at is null
-                and d.id::text = substring(name from '/(?:original|extracted)/([0-9a-f-]{36})\.[a-z0-9]{1,8}$')));
+                and d.id::text = substring(name from '/(?:original|extracted)/([0-9a-f-]{36})\.[a-z0-9]{1,8}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+)));
 create policy vault_insert_own on storage.objects for insert to authenticated
   with check (bucket_id = 'vault'
-    and name ~ ('^' || (select auth.uid())::text || '/(original|extracted)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,8}$')
+    and name ~ ('^' || (select auth.uid())::text || '/(original|extracted)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,8}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+)
     and exists (select 1 from public.documents d where d.owner_id = (select auth.uid()) and d.deleted_at is null
-                and d.id::text = substring(name from '/(?:original|extracted)/([0-9a-f-]{36})\.[a-z0-9]{1,8}$')));
+                and d.id::text = substring(name from '/(?:original|extracted)/([0-9a-f-]{36})\.[a-z0-9]{1,8}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+)));
 
 -- Orphan sweep support (backend only). Lists vault files whose document row no longer exists: the leftover of an upload that
 -- was in flight when Forget deleted the document (policies cannot lock the document row, so this race cannot be closed in SQL).
@@ -1197,7 +6187,7 @@ create policy vault_insert_own on storage.objects for insert to authenticated
 -- older than p_min_age (default 1 hour, never under 10 minutes). Files with any other name are never listed or touched.
 create function public.orphan_vault_objects(p_min_age interval default interval '1 hour', p_limit int default 200)
 returns table (object_name text, owner_id uuid, document_id uuid, created_at timestamptz)
-language plpgsql stable security definer set search_path = '' as $$
+language plpgsql stable security definer set search_path = '' as $
 begin
   if p_min_age is null or p_min_age < interval '10 minutes' then
     raise exception 'p_min_age must be at least 10 minutes' using errcode = '22023';
@@ -1209,15 +6199,1119 @@ begin
     select o.name, o.o_owner, o.o_doc, o.created_at
       from (select x.name, x.created_at,
                    substring(x.name from '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/')::uuid as o_owner,
-                   substring(x.name from '/(?:original|extracted)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.[a-z0-9]{1,8}$')::uuid as o_doc
+                   substring(x.name from '/(?:original|extracted)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.[a-z0-9]{1,8}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+)::uuid as o_doc
               from storage.objects x
              where x.bucket_id = 'vault'
-               and x.name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(original|extracted)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,8}$'
+               and x.name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(original|extracted)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,8}
+-- ===== 002_message_context.sql =====
+-- =====================================================================
+-- Personal Notebook - Migration 002: answer-on-answer lineage + conversation history
+-- STATUS: PROPOSED. Apply AFTER 001 and BEFORE the first AI answer is generated
+-- (context cannot be reconstructed afterwards). Tested only on a local scratch Postgres.
+--
+-- What this adds:
+--   message_context ........ the earlier messages that were ACTUALLY put into each answer's prompt (ids only)
+--   conversations.history_exchanges  how many past exchanges go into a prompt (default 2, 0-10)
+--   select_history() ....... which exchanges those are; independent of retrieval scope and retrieved passages
+--   record_message_context() backend call that records what went into the prompt
+--   _extend_chain / _task_evidence (replace the empty versions from 001) so Forget also evaluates
+--       follow-up answers that were built on a redacted answer:
+--         copied text  -> redacted as a whole
+--         no overlap   -> kept and offered for review
+--       Only answers that are actually redacted spread taint further, so a long chat is not wiped.
+-- =====================================================================
+
+begin;
+
+do $$
+begin
+  if to_regclass('public.redaction_tasks') is null or to_regprocedure('public.evaluate_forget(uuid,uuid,int,int)') is null then
+    raise exception 'migration 001 (revised) must be applied first';
+  end if;
+end $$;
+
+-- ---------- "context was recorded" is a fact of its own ----------
+-- An empty prompt context (first question of a chat) is a real recorded state but has no message_context rows, so the rows
+-- alone cannot tell "never recorded" from "recorded as empty". This marker does. Set only by record_message_context().
+alter table public.messages add column context_recorded_at timestamptz;
+
+-- ---------- configurable history length (per conversation; the backend default is 2) ----------
+alter table public.conversations
+  add column history_exchanges int not null default 2 check (history_exchanges between 0 and 10);
+grant update (history_exchanges) on public.conversations to authenticated;
+
+-- ---------- message_context ----------
+create table public.message_context (
+  message_id         uuid not null,          -- the generated answer
+  context_message_id uuid not null,          -- an earlier message that was in its prompt
+  conversation_id    uuid not null,
+  owner_id           uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  position           int  not null check (position >= 0),
+  created_at         timestamptz not null default now(),
+  primary key (message_id, context_message_id),
+  constraint message_context_position_uq unique (message_id, position),
+  constraint message_context_not_self check (message_id <> context_message_id),
+  foreign key (message_id, conversation_id)         references public.messages(id, conversation_id) on delete cascade,
+  foreign key (context_message_id, conversation_id) references public.messages(id, conversation_id) on delete cascade,
+  foreign key (message_id, owner_id)                references public.messages(id, owner_id) on delete cascade,
+  foreign key (context_message_id, owner_id)        references public.messages(id, owner_id) on delete cascade
+);
+create index message_context_ctx_idx on public.message_context (context_message_id);
+
+alter table public.message_context enable row level security;
+revoke all on public.message_context from anon, authenticated;   -- backend only; RLS on with no policies
+
+-- Only generated answers have context; context must be older; and an answer that is awaiting redaction OR awaiting the
+-- owner's review may not be fed into a NEW prompt. Pending: that would spread the very text being removed.
+-- Awaiting review: the answer might still be removed by the owner later, and anything built on it in the meantime
+-- would escape Forget; it is quarantined until the owner decides (keep -> usable again, remove -> placeholder).
+create function public.check_message_context() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare a public.messages; c public.messages;
+begin
+  select * into a from public.messages where id = new.message_id;
+  select * into c from public.messages where id = new.context_message_id;
+  if a.role <> 'assistant' then
+    raise exception 'only assistant answers record context' using errcode = '23514';
+  end if;
+  if c.created_at > a.created_at then
+    raise exception 'context message must not be newer than the answer' using errcode = '23514';
+  end if;
+  if exists (select 1 from public.redaction_tasks rt where rt.message_id = c.id and rt.status in ('pending', 'awaiting_review')) then
+    raise exception 'message % is awaiting redaction or review and cannot be used as context', c.id using errcode = '55000';
+  end if;
+  return new;
+end $$;
+create trigger message_context_check before insert on public.message_context
+  for each row execute function public.check_message_context();
+
+-- (rows that predate the marker count as recorded)
+update public.messages m set context_recorded_at = now()
+ where context_recorded_at is null and exists (select 1 from public.message_context c where c.message_id = m.id);
+
+-- Backend records exactly what it put in the prompt. p_context is in prompt order.
+-- Rules (the list is a fact about one prompt, so it is not editable after the fact):
+--   * the same list again                      -> no-op (safe retry)
+--   * first recording for this answer          -> stored
+--   * a DIFFERENT list while the answer is still pending/processing -> replaces the old list atomically
+--     (all old rows removed, new rows numbered from 0: no stale positions, no leftovers)
+--   * a different list once the answer is completed/failed/...      -> refused (SQLSTATE NB001), also when the
+--     recorded list was EMPTY (the marker messages.context_recorded_at remembers that a recording happened)
+--   * nulls, duplicates, the answer itself in the list              -> refused
+-- The conversation lock is taken SHARED; Forget takes it exclusively, so recording and Forget evaluation never interleave.
+create function public.record_message_context(p_message uuid, p_context uuid[]) returns int
+language plpgsql security definer set search_path = '' as $$
+declare m public.messages; i int; existing uuid[]; want uuid[] := coalesce(p_context, '{}'::uuid[]);
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  perform pg_advisory_xact_lock_shared(hashtextextended(m.conversation_id::text, 7));
+  select * into m from public.messages where id = p_message for update;     -- serialises two recordings of one answer
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+
+  if exists (select 1 from unnest(want) u where u is null) then
+    raise exception 'context list contains a null id' using errcode = '22023';
+  end if;
+  if (select count(distinct u) from unnest(want) u) <> coalesce(array_length(want, 1), 0) then
+    raise exception 'context list contains a duplicate id' using errcode = '22023';
+  end if;
+  if m.id = any (want) then raise exception 'an answer cannot be its own context' using errcode = '22023'; end if;
+
+  existing := coalesce((select array_agg(context_message_id order by position) from public.message_context where message_id = m.id), '{}'::uuid[]);
+  -- recorded = the marker OR any row (rows can predate the marker); an empty list counts once the marker is set
+  if m.context_recorded_at is not null or cardinality(existing) > 0 then
+    if existing = want then
+      if m.context_recorded_at is null then update public.messages set context_recorded_at = now() where id = m.id; end if;
+      return coalesce(array_length(want, 1), 0);
+    end if;
+    if m.status not in ('pending', 'processing') then
+      raise exception 'context of answer % was already recorded and cannot change after generation' , m.id using errcode = 'NB001';
+    end if;
+    delete from public.message_context where message_id = m.id;
+  end if;
+  for i in 1 .. coalesce(array_length(want, 1), 0) loop
+    insert into public.message_context (message_id, context_message_id, conversation_id, owner_id, position)
+    values (m.id, want[i], m.conversation_id, m.owner_id, i - 1);
+  end loop;
+  update public.messages set context_recorded_at = coalesce(context_recorded_at, now()) where id = m.id;
+  return coalesce(array_length(want, 1), 0);
+end $$;
+
+-- The last N COMPLETE exchanges before p_message (a user message): a user message plus its completed reply.
+-- N = conversations.history_exchanges unless p_limit overrides it. Looks at nothing but the conversation:
+-- retrieval scope and retrieved passages cannot change the result. Exchanges whose answer is awaiting
+-- redaction or the owner's review are skipped (they cannot be used as context).
+create function public.select_history(p_message uuid, p_limit int default null)
+returns table (message_id uuid, role text, "position" int)
+language plpgsql stable security definer set search_path = '' as $$
+declare m public.messages; n int;
+begin
+  select * into m from public.messages where id = p_message;
+  if not found then raise exception 'message not found' using errcode = 'P0002'; end if;
+  n := coalesce(p_limit, (select history_exchanges from public.conversations where id = m.conversation_id));
+  return query
+    with ex as (
+      select u.id as u_id, a.id as a_id, a.created_at as a_at
+        from public.messages a
+        join public.messages u on u.id = a.in_reply_to and u.role = 'user'
+       where a.conversation_id = m.conversation_id and a.role = 'assistant' and a.status = 'completed'
+         and a.id <> m.id and a.created_at < m.created_at
+         and not exists (select 1 from public.redaction_tasks rt where rt.message_id = a.id and rt.status in ('pending', 'awaiting_review'))
+       order by a.created_at desc, a.id desc
+       limit greatest(n, 0)),
+    flat as (select u_id as mid, 'user'::text as r, a_at, 0 as o from ex
+             union all select a_id, 'assistant', a_at, 1 from ex)
+    select f.mid, f.r, (row_number() over (order by f.a_at, f.o))::int from flat f order by 3;
+end $$;
+
+-- ---------- Forget: follow the context chain ----------
+-- Evidence for a follow-up answer = the ORIGINAL text of the upstream redacted answers it was built on
+-- (cited segments for a cut answer, the whole text for a wholly redacted one). Redaction has not happened
+-- yet at this point: complete_redaction_task refuses to run before evaluate_forget has finished.
+create or replace function public._task_evidence(p_task uuid) returns text[]
+language plpgsql stable security definer set search_path = '' as $$
+declare t public.redaction_tasks; ev text[] := '{}'; r record;
+begin
+  select * into t from public.redaction_tasks where id = p_task;
+  for r in
+    select up.action, up.message_id as up_msg
+      from public.message_context mc
+      join public.redaction_tasks up on up.message_id = mc.context_message_id and up.document_id = t.document_id
+     where mc.message_id = t.message_id and up.id <> t.id and up.evaluated_at is not null
+       and up.action in ('redact_cited_segments', 'redact_whole_message')
+  loop
+    if r.action = 'redact_whole_message' then
+      ev := ev || (select content from public.messages where id = r.up_msg);
+    else
+      ev := ev || coalesce((
+        select string_agg(substr(m.content, sg.start_offset + 1, sg.end_offset - sg.start_offset), ' ')
+          from public.message_segments sg
+          join public.segment_sources ss on ss.segment_id = sg.id
+          join public.messages m on m.id = sg.message_id
+         where sg.message_id = r.up_msg and ss.document_id = t.document_id), '');
+    end if;
+  end loop;
+  return ev;
+end $$;
+
+-- New tasks for answers whose prompt contained an answer that is being redacted.
+create or replace function public._extend_chain(p_document uuid) returns int
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  with new_tasks as (
+    insert into public.redaction_tasks (owner_id, document_id, message_id, action, origin, depth)
+    select mc.owner_id, p_document, mc.message_id, 'review_only', 'derived', max(up.depth) + 1
+      from public.message_context mc
+      join public.redaction_tasks up
+        on up.message_id = mc.context_message_id and up.document_id = p_document
+       and up.evaluated_at is not null and up.action in ('redact_cited_segments', 'redact_whole_message')
+      join public.messages m on m.id = mc.message_id and not m.fully_redacted
+     group by mc.owner_id, mc.message_id
+    on conflict (document_id, message_id) do nothing
+    returning 1)
+  select count(*) into n from new_tasks;
+  return n;
+end $$;
+
+-- Supabase's default privileges give anon, authenticated AND service_role EXECUTE on new functions: revoke from all four
+-- by name, then grant only what the Worker needs. The helpers and the trigger function stay callable by nobody.
+revoke execute on function
+  public.check_message_context(), public.record_message_context(uuid, uuid[]), public.select_history(uuid, int),
+  public._task_evidence(uuid), public._extend_chain(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
+
+commit;
+
+-- ===== helpers.sql =====
+create schema t;
+create table t.ids(name text primary key, id uuid not null);
+create table t.kv(k text primary key, v text, v2 text);
+create table t.results(n serial, label text, pass boolean, detail text);
+create function t.id(p text) returns uuid language plpgsql as $$
+declare v uuid; begin
+  select id into v from t.ids where name=p;
+  if v is null then v := gen_random_uuid(); insert into t.ids values (p, v); end if;
+  return v; end $$;
+create function t.sub(s text) returns text language plpgsql as $$
+declare m text[]; r text := s; begin
+  for m in select regexp_matches(s, '\{([A-Za-z0-9_]+)\}', 'g') loop
+    r := replace(r, '{'||m[1]||'}', t.id(m[1])::text);
+  end loop; return r; end $$;
+create function t.run(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare err text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s; err := null;
+  exception when others then err := sqlstate||': '||sqlerrm; end;
+  reset role; return err; end $$;
+create function t.q(p_role text, p_user text, p_sql text) returns text language plpgsql as $$
+declare v text; s text := t.sub(p_sql); u uuid := case when p_user is null then null else t.id(p_user) end; begin
+  perform set_config('request.jwt.claim.sub', coalesce(u::text,''), true);
+  execute 'set local role '||quote_ident(p_role);
+  begin execute s into v; exception when others then v := 'ERR '||sqlstate||': '||sqlerrm; end;
+  reset role; return v; end $$;
+create function t.works(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is null, coalesce(e,'ok')); end $$;
+create function t.fails(p_label text, p_role text, p_user text, p_sql text) returns void language plpgsql as $$
+declare e text := t.run(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, e is not null, coalesce(e,'NO ERROR (should have failed)')); end $$;
+create function t.chk(p_label text, p_role text, p_user text, p_sql text, p_expected text) returns void language plpgsql as $$
+declare v text := t.q(p_role,p_user,p_sql); begin insert into t.results(label,pass,detail) values (p_label, v is not distinct from p_expected, 'got '||coalesce(v,'NULL')||' expected '||p_expected); end $$;
+create function t.ok(p_label text, p_cond boolean) returns void language plpgsql as $$
+begin insert into t.results(label,pass,detail) values (p_label, coalesce(p_cond,false), 'cond='||coalesce(p_cond::text,'NULL')); end $$;
+-- LEGACY SHORTCUT for the pre-existing suites only: marks the Storage step as done without a lease. The new repair suite
+-- uses the real mark_storage_purged() with a claimed job instead.
+create function t.purge(doc text) returns void language sql as $$ update public.processing_jobs set storage_purged_at = now() where target_id = t.id(doc) and job_type = 'forget' $$;
+
+-- ===== test_policy.sql =====
+\set ON_ERROR_STOP off
+-- =====================================================================
+-- Tiered Forget policy + message_context + history: regression and adversarial tests
+-- (run on a fresh DB after 001 + 002 + helpers.sql)
+-- =====================================================================
+insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B']) n;
+
+create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
+  insert into public.documents(id,owner_id,title,original_filename,file_size,sha256,status,storage_object_key)
+  values (t.id(n), t.id(o), n, n||'.pdf', 10, repeat(ch,64), 'ready', t.id(o)||'/original/'||t.id(n)||'.pdf'); end $$;
+create function t.mk_chunk(n text, d text, ord int, c text) returns void language plpgsql as $$ begin
+  insert into public.chunks(id,owner_id,document_id,ordinal,content,chunker_version)
+  select t.id(n), owner_id, id, ord, c, 'v1' from public.documents where id = t.id(d); end $$;
+create function t.mk_ans(n text, conv text, c text, st text default 'completed') returns void language plpgsql as $$
+declare o uuid; begin
+  select owner_id into o from public.conversations where id = t.id(conv);
+  insert into public.messages(id,owner_id,conversation_id,role,content,status,retrieval_scope,created_at)
+    values (t.id(n||'_q'), o, t.id(conv), 'user', 'question for '||n, 'completed', 'vault', clock_timestamp());
+  insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+    values (t.id(n), o, t.id(conv), t.id(n||'_q'), 'assistant', c, st, clock_timestamp()); end $$;
+create function t.mk_src(n text, m text, ch text, cited boolean) returns void language plpgsql as $$ begin
+  insert into public.message_sources(id,message_id,owner_id,document_id,chunk_id,cited)
+  select t.id(n), t.id(m), owner_id, document_id, id, cited from public.chunks where id = t.id(ch); end $$;
+create function t.mk_seg(n text, m text, phrase text, srcs text[]) returns void language plpgsql as $$
+declare c text; s int; x text; begin
+  select content into c from public.messages where id = t.id(m);
+  s := position(phrase in c) - 1;
+  if s < 0 then raise exception 'phrase not in message'; end if;
+  insert into public.message_segments(id,message_id,owner_id,ordinal,start_offset,end_offset)
+  select t.id(n), id, owner_id, coalesce((select max(ordinal)+1 from public.message_segments where message_id = t.id(m)), 0), s, s + length(phrase)
+    from public.messages where id = t.id(m);
+  foreach x in array srcs loop
+    insert into public.segment_sources(segment_id,source_id,message_id,document_id,owner_id)
+    select t.id(n), id, message_id, document_id, owner_id from public.message_sources where id = t.id(x);
+  end loop; end $$;
+create function t.mk_ctx(m text, ctx text[]) returns void language plpgsql as $$ begin
+  perform public.record_message_context(t.id(m), array(select t.id(x) from unnest(ctx) with ordinality u(x,o) order by o)); end $$;
+create function t.task_is(label text, m text, expected text) returns void language plpgsql as $$
+declare v text; begin
+  select coalesce(action||':'||status, 'NO TASK') into v from (select action,status from public.redaction_tasks where message_id = t.id(m)
+     union all select null,null where not exists (select 1 from public.redaction_tasks where message_id = t.id(m)) limit 1) x;
+  insert into t.results(label,pass,detail) values (label, v is not distinct from expected, 'got '||coalesce(v,'NULL')||' expected '||expected); end $$;
+create function t.snap(doc text) returns text language sql as $$
+  select md5(string_agg(message_id::text||action||status||coalesce(overlap_hits::text,'-'), ',' order by message_id)) from public.redaction_tasks where document_id = t.id(doc) $$;
+
+-- ===================== PART 1: history + message_context =====================
+select t.works('A conversation for history','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvH}','hist')$q$);
+select t.mk_ans('h1','cvH','answer one');
+select t.mk_ans('h2','cvH','answer two');
+select t.mk_ans('h3','cvH','answer three');
+select t.mk_ans('h4','cvH','answer four');
+select t.mk_ans('hFail','cvH','broken answer','failed');                    -- reply did not complete: not a complete exchange
+insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status,created_at)
+  values (t.id('hOrphan'), t.id('A'), t.id('cvH'), null, 'assistant', 'orphan reply', 'completed', clock_timestamp()); -- parent deleted: not an exchange
+select t.works('new question Q','authenticated','A',$q$insert into public.messages(id,conversation_id,role,content,retrieval_scope) values ('{hQ}','{cvH}','user','next question','vault')$q$);
+select t.chk('default history = last 2 complete exchanges (h3,h4), in order','service_role',null,
+  $q$select string_agg(left(content,12), ' | ' order by "position") from public.select_history('{hQ}') h join public.messages m on m.id = h.message_id$q$,
+  'question for | answer three | question for | answer four');
+select t.chk('history rows = 4 with positions 1..4','service_role',null,$q$select count(*)||':'||min("position")||'-'||max("position") from public.select_history('{hQ}')$q$,'4:1-4');
+select t.chk('explicit limit 3','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 3)$q$,'6');
+select t.chk('limit 0 returns nothing','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 0)$q$,'0');
+select t.chk('failed/orphan exchanges never appear','service_role',null,$q$select count(*)::text from public.select_history('{hQ}', 10) where message_id in ('{hFail}','{hFail_q}','{hOrphan}')$q$,'0');
+select t.works('A raises the limit to 3 (configurable)','authenticated','A',$q$update public.conversations set history_exchanges = 3 where id='{cvH}'$q$);
+select t.chk('default now follows the conversation setting','service_role',null,$q$select count(*)::text from public.select_history('{hQ}')$q$,'6');
+select t.fails('limit above 10 rejected','authenticated','A',$q$update public.conversations set history_exchanges = 11 where id='{cvH}'$q$);
+select t.fails('negative limit rejected','authenticated','A',$q$update public.conversations set history_exchanges = -1 where id='{cvH}'$q$);
+select t.works('B cannot change A history limit (silent no-op)','authenticated','B',$q$update public.conversations set history_exchanges = 0 where id='{cvH}'$q$);
+select t.chk('A limit unchanged','service_role',null,$q$select history_exchanges::text from public.conversations where id='{cvH}'$q$,'3');
+-- independence from retrieval scope and retrieved passages
+select t.works('doc + passages for scope test','service_role',null,$q$select 1$q$);
+select t.mk_doc('dH','A','e');
+select t.mk_chunk('cH1','dH',0,'some retrieved passage');
+select t.mk_src('sH1','h4','cH1',true);
+select t.works('change Q scope to workspace-less value','service_role',null,$q$update public.messages set retrieval_scope='workspace' where id='{hQ}'$q$);
+select t.chk('history unchanged by scope and retrieved passages','service_role',null,$q$select string_agg(message_id::text, ',' order by "position")  from public.select_history('{hQ}')$q$,
+  (select string_agg(t.id(x)::text, ',' order by o) from unnest(array['h2_q','h2','h3_q','h3','h4_q','h4']) with ordinality u(x,o)));
+-- message_context
+select t.works('answer for Q (processing)','service_role',null,$q$insert into public.messages(id,owner_id,conversation_id,in_reply_to,role,content,status) values ('{hA}','{A}','{cvH}','{hQ}','assistant','','processing')$q$);
+select t.works('record the prompt context','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 context rows, prompt order kept','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('recording the identical list again is a no-op','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('still 4 rows','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'4');
+-- CHANGED ASSERTION (was: a different list was silently ignored). Now: while the answer is still processing a different list
+-- REPLACES the old one atomically; positions restart at 0.
+select t.works('different list while processing replaces it','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}']::uuid[])$q$);
+select t.chk('replaced: 2 rows, positions 0,1','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'2:0,1');
+select t.works('restore the original 4-entry list','service_role',null,$q$select public.record_message_context('{hA}', array['{h3_q}','{h3}','{h4_q}','{h4}']::uuid[])$q$);
+select t.chk('4 rows again, positions 0..3','service_role',null,$q$select count(*)||':'||string_agg("position"::text, ',' order by "position") from public.message_context where message_id='{hA}'$q$,'4:0,1,2,3');
+select t.works('B conversation + answer','service_role',null,$q$with c as (insert into public.conversations(id,owner_id) values ('{cvHB}','{B}') returning 1) select 1$q$);
+select t.mk_ans('bAns','cvHB','b answer');
+select t.fails('context from another conversation','service_role',null,$q$select public.record_message_context('{hA}', array['{bAns}']::uuid[])$q$);
+select t.fails('context row with mismatched owner','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{h1}','{cvH}','{B}',9)$q$);
+select t.fails('context recorded for a USER message','service_role',null,$q$select public.record_message_context('{hQ}', array['{h1}']::uuid[])$q$);
+select t.fails('context newer than the answer','service_role',null,$q$select public.record_message_context('{h1}', array['{h4}']::uuid[])$q$);
+select t.fails('message cannot be its own context','service_role',null,$q$insert into public.message_context(message_id,context_message_id,conversation_id,owner_id,position) values ('{hA}','{hA}','{cvH}','{A}',8)$q$);
+select t.fails('browser cannot read message_context','authenticated','A',$q$select count(*) from public.message_context$q$);
+select t.fails('browser cannot write message_context','authenticated','A',$q$insert into public.message_context(message_id,context_message_id,conversation_id,position) values ('{hA}','{h1}','{cvH}',7)$q$);
+select t.fails('browser cannot call record_message_context','authenticated','A',$q$select public.record_message_context('{hA}', array['{h1}']::uuid[])$q$);
+select t.fails('browser cannot call select_history','authenticated','A',$q$select * from public.select_history('{hQ}')$q$);
+select t.works('deleting a context message removes only its row','service_role',null,$q$delete from public.messages where id='{h3}'$q$);
+select t.chk('3 context rows remain','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'3');
+select t.works('deleting the answer removes its context','service_role',null,$q$delete from public.messages where id='{hA}'$q$);
+select t.chk('no context rows left','service_role',null,$q$select count(*)::text from public.message_context where message_id='{hA}'$q$,'0');
+select t.fails('overlap_hits is internal (service role cannot call)','service_role',null,$q$select public.overlap_hits('x y z a b c d', '{dH}', '{A}')$q$);
+
+-- ===================== PART 2: Forget fixture =====================
+select t.works('A conversation cvP','authenticated','A',$q$insert into public.conversations(id,title) values ('{cvP}','policy')$q$);
+select t.mk_doc('X','A','1'); select t.mk_doc('Y','A','2');
+select t.mk_chunk('cX1','X',0,'the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing');
+select t.mk_chunk('cX2','X',1,'project nightingale budget approved at four million two hundred thousand pesos');
+select t.mk_chunk('cX3','X',2,'once upon a time in a land far away the auditors gathered');
+select t.mk_chunk('cX4','X',3,'of the and in to it is a an the');
+select t.mk_chunk('cY1','Y',0,'once upon a time in a land far away there lived a dragon who loved spreadsheets');
+select t.mk_chunk('cY2','Y',1,'yangtze river dolphins prefer calm brackish estuaries during spring migration');
+
+select t.mk_ans('aCopy','cvP','According to your notes, the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing, so plan ahead.');
+select t.mk_src('s_aCopy','aCopy','cX1',false);
+select t.mk_ans('aPara','cvP','Your notes say that reconciling ledger entries every quarter is mandatory prior to a signature under the zanzibar procedure.');
+select t.mk_src('s_aPara','aPara','cX1',false);
+select t.mk_ans('aShort','cvP','The nightingale budget was four million.');
+select t.mk_src('s_aShort','aShort','cX2',false);
+select t.mk_ans('aSix','cvP','Note: project nightingale budget approved at four, as I said.');
+select t.mk_src('s_aSix','aSix','cX2',false);
+select t.mk_ans('aSeven','cvP','Note: project nightingale budget approved at four million, as I said.');
+select t.mk_src('s_aSeven','aSeven','cX2',false);
+select t.mk_ans('aCommon','cvP','Once upon a time in a land far away, as the saying goes, accountants reconcile.');
+select t.mk_src('s_aCommon','aCommon','cX3',false);
+select t.mk_ans('aStop','cvP','of the and in to it is a an the, plainly');
+select t.mk_src('s_aStop','aStop','cX4',false);
+select t.mk_ans('aCutClean','cvP','Quarterly reconciliation is required. In summary, keep your ledgers tidy.');
+select t.mk_src('s_aCutClean','aCutClean','cX1',true);
+select t.mk_seg('g_aCutClean','aCutClean','Quarterly reconciliation is required.',array['s_aCutClean']);
+select t.mk_ans('aCutLeak','cvP','Quarterly reconciliation is required. Remember: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aCutLeak','aCutLeak','cX1',true);
+select t.mk_seg('g_aCutLeak','aCutLeak','Quarterly reconciliation is required.',array['s_aCutLeak']);
+select t.mk_ans('aMulti','cvP','Quarterly reconciliation is required. Dolphins prefer calm brackish estuaries during spring migration. Also the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.');
+select t.mk_src('s_aMultiX','aMulti','cX1',true); select t.mk_src('s_aMultiY','aMulti','cY2',true);
+select t.mk_seg('g_aMultiX','aMulti','Quarterly reconciliation is required.',array['s_aMultiX']);
+select t.mk_seg('g_aMultiY','aMulti','Dolphins prefer calm brackish estuaries during spring migration.',array['s_aMultiY']);
+select t.mk_ans('U','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.');
+select t.mk_src('s_U','U','cX1',true);
+select t.mk_seg('g_U','U','The auditors insist on a seventeen step blue folder rotation each fiscal cycle.',array['s_U']);
+select t.mk_ans('D1','cvP','The auditors insist on a seventeen step blue folder rotation each fiscal cycle. Meanwhile the gnomes of accounting audit every folder thoroughly.');
+select t.mk_ctx('D1',array['U_q','U']);
+select t.mk_ans('D2','cvP','As noted, the gnomes of accounting audit every folder thoroughly every single day.');
+select t.mk_ctx('D2',array['D1_q','D1']);
+select t.mk_ans('D3','cvP','Thanks. Anything else about spreadsheets?');
+select t.mk_ctx('D3',array['D2_q','D2']);
+select t.mk_ans('D5','cvP','Folders get rotated seventeen times by auditors every fiscal period.');
+select t.mk_ctx('D5',array['U_q','U']);
+select t.mk_ans('aKeep','cvP','An unrelated answer about dolphins.');
+select t.mk_src('s_aKeep','aKeep','cY2',true);
+select t.mk_ans('D4','cvP','Follow-up on the unrelated answer.');
+select t.mk_ctx('D4',array['aKeep_q','aKeep']);
+select t.mk_ans('aInflight','cvP','','processing');
+select t.mk_src('s_aInflight','aInflight','cX1',false);
+select t.mk_ans('aPrev','cvP','[Answer removed because it may contain information derived from a deleted source.]');
+select t.mk_src('s_aPrev','aPrev','cX1',false);
+update public.messages set fully_redacted = true where id = t.id('aPrev');
+
+select t.chk('fixture: aMulti has 2 segments and 2 attributions','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+insert into t.kv select 'job', public.begin_forget(t.id('X'), t.id('A'))::text;
+select t.chk('12 retrieved tasks (already-redacted answer skipped)','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'12');
+select t.task_is('aPrev has no task','aPrev','NO TASK');
+select t.task_is('provisional: aCopy review','aCopy','review_only:pending');
+select t.task_is('provisional: aCutClean cut','aCutClean','redact_cited_segments:pending');
+select t.chk('nothing evaluated yet','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and evaluated_at is not null$q$,'0');
+select t.fails('redaction refused before evaluation (cut task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), 'x')$q$);
+select t.fails('redaction refused before evaluation (whole task)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'x')$q$);
+select t.chk('originals intact before evaluation','postgres',null,$q$select count(*)::text from public.messages where content ilike '%zanzibar protocol requires quarterly%'$q$,'3');
+
+-- a new answer generated mid-Forget must not use a pending-redaction answer as context
+select t.mk_ans('aLate','cvP','a late answer','processing');
+select t.fails('mid-Forget: pending answer rejected as context','service_role',null,$q$select public.record_message_context('{aLate}', array['{U}']::uuid[])$q$);
+select t.chk('mid-Forget: select_history skips pending-redaction exchange','service_role',null,$q$select count(*)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'0');
+
+-- ===================== PART 3: evaluation outcomes =====================
+insert into t.kv select 'eval1', public.evaluate_forget(t.id('X'), t.id('A'))::text;
+select t.chk('first pass: 15 evaluated, 1 deferred (in flight)','postgres',null,$q$select (v::jsonb->>'evaluated')||'/'||(v::jsonb->>'deferred') from t.kv where k='eval1'$q$,'15/1');
+select t.task_is('verbatim copy (uncited) -> whole answer','aCopy','redact_whole_message:pending');
+select t.task_is('7-word verbatim run -> whole answer','aSeven','redact_whole_message:pending');
+select t.task_is('MISS (documented): paraphrase kept for review','aPara','review_only:awaiting_review');
+select t.task_is('MISS (documented): short fact kept for review','aShort','review_only:awaiting_review');
+select t.task_is('below threshold (6-word run only): kept for review','aSix','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: phrase also in another doc','aCommon','review_only:awaiting_review');
+select t.task_is('FALSE POSITIVE guard: filler-only run','aStop','review_only:awaiting_review');
+select t.task_is('cited cut, clean remainder -> cut only','aCutClean','redact_cited_segments:pending');
+select t.task_is('cited cut, copied remainder -> escalated to whole','aCutLeak','redact_whole_message:pending');
+select t.task_is('multi-document answer with copied tail -> whole','aMulti','redact_whole_message:pending');
+select t.task_is('upstream U cut only','U','redact_cited_segments:pending');
+select t.task_is('follow-up copying U (text NOT in the document) -> whole','D1','redact_whole_message:pending');
+select t.task_is('2nd-step follow-up copying D1 -> whole','D2','redact_whole_message:pending');
+select t.task_is('3rd-step benign follow-up -> flagged','D3','review_only:awaiting_review');
+select t.task_is('paraphrasing follow-up of U -> flagged','D5','review_only:awaiting_review');
+select t.task_is('answer with untainted context -> no task','D4','NO TASK');
+select t.task_is('in-flight answer deferred, still unevaluated','aInflight','review_only:pending');
+select t.chk('chain depths 0,0,..,1,2,3','postgres',null,$q$select string_agg(distinct depth::text, ',' order by depth::text) from public.redaction_tasks where document_id='{X}'$q$,'0,1,2,3');
+select t.chk('overlap counts recorded, no text columns on tasks','postgres',null,$q$select ((select overlap_hits from public.redaction_tasks where message_id='{aCopy}') >= 2)::text||':'||(select count(*) from information_schema.columns where table_name='redaction_tasks' and column_name in ('content','text','excerpt','snippet'))$q$,'true:0');
+select t.chk('unexpected overlap counts: aSix=1','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSix}'$q$,'1');
+select t.chk('aSeven=2','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aSeven}'$q$,'2');
+select t.chk('aCommon=0 (shared with Y)','postgres',null,$q$select overlap_hits::text from public.redaction_tasks where message_id='{aCommon}'$q$,'0');
+-- retries / interruption
+insert into t.kv select 'snap1', t.snap('X');
+select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
+select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
+select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
+select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
+select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
+select t.chk('16 tasks total','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}'$q$,'16');
+select t.chk('A review list = 7 flagged answers (browser view)','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'7');
+select t.chk('B review list empty','authenticated','B',$q$select count(*)::text from public.redaction_tasks$q$,'0');
+
+-- ===================== PART 4: redaction, interrupted midway =====================
+select t.chk('regression: aMulti has 2 segments + 2 attributions before redaction','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aMulti}')||':'||(select count(*) from public.segment_sources where message_id='{aMulti}')$q$,'2:2');
+select t.works('redact aCopy','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('cut U','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), '[removed]')$q$);
+select t.works('redact aMulti','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aMulti}'), '{A}', md5((select content from public.messages where id='{aMulti}')), 'IGNORED TEXT')$q$);
+select t.chk('whole redaction ignores supplied text (fixed placeholder)','postgres',null,$q$select content from public.messages where id='{aMulti}'$q$,'[Answer removed because it may contain information derived from a deleted source.]');
+select t.chk('REGRESSION aMulti: ALL segments gone (both documents)','postgres',null,$q$select count(*)::text from public.message_segments where message_id='{aMulti}'$q$,'0');
+select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)','postgres',null,$q$select count(*)::text from public.segment_sources where message_id='{aMulti}'$q$,'0');
+select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
+select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
+-- crash here: finish must refuse, evaluation must be a no-op, then resume
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
+select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
+select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
+select t.chk('first cut text kept','postgres',null,$q$select content from public.messages where id='{U}'$q$,'[removed]');
+select t.works('redact aSeven','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aSeven}'), '{A}')$q$);
+select t.works('redact aCutLeak','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutLeak}'), '{A}')$q$);
+select t.works('redact aInflight','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aInflight}'), '{A}')$q$);
+select t.works('redact D1','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D1}'), '{A}')$q$);
+select t.works('redact D2','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{D2}'), '{A}')$q$);
+select t.fails('cut task needs text','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}')$q$);
+select t.works('cut aCutClean (with remap list)','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCutClean}'), '{A}', md5((select content from public.messages where id='{aCutClean}')), '[removed] In summary, keep your ledgers tidy.','[]'::jsonb)$q$);
+select t.chk('aCutClean segments for X gone, content cut','postgres',null,$q$select (select count(*) from public.message_segments where message_id='{aCutClean}')||':'||(select left(content,9) from public.messages where id='{aCutClean}')$q$,'0:[removed]');
+select t.fails('system cannot complete a review task','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aPara}'), '{A}')$q$);
+select t.chk('pending redactions all done','postgres',null,$q$select count(*)::text from public.redaction_tasks where document_id='{X}' and status='pending'$q$,'0');
+select t.chk('select_history includes redacted exchange again once done','service_role',null,$q$select (count(*) > 0)::text from public.select_history('{aLate_q}', 50) where message_id = '{U}'$q$,'true');
+
+-- ===================== PART 5: review list actions =====================
+insert into t.ids select 'tk_aShort', id from public.redaction_tasks where message_id = t.id('aShort');
+insert into t.ids select 'tk_aPara', id from public.redaction_tasks where message_id = t.id('aPara');
+insert into t.ids select 'tk_D3', id from public.redaction_tasks where message_id = t.id('D3');
+insert into t.ids select 'tk_aCopy', id from public.redaction_tasks where message_id = t.id('aCopy');
+select t.fails('B cannot remove A answer','authenticated','B',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('B cannot keep A answer','authenticated','B',$q$select public.review_keep_answer('{tk_aShort}')$q$);
+select t.fails('anon cannot call review actions','anon',null,$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.fails('cannot use review action on a finished system task','authenticated','A',$q$select public.review_remove_answer('{tk_aCopy}')$q$);
+select t.fails('unknown task id','authenticated','A',$q$select public.review_remove_answer('{nonexistent}')$q$);
+select t.works('A one-tap removes aShort','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.works('second tap is a no-op','authenticated','A',$q$select public.review_remove_answer('{tk_aShort}')$q$);
+select t.chk('aShort replaced + flagged fully redacted','postgres',null,$q$select (content like '[Answer removed%')||':'||fully_redacted||':'||(select count(*) from public.message_segments where message_id='{aShort}') from public.messages where id='{aShort}'$q$,'true:true:0');
+select t.works('A keeps aPara','authenticated','A',$q$select public.review_keep_answer('{tk_aPara}')$q$);
+select t.fails('cannot remove after keeping','authenticated','A',$q$select public.review_remove_answer('{tk_aPara}')$q$);
+select t.chk('kept answer text untouched','postgres',null,$q$select (content like 'Your notes say%')::text from public.messages where id='{aPara}'$q$,'true');
+select t.chk('A review list now 5','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+
+-- ===================== PART 6: no document-derived text remains =====================
+select t.chk('no SYSTEM-handled answer still contains the document sentence','postgres',null,$q$select count(*)::text from public.messages m where m.content ilike '%zanzibar protocol requires quarterly%'$q$,'0');
+select t.chk('no answer contains the elaboration that only appeared in redacted answers','postgres',null,$q$select count(*)::text from public.messages where content ilike '%seventeen step blue folder%' or content ilike '%gnomes of accounting%'$q$,'0');
+select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
+select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
+select t.purge('X');
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select public.finish_forget('{X}', '{A}')$q$);
+select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
+select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
+select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
+select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from public.messages where id='{aKeep}'$q$,'An unrelated answer about dolphins.');
+select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
+select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
+select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select public.finish_forget('{X}', '{A}')::text$q$,'');
+
+-- ===================== PART 7: aggregate report =====================
+select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
+select t.chk('report has no text columns','postgres',null,$q$select count(*)::text from information_schema.columns where table_name='forget_report' and data_type in ('text','character varying','jsonb')$q$,'0');
+select t.fails('browser cannot read the report','authenticated','A',$q$select * from public.forget_report$q$);
+select t.fails('anon cannot read the report','anon',null,$q$select * from public.forget_report$q$);
+
+-- ===== summary.sql =====
+\echo ===== SUMMARY =====
+select count(*) filter (where pass) as passed, count(*) filter (where not pass) as failed, count(*) as total from t.results;
+\echo ===== FAILURES =====
+select n,label,detail from t.results where not pass order by n;
+
+
                and x.created_at < now() - p_min_age) o
      where not exists (select 1 from public.documents d where d.id = o.o_doc and d.owner_id = o.o_owner)
      order by o.created_at, o.name
      limit p_limit;
-end $$;
+end $;
 -- defined after the blanket revoke above, so it gets its own (default privileges would otherwise open it to anon/authenticated)
 revoke all on function public.orphan_vault_objects(interval, int) from public, anon, authenticated, service_role;
 grant execute on function public.orphan_vault_objects(interval, int) to service_role;
