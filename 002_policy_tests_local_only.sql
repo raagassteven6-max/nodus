@@ -1658,6 +1658,8 @@ begin
   perform public.finish_forget(t.id(doc),o,j.id,j.claim_token);
 end $$;
 
+grant usage on schema storage, auth, public to postgres;
+
 -- ===== test_policy.sql =====
 \set ON_ERROR_STOP off
 -- =====================================================================
