@@ -389,7 +389,12 @@ async function processOne(env) {
     const permanent = !(error instanceof RetryableError) &&
       !/^supabase_http_(408|409|425|429|5\d\d)$/.test(code) &&
       !/^storage_(download|upload|read)_(408|429|5\d\d)$/.test(code);
-    if (permanent) await patchDocument(env, job.target_id, job.owner_id, { status: "failed", status_detail: code.slice(0, 120) }).catch(() => {});
+    if (permanent) {
+      try {
+        await renewJobLease(env, job, `${job.job_type}:terminal-failure`);
+        await patchDocument(env, job.target_id, job.owner_id, { status: "failed", status_detail: code.slice(0, 120) });
+      } catch { /* a stale worker must not write terminal document state */ }
+    }
     await rpc(env, "fail_job", {
       p_job: job.id, p_token: job.claim_token, p_error: code.slice(0, 300), p_permanent: permanent,
     }).catch(() => {});
