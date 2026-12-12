@@ -146,9 +146,12 @@ async function processTask(env: Env, job: Job, task: RedactionTask): Promise<voi
     await rpc(env, "complete_redaction_task_leased", {
       p_task: task.id,
       p_owner: job.owner_id,
+      p_job_id: job.id,
+      p_token: job.claim_token,
       p_expected_hash: null,
       p_new_content: null,
       p_remap: [],
+      p_lease: `${leaseSeconds(env)} seconds`,
     });
     return;
   }
@@ -173,9 +176,11 @@ async function processTask(env: Env, job: Job, task: RedactionTask): Promise<voi
   });
 
   const cut = cutSegments(input.content, input.segments);
-  await rpc(env, "complete_redaction_task", {
+  await rpc(env, "complete_redaction_task_leased", {
     p_task: task.id,
     p_owner: job.owner_id,
+    p_job_id: job.id,
+    p_token: job.claim_token,
     p_expected_hash: input.content_hash,
     p_new_content: cut.content,
     p_remap: cut.remap,
