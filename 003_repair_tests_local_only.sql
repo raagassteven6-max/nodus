@@ -2160,19 +2160,19 @@ select t.ok('P1 _redact_whole uses the approved wording', position('[Answer remo
 select t.ok('P1 the old wording is gone from every public function', not exists (select 1 from pg_proc p join pg_namespace n on n.oid=p.pronamespace and n.nspname='public' where p.prosrc like '%it may have used a source you deleted%'));
 
 -- ================= O1: orphan sweep candidates (names only; the Worker deletes through the Storage API) =================
-select t.d('OS1','A','live doc'); select t.d('OS2','A','forgotten doc'); select t.d('OS3','A','third doc');
-select public.begin_forget(t.id('OS2'), t.id('A'));
-select t.works('O1 live document object (old)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{OS1}.pdf', now()-interval '2 days')$q$);
-select t.works('O1 tombstoned document object (old)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{OS2}.pdf', now()-interval '2 days')$q$);
-select t.works('O1 ORPHAN original (old, no document row)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{orph1}.pdf', now()-interval '2 days')$q$);
-select t.works('O1 ORPHAN extracted (old)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{B}/extracted/{orph2}.txt', now()-interval '3 hours')$q$);
-select t.works('O1 young orphan (5 minutes: could be an upload that just landed)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{orph3}.pdf', now()-interval '5 minutes')$q$);
-select t.works('O1 other bucket','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('other','{A}/original/{orph4}.pdf', now()-interval '2 days')$q$);
+select t.d('O1_OS1','A','live doc'); select t.d('O1_OS2','A','forgotten doc'); select t.d('O1_OS3','A','third doc');
+select public.begin_forget(t.id('O1_OS2'), t.id('A'));
+select t.works('O1 live document object (old)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{O1_OS1}.pdf', now()-interval '2 days')$q$);
+select t.works('O1 tombstoned document object (old)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{O1_OS2}.pdf', now()-interval '2 days')$q$);
+select t.works('O1 ORPHAN original (old, no document row)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{O1_orph1}.pdf', now()-interval '2 days')$q$);
+select t.works('O1 ORPHAN extracted (old)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{B}/extracted/{O1_orph2}.txt', now()-interval '3 hours')$q$);
+select t.works('O1 young orphan (5 minutes: could be an upload that just landed)','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/original/{O1_orph3}.pdf', now()-interval '5 minutes')$q$);
+select t.works('O1 other bucket','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('other','{A}/original/{O1_orph4}.pdf', now()-interval '2 days')$q$);
 select t.works('O1 malformed name in vault','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{A}/notes.txt', now()-interval '2 days')$q$);
-select t.works('O1 owner folder differs from the document''s owner','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{B}/original/{OS3}.pdf', now()-interval '2 days')$q$);
-select t.chk('O1 candidates: exactly the three old orphans','service_role',null,$q$select string_agg(object_name, ',' order by object_name) from public.orphan_vault_objects()$q$,(select string_agg(x, ',' order by x) from unnest(array[t.id('A')||'/original/'||t.id('orph1')||'.pdf', t.id('B')||'/extracted/'||t.id('orph2')||'.txt', t.id('B')||'/original/'||t.id('OS3')||'.pdf']) x));
-select t.chk('O1 owner and document ids are returned','service_role',null,$q$select (owner_id='{A}' and document_id='{orph1}')::text from public.orphan_vault_objects() where object_name like '%{orph1}%'$q$,'true');
-select t.chk('O1 even the shortest allowed age (10 min) does not list a 5-minute-old file','service_role',null,$q$select count(*)::text from public.orphan_vault_objects(interval '10 minutes') where object_name like '%{orph3}%'$q$,'0');
+select t.works('O1 owner folder differs from the document''s owner','postgres',null,$q$insert into storage.objects(bucket_id,name,created_at) values ('vault','{B}/original/{O1_OS3}.pdf', now()-interval '2 days')$q$);
+select t.chk('O1 candidates: exactly the three old orphans','service_role',null,$q$select string_agg(object_name, ',' order by object_name) from public.orphan_vault_objects()$q$,(select string_agg(x, ',' order by x) from unnest(array[t.id('A')||'/original/'||t.id('O1_orph1')||'.pdf', t.id('B')||'/extracted/'||t.id('O1_orph2')||'.txt', t.id('B')||'/original/'||t.id('O1_OS3')||'.pdf']) x));
+select t.chk('O1 owner and document ids are returned','service_role',null,$q$select (owner_id='{A}' and document_id='{O1_orph1}')::text from public.orphan_vault_objects() where object_name like '%{O1_orph1}%'$q$,'true');
+select t.chk('O1 even the shortest allowed age (10 min) does not list a 5-minute-old file','service_role',null,$q$select count(*)::text from public.orphan_vault_objects(interval '10 minutes') where object_name like '%{O1_orph3}%'$q$,'0');
 select t.chk('O1 limit is honoured','service_role',null,$q$select count(*)::text from public.orphan_vault_objects(interval '1 hour', 1)$q$,'1');
 select t.fails('O1 age under 10 minutes refused','service_role',null,$q$select * from public.orphan_vault_objects(interval '1 minute')$q$);
 select t.fails('O1 limit 0 refused','service_role',null,$q$select * from public.orphan_vault_objects(interval '1 hour', 0)$q$);
@@ -2183,12 +2183,12 @@ select t.fails('O1 anon cannot call it','anon',null,$q$select * from public.orph
 delete from storage.objects where bucket_id='vault' and name in (select object_name from public.orphan_vault_objects());
 select t.chk('O1 after removal nothing is listed (idempotent)','service_role',null,$q$select count(*)::text from public.orphan_vault_objects()$q$,'0');
 select t.chk('O1 repeated sweep lists nothing again','service_role',null,$q$select count(*)::text from public.orphan_vault_objects()$q$,'0');
-select t.chk('O1 live, tombstoned, young, other-bucket and malformed objects were never listed (all five still present)','postgres',null,$q$select count(*)::text from storage.objects where name in ('{A}/original/{OS1}.pdf','{A}/original/{OS2}.pdf','{A}/original/{orph3}.pdf','{A}/original/{orph4}.pdf','{A}/notes.txt')$q$,'5');
+select t.chk('O1 live, tombstoned, young, other-bucket and malformed objects were never listed (all five still present)','postgres',null,$q$select count(*)::text from storage.objects where (bucket_id,name) in (('vault','{A}/original/{O1_OS1}.pdf'),('vault','{A}/original/{O1_OS2}.pdf'),('vault','{A}/original/{O1_orph3}.pdf'),('other','{A}/original/{O1_orph4}.pdf'),('vault','{A}/notes.txt'))$q$,'5');
 -- once the document row is gone (finish_forget) the tombstoned document's leftover file becomes a candidate
-select public.begin_forget(t.id('OS2'), t.id('A')); select t.be('OS2'); select t.purge('OS2');
-select t.works('O1 finish_forget OS2','service_role',null,$q$select t.finish('{OS2}','A')$q$);
-select t.chk('O1 ...now its leftover file is a candidate','service_role',null,$q$select count(*)::text from public.orphan_vault_objects() where object_name like '%{OS2}%'$q$,'1');
-select t.chk('O1 ...and the live document''s file still is not','service_role',null,$q$select count(*)::text from public.orphan_vault_objects() where object_name like '%{OS1}%'$q$,'0');
+select public.begin_forget(t.id('O1_OS2'), t.id('A')); select t.be('O1_OS2'); select t.purge('O1_OS2');
+select t.works('O1 finish_forget O1_OS2','service_role',null,$q$select t.finish('{O1_OS2}','A')$q$);
+select t.chk('O1 ...now its leftover file is a candidate','service_role',null,$q$select count(*)::text from public.orphan_vault_objects() where object_name like '%{O1_OS2}%'$q$,'1');
+select t.chk('O1 ...and the live document''s file still is not','service_role',null,$q$select count(*)::text from public.orphan_vault_objects() where object_name like '%{O1_OS1}%'$q$,'0');
 
 -- ================= Q1: an expired lease is no authority, even if nobody reclaimed the job =================
 select t.d('LQ','A','lynx'); select t.mk_ans('MLQ','cv','About lynxes.'); select t.mk_src('sLQ','MLQ','cLQ',false);
