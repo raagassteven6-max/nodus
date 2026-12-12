@@ -79,36 +79,63 @@ These are local Node tests for the helper logic, not a deployed Worker integrati
 
 ## Worker implementation and Cloudflare staging deployment
 
-Added a Cloudflare Worker under `workers/forget-worker/` and deployed it to the connected Cloudflare account:
+The Cloudflare Worker is deployed in the user's Cloudflare account:
 
 - Worker: `nodus-forget-worker`
-- Deployment ID: `2939db018cb6417c95c97b1adefc9ab9`
-- Entry point: scheduled-only; no public HTTP handler.
-- Worker subdomain: disabled.
-- Cron schedules: none configured; the Worker is intentionally dormant.
-- Bindings configured: `SUPABASE_URL` (plain-text project URL) and `WORKER_LEASE_SECONDS=300`.
-- Secret bindings: none configured yet.
-- Verified Cloudflare encrypted-secret write/read-inventory/delete permissions using a temporary non-sensitive probe binding; the probe was deleted and the final secret inventory is empty.
-- Observability and persisted invocation logs enabled.
-- Claims only `forget` jobs.
-- Uses transactionally lease-fenced RPCs for evaluation and redaction.
-- Supports both legacy JWT `service_role` keys and modern `sb_secret_*` API keys (the latter are sent only in the `apikey` header).
-- Uses the Supabase Storage API for exact object-key deletion; it never deletes `storage.objects` rows directly.
-- Leaves `awaiting_review` answers for the owner.
-- Retries transient network/API failures and stops on stale leases.
+- Latest scheduled-only deployment ID: `41cdbab705924273bd29727ac3862da6`
+- Entrypoint: `index.js` (compiled from the current branch TypeScript source and its `.mjs` helpers for the API upload)
+- Supabase URL binding: `https://yhutkxwjcorhdoeuibof.supabase.co`
+- Lease variable: `WORKER_LEASE_SECONDS=300`
+- Encrypted secret binding: `SUPABASE_SERVICE_ROLE_KEY` — present in Cloudflare's secret inventory; its value was never retrieved or exposed.
+- Modern `sb_secret_*` key auth was verified with successful staging REST and Storage API calls using the `apikey` header only.
+- Observability and persisted invocation logs are enabled.
 
-The deployed Worker is not scheduled and has no public URL. Its required privileged Supabase key has not been configured because the Supabase connector exposes publishable keys but does not expose the staging project's secret/service-role key value. No key was copied into chat or source control. The Worker is therefore not yet processing jobs.
+### Claim-response repair
 
-The Worker TypeScript compiled successfully with the installed TypeScript compiler, and the four citation-cut unit tests passed again (4/4). The source's document-row type assertion was corrected to include `deleted_at`.
+The first scheduled executions exposed a Worker-side handling bug: a no-job result was treated as a job, and the Worker attempted a documents lookup with null identifiers (`id=eq.null`, `owner_id=eq.null`). The Worker now passes the `claim_job` response through a strict normalizer:
 
-## Remaining release gates
+- null and all-null composite responses are treated as no work;
+- a partial-null or malformed job is rejected before any document lookup;
+- the claimed row must have valid UUIDs for job, owner, target and claim token, and must be a processing Forget job.
 
-This PR is **not merge-ready yet**. The remaining checks are:
+The helper is covered by four new Node tests. Together with the existing citation-cut tests, **8 Worker unit tests passed, 0 failed**.
 
-1. Create or retrieve a dedicated service-role-capable Supabase secret key for `Nodus-Staging`, then add it to the Cloudflare Worker as encrypted secret `SUPABASE_SERVICE_ROLE_KEY`. The Worker already has the staging project URL.
-2. Upload a disposable test file through the real Supabase Storage API, run Forget end-to-end, and verify the object is absent through the Storage API after completion.
-3. Run an Auth-issued JWT test (real sign-in/session) for owner isolation and denied cross-owner access; current RLS tests simulate claims at the database role level.
-4. Enable the one-minute Cron trigger only after the secret is configured, then run a two-worker staging race with real Worker invocations, including lease expiry/reclaim during evaluation, redaction, and Storage deletion.
-5. Re-run advisors and inspect Worker logs after the real integration run.
+### Storage-backed Forget end-to-end test — PASS
 
-No production Nodus or Postloom project was touched. PR #1 remains a draft, unmerged, and undeployed.
+A disposable Auth user, document, document-content row, and actual Forget job were created in Nodus-Staging. Two real text objects were uploaded to the private `vault` bucket through the Worker using the staging secret.
+
+The exact Worker processing function (`processOne`, also called by the scheduled handler) was then invoked through a temporary one-time test route:
+
+- Worker claimed the real staging Forget job.
+- The document was evaluated; no redaction tasks were required for this fixture.
+- The Worker deleted the original and extracted files through the Supabase Storage API.
+- The Worker recorded the Storage-purged checkpoint.
+- `finish_forget()` removed the tombstoned document and its contents.
+- `complete_job()` marked the job completed.
+
+Verified results:
+
+- Job reached `completed` with `storage_purged_at` populated.
+- Document row and document-content row were absent.
+- Both exact Storage object keys were absent from `storage.objects`.
+- Synthetic Auth user, job and any redaction tasks were subsequently removed.
+- Final fixture counts: 0 Auth users, 0 documents, 0 document contents, 0 jobs, 0 redaction tasks.
+- Only the two zero-byte `.emptyFolderPlaceholder` entries remain under the synthetic user's original/extracted folders.
+
+The temporary upload/run routes were removed by redeploying the scheduled-only Worker. The workers.dev subdomain was disabled again. The temporary `pg_net` extension used to make the isolated test calls was dropped and verified absent.
+
+**Important distinction:** the successful end-to-end run used a temporary protected invocation of the same `processOne` function; it was not a post-fix Cron-triggered invocation. Cloudflare Cron executions had been observed before the parser repair, but the post-fix scheduled trigger still needs a separate verification. The Cron schedule is currently empty, and the Worker has no public workers.dev endpoint.
+
+## Current release status
+
+The SQL hardening remains validated on the disposable Neon PostgreSQL 17.12 branch: **277 assertions passed, 0 failed**. The genuine two-independent-session lease-expiry race also passed. The staging database migrations 001–004 are applied and recorded.
+
+The Worker now has a successful Storage-backed staging Forget run. However, PR #1 is **not yet merge-ready**. Remaining release gates:
+
+1. Re-enable a temporary Cron trigger, verify a scheduled invocation on the repaired deployment (including the no-job/no-op path), then remove the trigger and verify it is empty again.
+2. Exercise actual Worker failure/retry and lease-recovery cases against disposable staging fixtures; retain the Neon concurrency regression as separate database evidence.
+3. Run an Auth-issued JWT owner-isolation test. Current RLS checks simulated PostgreSQL claims and are not a real Auth sign-in/session test.
+4. Run a fresh Supabase advisor review and inspect post-fix Worker logs.
+5. Obtain the independent final code review before asking the user to approve merge.
+
+No primary Supabase Nodus or Postloom project was modified. No production deployment occurred. PR #1 remains a draft and unmerged.
