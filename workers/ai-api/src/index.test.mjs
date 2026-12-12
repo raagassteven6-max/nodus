@@ -256,6 +256,7 @@ test("verifies embedding coverage across paginated result sets beyond the PostgR
     }
     if (path.endsWith("/rpc/checkpoint_job")) return Response.json(true);
     if (path.endsWith("/rpc/complete_job")) return Response.json(true);
+    if (path.endsWith("/rpc/set_document_status_for_job")) return Response.json(true);
     if (path.endsWith("/rest/v1/chunks")) {
       const offset = Number(parsed.searchParams.get("offset") ?? 0);
       return Response.json(Array.from({ length: Math.min(500, 1200 - offset) }, (_, i) => ({ id: `chunk-${offset + i}` })));
@@ -279,6 +280,6 @@ test("verifies embedding coverage across paginated result sets beyond the PostgR
     assert.deepEqual(chunkPages.map((c) => c.offset), ["0", "500", "1000"]);
     assert.deepEqual(embeddingPages.map((c) => c.offset), ["0", "500", "1000"]);
     assert.equal(calls.some((c) => c.path.endsWith("/rpc/complete_job")), true);
-    assert.equal(calls.some((c) => c.path.endsWith("/rest/v1/documents") && c.method === "PATCH"), true);
+    assert.equal(calls.some((c) => c.path.endsWith("/rpc/set_document_status_for_job")), true);
   } finally { globalThis.fetch = original; }
 });
