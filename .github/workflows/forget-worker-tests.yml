@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - main
+      - codex/forget-hardening-2026-12-12
     paths:
       - "workers/forget-worker/**"
       - ".github/workflows/forget-worker-tests.yml"
