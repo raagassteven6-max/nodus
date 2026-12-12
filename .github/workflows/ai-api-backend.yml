@@ -8,6 +8,7 @@ on:
       - "007_owner_scoped_vector_retrieval.sql"
       - "008_ai_api_job_fenced_writes.sql"
       - "009_ai_api_embedding_batch_write.sql"
+      - "010_content_addressed_extraction_objects.sql"
       - ".github/workflows/ai-api-backend.yml"
   push:
     branches:
