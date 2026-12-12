@@ -36,3 +36,10 @@ export function normalizeClaimedJob(value) {
 export function exceedsTaskLimit(taskCount, limit) {
   return taskCount > limit;
 }
+
+export function selectTaskBatch(tasks, limit) {
+  if (!Array.isArray(tasks) || !Number.isInteger(limit) || limit < 1) {
+    throw new Error("task batch requires an array and a positive integer limit");
+  }
+  return tasks.slice(0, limit);
+}
