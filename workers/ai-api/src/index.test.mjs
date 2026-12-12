@@ -141,3 +141,35 @@ test("rejects chunked request bodies over the limit without buffering the full b
     assert.equal(calls, 1);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("rejects workspace retrieval against a vault conversation", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    if (String(url).includes("/rest/v1/conversations?")) {
+      return Response.json([{ id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", workspace_id: null }]);
+    }
+    throw new Error("must_not_reach_messages_or_retrieval");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        message: "workspace question",
+        scope: "workspace",
+        workspaceId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        idempotencyKey: "workspace-scope-test-01",
+      }),
+    }), env);
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: "workspace_mismatch" });
+    assert.equal(calls.length, 2);
+  } finally { globalThis.fetch = original; }
+});
