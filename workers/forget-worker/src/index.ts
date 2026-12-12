@@ -143,7 +143,7 @@ async function deleteStorageObjects(env: Env, keys: string[]): Promise<void> {
 
 async function processTask(env: Env, job: Job, task: RedactionTask): Promise<void> {
   if (task.action === "redact_whole_message") {
-    await rpc(env, "complete_redaction_task", {
+    await rpc(env, "complete_redaction_task_leased", {
       p_task: task.id,
       p_owner: job.owner_id,
       p_expected_hash: null,
@@ -179,6 +179,7 @@ async function processTask(env: Env, job: Job, task: RedactionTask): Promise<voi
     p_expected_hash: input.content_hash,
     p_new_content: cut.content,
     p_remap: cut.remap,
+    p_lease: `${leaseSeconds(env)} seconds`,
   });
 }
 
@@ -211,11 +212,14 @@ async function runForget(env: Env, job: Job): Promise<void> {
     document?: string;
     deferred?: number;
     pending_redactions?: number;
-  }>(env, "evaluate_forget", {
+  }>(env, "evaluate_forget_leased", {
     p_document_id: job.target_id,
     p_owner: job.owner_id,
+    p_job_id: job.id,
+    p_token: job.claim_token,
     p_k: 6,
     p_min_hits: 2,
+    p_lease: `${leaseSeconds(env)} seconds`,
   });
 
   if (evaluation?.document === "gone") {
