@@ -139,3 +139,51 @@ The Worker now has a successful Storage-backed staging Forget run. However, PR #
 5. Obtain the independent final code review before asking the user to approve merge.
 
 No primary Supabase Nodus or Postloom project was modified. No production deployment occurred. PR #1 remains a draft and unmerged.
+
+
+## Follow-up validation — 2026-12-12 20:45 PHT
+
+### Repaired Worker Cron invocation — PASS (no-job/no-op)
+
+A temporary Cloudflare Cron trigger was installed on `nodus-forget-worker`:
+
+- Temporary expression: `45 12 * * *` (Cloudflare Cron uses UTC).
+- Trigger created: `2026-12-12T12:40:47.427106Z`.
+- Actual scheduled event: `2026-12-12T12:45:12.789Z` (20:45:12.789 PHT).
+- Worker version: `41cdbab7-0592-4273-bd29-727ac3862da6`.
+- Cloudflare event type: `scheduled`; cron expression: `45 12 * * *`.
+- Observed outcome: `ok`; wall time 1,412 ms; CPU time 1 ms.
+- The staging queue was empty before the invocation (0 active/pending/retryable/processing jobs; 0 Auth users, documents, document contents, and redaction tasks). This is the intended no-job/no-op path.
+
+The event was independently visible in Cloudflare Workers Observability as a scheduled event for `nodus-forget-worker`, with no error outcome. The temporary Cron trigger was then removed using an empty schedule list. A subsequent GET confirmed `schedules: []`. No recurring trigger remains.
+
+### Fresh Supabase staging advisor review
+
+The fresh advisor check completed for Nodus-Staging:
+
+- 2 authenticated SECURITY DEFINER warnings: `review_keep_answer` and `review_remove_answer`. These are the documented owner-checked review actions; retain as intentional only while their internal owner checks and narrow grants remain covered by tests.
+- 2 RLS-enabled/no-policy notices: `chunk_embeddings` and `message_context`, documented as backend-only tables.
+- 12 unused-index notices, expected on an empty staging workload. Reassess after representative data and query traffic exist.
+- Security, performance, and health advisor categories all returned complete.
+
+### Independent static code review
+
+Reviewed PR #1's current head (`f84901ecc598424ed68aef7244d39db42f0f9f25`), Worker source and helpers, migrations, staging report, and the repository's independent follow-up review. The review branch's documented remediation now includes recursive descendant redaction for review removal, a lease-fenced four-argument `finish_forget`, the post-lock wall-clock lease checks, and the corrected test bundles. The independent follow-up review records 277/277 clean Neon assertions and a genuine two-session lease-expiry lock-wait regression as passing; these remain Neon evidence, not Supabase Auth/Worker fault-injection evidence.
+
+**New Worker finding — exact 100-task boundary (medium, fix before merge):** `src/index.ts` rejects when `tasks.length >= MAX_TASKS_PER_RUN`, while the README says the Worker fails closed only when there are *more than* 100 tasks. Exactly 100 evaluated pending tasks are therefore rejected without processing and retried indefinitely. Either change the guard to `> MAX_TASKS_PER_RUN` (with a corresponding bounded-batch test) or change the supported limit/behavior explicitly. Do not silently leave the current mismatch.
+
+GitHub returned no combined commit statuses for the current PR head (`statuses: []`); this is not a green CI result.
+
+### Still-open release gates
+
+1. **Worker failure/retry/lease recovery — OPEN.** The Cron invocation verified the deployed scheduled handler and the no-job path only. No disposable failure-injection, retry-after-transient-failure, or two-worker lease-reclaim scenario was executed against the deployed Worker in this run. The earlier Neon SQL race is separate evidence and does not close this Worker integration gate.
+2. **Auth-issued JWT owner isolation — OPEN.** The existing SQL claim-simulation test is not equivalent to real Auth-issued JWTs. The available Supabase connector exposes project/database operations but no Auth sign-up/sign-in/session action; no real user JWT was minted or fabricated.
+3. **Claude review comparison — OPEN.** No Claude review artifact or text was found in the available conversation or Library materials, and none is present among PR #1's changed files. The independent review above is my own source review, not a Claude review. Obtain the actual Claude review before claiming a comparison.
+4. **Worker boundary fix — OPEN.** Resolve the exactly-100-task guard mismatch and add a regression test.
+5. **CI — OPEN.** No combined status checks were reported for the current PR head.
+
+### Merge-readiness decision
+
+**NOT MERGE-READY.** The post-fix scheduled Cron/no-op path is now verified and its temporary trigger is confirmed removed. The SQL/Neon evidence and fresh staging advisor review are recorded. Merge remains blocked by the Worker fault/retry/lease-recovery integration tests, real Auth-issued JWT isolation, the 100-task boundary defect, missing Claude review comparison, and absent CI status evidence.
+
+No primary Supabase Nodus or Postloom project was accessed or modified. No production deployment or merge was performed. PR #1 remains open, draft, and unmerged.
