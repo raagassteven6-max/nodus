@@ -128,16 +128,49 @@ async function getExtractedKey(env: Env, job: Job): Promise<string | null> {
   return rows[0]?.text_object_key ?? null;
 }
 
+async function storageObjectExists(env: Env, key: string): Promise<boolean> {
+  const base = required(env.SUPABASE_URL, "SUPABASE_URL").replace(/\\/$/, "");
+  const secret = required(env.SUPABASE_SERVICE_ROLE_KEY, "SUPABASE_SERVICE_ROLE_KEY");
+  const encodedPath = key.split("/").map(encodeURIComponent).join("/");
+  let response: Response;
+  try {
+    response = await fetch(`${base}/storage/v1/object/info/vault/${encodedPath}`, {
+      headers: { apikey: secret, Authorization: `Bearer ${secret}` },
+    });
+  } catch (error) {
+    throw new RetryableError(`Storage metadata lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (response.status === 404) return false;
+  if (!response.ok) {
+    const detail = (await response.text()).slice(0, 1200);
+    if (response.status === 408 || response.status === 429 || response.status >= 500) {
+      throw new RetryableError(`Storage metadata lookup failed (${response.status}): ${detail}`);
+    }
+    throw new Error(`Storage metadata lookup failed (${response.status}): ${detail}`);
+  }
+  return true;
+}
+
 async function deleteStorageObjects(env: Env, keys: string[]): Promise<void> {
   const unique = [...new Set(keys.filter(Boolean))];
   if (!unique.length) return;
   if (unique.length > 2) throw new Error("Unexpected number of document Storage keys");
+
+  // Distinguish a missing object from a missing bucket. A missing object is an
+  // idempotent success; a missing bucket or failed metadata lookup is not.
+  await api(env, "/storage/v1/bucket/vault");
+  const existing: string[] = [];
+  for (const key of unique) {
+    if (await storageObjectExists(env, key)) existing.push(key);
+  }
+  if (!existing.length) return;
+
   const response = await api(env, "/storage/v1/object/vault", {
     method: "DELETE",
-    body: JSON.stringify({ prefixes: unique }),
+    body: JSON.stringify({ prefixes: existing }),
   });
-  // Storage's remove endpoint returns the deleted object list. A 2xx response is the
-  // required API confirmation; SQL storage.objects deletion is deliberately never used.
+  // Storage's remove endpoint returns the deleted object list. SQL storage.objects
+  // deletion is deliberately never used.
   if (!Array.isArray(response)) throw new Error("Storage remove did not return a deletion result list");
 }
 
