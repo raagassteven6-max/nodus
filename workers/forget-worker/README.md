@@ -7,7 +7,7 @@ Cloudflare Worker that consumes only `forget` jobs from Nodus' durable PostgreSQ
 - Scheduled execution only; there is no public HTTP handler.
 - One job is claimed per scheduled invocation.
 - The Worker uses the Supabase service-role key only from encrypted Worker secrets.
-- Every database transition is performed through the lease-fenced RPCs in migrations 001/002/003.
+- Every database transition is performed through the lease-fenced RPCs in migrations 001–005.
 - Document objects are removed through the Supabase Storage API; the Worker never deletes rows from `storage.objects`.
 - Review-pending answers are intentionally left for the owner. They do not block document deletion.
 - A lost/expired lease stops the Worker before any subsequent mutation. SQL RPCs independently fence every sensitive transition.
@@ -31,4 +31,4 @@ These tests cover deterministic citation-span cutting and offset remapping. They
 
 ## Operational note
 
-This Worker deliberately handles one Forget job per minute tick. Increase throughput only after measured staging tests confirm lease duration, Storage API latency, and database contention. Jobs with more than 100 evaluated redaction tasks fail closed for retry/manual follow-up rather than silently processing an incomplete set.
+This Worker deliberately handles one Forget job per scheduled invocation and at most 15 evaluated redaction tasks in that invocation. A document may have up to 100 evaluated pending tasks; larger workloads fail closed before redaction. When more than 15 remain, the Worker records a retryable batch continuation with no exponential delay, releases its lease, and resumes on the next scheduled invocation. Storage deletion and finalization are deferred until every pending task is complete. The 15-task slice keeps the Worker within Cloudflare's 50-external-subrequest Free-plan limit with room for the surrounding lease, evaluation, checkpoint, and finalization calls. Increase the slice only after measured staging tests confirm the deployed account's subrequest budget, lease duration, Storage API latency, and database contention.
