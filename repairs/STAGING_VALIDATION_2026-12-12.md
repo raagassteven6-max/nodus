@@ -187,3 +187,68 @@ GitHub returned no combined commit statuses for the current PR head (`statuses: 
 **NOT MERGE-READY.** The post-fix scheduled Cron/no-op path is now verified and its temporary trigger is confirmed removed. The SQL/Neon evidence and fresh staging advisor review are recorded. Merge remains blocked by the Worker fault/retry/lease-recovery integration tests, real Auth-issued JWT isolation, the 100-task boundary defect, missing Claude review comparison, and absent CI status evidence.
 
 No primary Supabase Nodus or Postloom project was accessed or modified. No production deployment or merge was performed. PR #1 remains open, draft, and unmerged.
+
+
+## Follow-up validation — 2026-12-12 late session
+
+### Worker task-batch boundary — FIXED
+
+The Worker previously queried at most 100 evaluated pending redaction tasks and rejected when the returned count was greater than or equal to 100. This incorrectly rejected a valid batch of exactly 100.
+
+The branch now:
+- Requests up to 101 rows (MAX_TASKS_PER_RUN + 1) so it can distinguish exactly 100 from more than 100.
+- Rejects only when the returned count exceeds 100.
+- Keeps the README contract that workloads with more than 100 evaluated pending tasks fail closed.
+- Adds a regression test proving 100 is accepted and 101 is rejected.
+
+### GitHub Actions CI — PASS
+
+Added .github/workflows/forget-worker-tests.yml to run the Worker helper tests on the hardening branch and on pull requests touching the Worker.
+
+- Workflow run: [#48990880721](https://github.com/raagassteven6-max/nodus/actions/runs/48990880721)
+- Tested commit: 2f3810be84e095dc09c3db4d700b855ef11282be
+- Job: Worker unit tests
+- Result: **9 tests passed, 0 failed**.
+- The test log confirms the new exact-100/101 boundary regression passed.
+
+This is a green CI result for the Worker Node test suite. It is not a full SQL, Auth, Storage, or deployed Worker integration pipeline.
+
+### Worker failure/retry and lease-recovery attempt — NOT VERIFIED
+
+A disposable staging fixture was prepared to exercise:
+- A retryable Forget evaluation deferred by a still-processing message.
+- A separate processing job with an expired lease and an old claim token, intended for Worker reclaim.
+
+A temporary every-minute Cron schedule was configured and a new deployment was created using the same scheduled Worker version. However, no scheduled invocation evidence appeared during the test window, and the database fixtures remained unchanged:
+- Retry fixture: still queued, attempt count 0.
+- Expired-lease fixture: still processing with its original expired token and attempt count 1.
+
+Therefore this attempt does **not** count as Worker failure/retry or lease-recovery integration evidence. The temporary Cron schedule was removed and a GET verification returned an empty schedule list. All synthetic staging rows were explicitly deleted; final checks returned zero matching users, documents, jobs, and redaction tasks.
+
+The earlier successful scheduled no-job/no-op invocation remains valid evidence for the Cron handler, but it does not close these fault/recovery scenarios.
+
+### Auth-issued JWT owner isolation — OPEN
+
+No real Auth-issued access token was minted or used in this session. The available Supabase connector supports project/database operations but does not expose an Auth sign-up/sign-in action. SQL claim simulation remains separate evidence and must not be described as a real Auth JWT test. No user JWT was fabricated.
+
+### Claude review comparison — OPEN
+
+The repository contains repairs/INDEPENDENT_FOLLOWUP_REVIEW_2026-12-12.md, which is a separate static review, not an identified Claude review. The actual Claude review artifact/text is still unavailable in the accessible conversation and PR materials. A comparison cannot be claimed until that artifact is supplied.
+
+### Current gate status
+
+| Gate | Status |
+|---|---|
+| Worker 100/101 boundary correction | **PASS — fixed and regression-tested** |
+| Worker unit-test CI | **PASS — 9/9** |
+| Scheduled Cron no-job/no-op path | **PASS — prior run** |
+| Worker failure/retry integration | **OPEN — no invocation evidence in this attempt** |
+| Worker lease-recovery integration | **OPEN — no invocation evidence in this attempt** |
+| Real Auth-issued JWT owner isolation | **OPEN** |
+| Claude review comparison | **OPEN — artifact required** |
+| SQL/Neon regression suite | **PASS — 277/277** |
+| Genuine two-session Neon lease-expiry race | **PASS** |
+
+**Merge-readiness remains HOLD.** The exact-100 boundary defect is fixed and CI is green, but Worker failure/retry/lease-recovery and real Auth-issued JWT tests remain open. The actual Claude review is also required for the requested comparison.
+
+No primary Supabase Nodus or Postloom project was accessed or modified. No production deployment or merge occurred. PR #1 remains open, draft, and unmerged.
