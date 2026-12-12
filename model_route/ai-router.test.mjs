@@ -31,7 +31,7 @@ test("Google first-model 429 falls through to next Google model", async () => {
 
 test("all Google candidates fail, then Groq is attempted", async () => {
   const calls = [];
-  const result = await chat({ GEMINI_API_KEY: "g", GROQ_API_KEY: "r" }, {
+  const result = await chat({ GEMINI_API_KEY: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true" }, {
     messages: [{ role: "user", content: "hi" }],
   }, {
     logger: null,
