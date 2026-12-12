@@ -4,7 +4,7 @@ The provider fallback implementation lives in `ai-router.mjs` and is deliberatel
 
 ## Provider policy
 
-- Chat: Google first, Groq second, then OpenRouter-hosted `anthropic/claude-haiku-5.5` only when `ALLOW_PAID=true`.
+- Chat: Google first; Groq second only when `GROQ_ZDR_CONFIRMED=true` records independently verified account-level Zero Data Retention; OpenRouter-hosted `anthropic/claude-haiku-5.5` is synthetic-data-only and additionally requires `ALLOW_PAID=true`.
 - Embeddings: Google `gemini-embedding-2`, then `gemini-embedding-001`; fixed 768 dimensions. No paid fallback.
 - Each configured model is attempted at most once per call. HTTP failures, malformed/empty/blocked responses and timeouts advance to the next model.
 - The returned embedding includes its exact model ID. Do not compare vectors from different model IDs in the same retrieval operation.
