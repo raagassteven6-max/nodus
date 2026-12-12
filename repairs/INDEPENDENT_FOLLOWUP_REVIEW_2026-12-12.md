@@ -181,3 +181,80 @@ The run is therefore useful diagnostic evidence, but it must **not** be reported
 - Real Supabase JWT/RLS/storage policy behavior, actual Storage API deletion, Worker behavior, and performance under realistic data volume.
 
 **Disposition:** Keep PR #1 draft and do not merge/deploy. The source delimiter correction is retained on the review branch. The current validation is partial and diagnostic only.
+
+
+---
+
+## Round-three implementation and clean validation — 2026-12-12
+
+This section supersedes the earlier diagnostic-only result of 290 assertions (268 pass / 22 fail). Those earlier counts came from a contaminated run and are not the final result.
+
+### Implemented
+
+**F-02 — review-removal descendant propagation**
+
+- Added `_redact_review_descendants(uuid)` in `002_message_context.sql`.
+- Replaced `review_remove_answer(uuid)` after the message-context schema is installed.
+- The owner-review removal path obtains the conversation advisory transaction lock before locking the root task/message. This serializes it against context recording and other Forget-chain operations in that conversation.
+- The helper traverses the persistent `message_context` graph recursively, prevents revisiting a message in a path, locks descendant messages in stable UUID order, and conservatively redacts every not-already-redacted descendant answer.
+- Each affected descendant receives a durable `redaction_tasks` row with `origin='derived'`, `action='redact_whole_message'`, its graph depth, and a completed system resolution. The task retains the original document UUID as audit lineage; it does not depend on the document row still existing.
+- The review-removal transaction is atomic. A retry after the root task is completed by the owner is an idempotent no-op.
+
+**F-05 — lease-fenced `finish_forget()`**
+
+- Changed the function signature to `finish_forget(uuid, uuid, uuid, uuid)`: document ID, owner ID, processing-job ID, and lease token.
+- The function locks the document first, then locks the exact processing job. It verifies owner, target document, Forget job type, processing status, token equality, non-null lease, and expiry using `clock_timestamp()` after the job lock is acquired.
+- It also requires `storage_purged_at` and no pending redaction tasks before deleting source rows and the document.
+- The old two-argument function is no longer the granted worker entry point. The service-role grant now targets only the four-argument signature.
+- Test helpers were changed to pass an actual test lease; they no longer silently bypass lease fencing.
+
+**Test-bundle repair**
+
+- Synchronized the embedded core and message-context migrations in `001_tests_local_only.sql`, `002_policy_tests_local_only.sql`, and `003_repair_tests_local_only.sql` with the root migration files.
+- The current repair bundle has one R3 block. It was retained; the earlier claim of a second duplicate R3 block was incorrect. The previous apparent duplicates came from re-executing portions of the suite on a mutated branch.
+- O1 fixture IDs now have an isolated prefix, the survivor count matches exact bucket/key pairs, and the cleanup statement is scoped to the vault bucket.
+- Q1 grants its snapshot table to the scratch `postgres` role.
+- The test-only `t.lease()`, `t.purge()`, and `t.finish()` helpers now create/use a real processing-job lease and pass its token.
+
+### Clean Neon validation
+
+**Environment:** Neon project `late-sound-74679454`, PostgreSQL 17.12, database `nodus_dev`, disposable branch `nodus-forget-hardening-fresh-20261212` (`br-plain-fog-bifcan5q`). The branch was reset to an empty test-fixture state before the final run. No Supabase project was accessed or changed.
+
+| Component | Executed |
+|---|---:|
+| Supabase stand-in stubs | 16 statements |
+| Root `001_core_schema.sql` | 127 statements |
+| Root `002_message_context.sql` | 20 statements |
+| Test helper definitions | 28 statements |
+| Repair test section | 454 statements |
+| Recorded assertions | **275 / 275 passed** |
+
+The final repair run recorded **275 total, 275 passed, 0 failed**. It completed once from the reset test-fixture state. No R3 assertions were removed to achieve this result.
+
+Specific regression coverage includes:
+- F-02: root answer removed after its source document is already deleted; first- and second-generation descendants redacted; unrelated sibling preserved; two durable derived tasks recorded at depths 1 and 2; retry creates no duplicate tasks.
+- F-05: expired lease cannot finish Forget and leaves the document present; existing F6 tests cover missing Storage checkpoint, valid lease, and successful finish.
+- O1: isolated orphan candidates, exact bucket/key survivor count, minimum-age and limit bounds, idempotent sweep behavior.
+- Q1: helper snapshot grants and lease reclaim assertions.
+- R3: malformed remaps are rejected and the exact surviving-segment mapping assertions pass.
+
+### F-01 lease-expiry timing test
+
+A separate transaction-age test was run on the same disposable branch:
+1. A job lease was valid when the transaction began.
+2. The transaction deliberately waited 10 seconds, beyond the 8-second lease.
+3. The post-delay check confirmed the lease had expired.
+4. `checkpoint_job()` returned `false`, and `locked_until` remained unchanged.
+
+This verifies that the function checks wall-clock expiry rather than relying on the transaction-start timestamp.
+
+**Important limitation:** this was not the requested two-independent-session row-lock-wait test. Concurrent Neon SQL tool calls were serialized by the available action layer. A direct independent connection attempt required credentials that could not safely be passed through the SQL action. The temporary dblink/helper experiment was cleaned up. Therefore the specific lock-wait-across-expiry race remains unverified, even though the transaction-age regression passed.
+
+### Remaining limitations and disposition
+
+- The true two-session F-01 row-lock-wait test remains open.
+- Real Supabase JWT behavior, production RLS/policy composition, Storage API deletion, Worker implementation/lease renewal, and realistic performance remain unverified.
+- No Forget Worker has been implemented or exercised.
+- The Neon run is isolated validation, not a Supabase integration test and not production sign-off.
+
+**Disposition:** PR #1 remains draft and unmerged. Do not deploy. The source changes and repaired test bundles are on `codex/forget-hardening-2026-12-12` only. No changes were made to `main`, Supabase, or production data.
