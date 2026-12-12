@@ -220,7 +220,6 @@ revoke execute on function
   from public, anon, authenticated, service_role;
 grant execute on function public.record_message_context(uuid, uuid[]), public.select_history(uuid, int) to service_role;
 
-commit;
 
 -- Propagate an owner's explicit review removal through every answer that used it as prompt context.
 -- The message_context graph is acyclic (context must predate the answer) and remains after document deletion.
@@ -323,3 +322,5 @@ end $$;
 
 
 revoke all on function public._redact_review_descendants(uuid) from public, anon, authenticated, service_role;
+
+commit;
