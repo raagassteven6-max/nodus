@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeClaimedJob } from "./job.mjs";
+import { normalizeClaimedJob, exceedsTaskLimit } from "./job.mjs";
 
 const valid = {
   id: "bffed61e-4d44-4064-a790-4fe68250ac4c",
@@ -31,4 +31,9 @@ test("rejects partial-null and malformed claimed jobs", () => {
   assert.throws(() => normalizeClaimedJob({ ...valid, target_id: null }), /invalid target_id/);
   assert.throws(() => normalizeClaimedJob({ ...valid, status: "queued" }), /expected Forget processing state/);
   assert.throws(() => normalizeClaimedJob([valid, valid]), /more than one job/);
+});
+
+test("the configured task limit accepts exactly 100 and rejects 101", () => {
+  assert.equal(exceedsTaskLimit(100, 100), false);
+  assert.equal(exceedsTaskLimit(101, 100), true);
 });
