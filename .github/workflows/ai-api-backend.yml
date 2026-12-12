@@ -19,6 +19,9 @@ on:
       - "workers/ai-api/**"
       - "model_route/**"
       - "007_owner_scoped_vector_retrieval.sql"
+      - "008_ai_api_job_fenced_writes.sql"
+      - "009_ai_api_embedding_batch_write.sql"
+      - "010_content_addressed_extraction_objects.sql"
       - ".github/workflows/ai-api-backend.yml"
   workflow_dispatch:
 
@@ -59,7 +62,7 @@ jobs:
       CF_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
-      SUPABASE_URL_SECRET: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_URL_SECRET: "https://yhutkxwjcorhdoeuibof.supabase.co"
       SUPABASE_ANON_KEY_SECRET: ${{ secrets.SUPABASE_ANON_KEY }}
       SUPABASE_SERVICE_ROLE_KEY_SECRET: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       GEMINI_API_KEY_SECRET: ${{ secrets.GEMINI_API_KEY }}
@@ -71,7 +74,7 @@ jobs:
           node-version: 22
       - run: npm install --ignore-scripts
       - name: Deploy only when the staging deploy token and runtime credentials are configured
-        if: ${{ env.CF_API_TOKEN != '' && env.SUPABASE_URL_SECRET != '' && env.SUPABASE_ANON_KEY_SECRET != '' && env.SUPABASE_SERVICE_ROLE_KEY_SECRET != '' && env.GEMINI_API_KEY_SECRET != '' }}
+        if: ${{ env.CF_API_TOKEN != '' && env.SUPABASE_ANON_KEY_SECRET != '' && env.SUPABASE_SERVICE_ROLE_KEY_SECRET != '' && env.GEMINI_API_KEY_SECRET != '' }}
         run: |
           npx wrangler deploy
           put_secret() {
@@ -85,7 +88,7 @@ jobs:
           put_secret GEMINI_API_KEY "$GEMINI_API_KEY_SECRET"
           put_secret GROQ_API_KEY "$GROQ_API_KEY_SECRET"
       - name: Report missing deployment credentials (presence only; never print values)
-        if: ${{ env.CF_API_TOKEN == '' || env.SUPABASE_URL_SECRET == '' || env.SUPABASE_ANON_KEY_SECRET == '' || env.SUPABASE_SERVICE_ROLE_KEY_SECRET == '' || env.GEMINI_API_KEY_SECRET == '' }}
+        if: ${{ env.CF_API_TOKEN == '' || env.SUPABASE_ANON_KEY_SECRET == '' || env.SUPABASE_SERVICE_ROLE_KEY_SECRET == '' || env.GEMINI_API_KEY_SECRET == '' }}
         run: |
           report_presence() {
             name="$1"
@@ -93,8 +96,7 @@ jobs:
             if [ -n "$value" ]; then echo "$name=present"; else echo "$name=MISSING"; fi
           }
           report_presence CLOUDFLARE_API_TOKEN "$CF_API_TOKEN"
-          report_presence SUPABASE_URL "$SUPABASE_URL_SECRET"
           report_presence SUPABASE_ANON_KEY "$SUPABASE_ANON_KEY_SECRET"
           report_presence SUPABASE_SERVICE_ROLE_KEY "$SUPABASE_SERVICE_ROLE_KEY_SECRET"
           report_presence GEMINI_API_KEY "$GEMINI_API_KEY_SECRET"
-          echo "Staging deploy skipped. Configure only the missing values in the nodus-staging GitHub environment; secret values are never printed."
+          echo "Staging deploy skipped. Configure only the missing values in the nodus-staging GitHub environment; the staging Supabase URL is pinned in this workflow and secret values are never printed."
