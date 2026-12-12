@@ -44,6 +44,31 @@ function normalizeOne<T>(value: T | T[] | null): T | null {
   return value;
 }
 
+function normalizeClaimedJob(value: Job | Job[] | null): Job | null {
+  const row = normalizeOne(value) as Partial<Job> | null;
+  if (!row) return null;
+
+  // A scalar composite RPC may arrive as an all-null object when the function
+  // returns NULL. Do not let that sentinel become a PostgREST filter such as
+  // id=eq.null in the next request.
+  if (row.id == null) {
+    const hasAnyValue = Object.values(row).some((field) => field != null);
+    if (hasAnyValue) throw new Error("claim_job returned a malformed partial-null job");
+    return null;
+  }
+
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  for (const field of ["id", "owner_id", "target_id", "claim_token"] as const) {
+    if (typeof row[field] !== "string" || !uuid.test(row[field] as string)) {
+      throw new Error(`claim_job returned an invalid ${field}`);
+    }
+  }
+  if (row.job_type !== "forget" || row.status !== "processing") {
+    throw new Error("claim_job returned a job outside the expected Forget processing state");
+  }
+  return row as Job;
+}
+
 async function api(
   env: Env,
   path: string,
@@ -349,12 +374,15 @@ async function runForget(env: Env, job: Job): Promise<void> {
 }
 
 async function processOne(env: Env): Promise<void> {
-  const claimed = normalizeOne(await rpc<Job | Job[] | null>(env, "claim_job", {
+  const claimResponse = await rpc<Job | Job[] | null>(env, "claim_job", {
     p_worker: `nodus-forget-worker:${crypto.randomUUID()}`,
     p_lease: `${leaseSeconds(env)} seconds`,
     p_types: ["forget"],
-  }));
+  });
+  const claimed = normalizeClaimedJob(claimResponse);
 
+  // PostgREST can represent a NULL composite return as a row whose fields are
+  // all null. Treat that as "no work", never as a claimed job with null IDs.
   if (!claimed) return;
 
   try {
