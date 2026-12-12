@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeClaimedJob, exceedsTaskLimit } from "./job.mjs";
+import { normalizeClaimedJob, exceedsTaskLimit, selectTaskBatch } from "./job.mjs";
 
 const valid = {
   id: "bffed61e-4d44-4064-a790-4fe68250ac4c",
@@ -36,4 +36,15 @@ test("rejects partial-null and malformed claimed jobs", () => {
 test("the configured task limit accepts exactly 100 and rejects 101", () => {
   assert.equal(exceedsTaskLimit(100, 100), false);
   assert.equal(exceedsTaskLimit(101, 100), true);
+});
+
+test("the 100-task document cap is processed in bounded invocation batches", () => {
+  const tasks = Array.from({ length: 100 }, (_, id) => ({ id }));
+  const first = selectTaskBatch(tasks, 15);
+  assert.equal(first.length, 15);
+  assert.equal(first[0].id, 0);
+  assert.equal(first.at(-1).id, 14);
+  assert.equal(selectTaskBatch(tasks.slice(15), 15).length, 15);
+  assert.equal(selectTaskBatch(tasks.slice(90), 15).length, 10);
+  assert.throws(() => selectTaskBatch(tasks, 0), /positive integer limit/);
 });
