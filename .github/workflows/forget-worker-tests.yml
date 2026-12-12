@@ -30,5 +30,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Bundle Worker entrypoint\n        run: npx --yes esbuild@0.25.12 src/index.ts --bundle --platform=browser --format=esm --target=es2022 --outfile=/tmp/nodus-forget-worker.js\n      - name: Run Worker unit tests
+      - name: Bundle Worker entrypoint
+        run: npx --yes esbuild@0.25.12 src/index.ts --bundle --platform=browser --format=esm --target=es2022 --outfile=/tmp/nodus-forget-worker.js
+      - name: Run Worker unit tests
         run: node --test src/*.test.mjs
