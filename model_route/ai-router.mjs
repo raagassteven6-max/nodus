@@ -220,6 +220,7 @@ export async function embed(env, text, options = {}) {
         body: JSON.stringify({
           model: `models/${model}`,
           content: { parts: [{ text }] },
+          taskType: options.taskType ?? "RETRIEVAL_DOCUMENT",
           outputDimensionality: EMBEDDING_DIMENSIONS,
         }),
       }, ms);
@@ -229,6 +230,53 @@ export async function embed(env, text, options = {}) {
         throw new Error("invalid_embedding_vector");
       }
       return { vector: values, provider: "google", model, dimensions: EMBEDDING_DIMENSIONS, skipped };
+    } catch (error) {
+      const reason = safeReason(error);
+      skipped.push({ model, reason });
+      logFailure(logger, "google", model, reason);
+    }
+  }
+  return { unavailable: true, skipped };
+}
+
+export async function embedBatch(env, texts, options = {}) {
+  if (!Array.isArray(texts) || texts.length < 1 || texts.length > 50 ||
+      !texts.every((text) => typeof text === "string" && text.trim())) {
+    throw new TypeError("texts must contain 1 to 50 non-empty strings");
+  }
+  const ms = timeoutMs(options);
+  const fetchImpl = options.fetch ?? fetch;
+  const logger = options.logger === null ? null : (options.logger ?? console);
+  const skipped = [];
+  for (const model of EMBEDDING_MODELS) {
+    try {
+      if (!env.GEMINI_API_KEY) throw new Error("missing_api_key");
+      const result = await requestJson(fetchImpl, `${GOOGLE_BASE}/${model}:batchEmbedContents`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+        body: JSON.stringify({
+          requests: texts.map((text) => ({
+            model: `models/${model}`,
+            content: { parts: [{ text }] },
+            taskType: options.taskType ?? "RETRIEVAL_DOCUMENT",
+            outputDimensionality: EMBEDDING_DIMENSIONS,
+          })),
+        }),
+      }, ms);
+      const embeddings = result?.embeddings;
+      if (!Array.isArray(embeddings) || embeddings.length !== texts.length ||
+          !embeddings.every((item) => Array.isArray(item?.values) &&
+            item.values.length === EMBEDDING_DIMENSIONS &&
+            item.values.every((value) => typeof value === "number" && Number.isFinite(value)))) {
+        throw new Error("invalid_embedding_batch");
+      }
+      return {
+        embeddings: embeddings.map((item) => ({
+          vector: item.values, provider: "google", model,
+          dimensions: EMBEDDING_DIMENSIONS,
+        })),
+        provider: "google", model, dimensions: EMBEDDING_DIMENSIONS, skipped,
+      };
     } catch (error) {
       const reason = safeReason(error);
       skipped.push({ model, reason });
