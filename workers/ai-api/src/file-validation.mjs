@@ -6,11 +6,28 @@ const MIME = {
   md: "text/markdown",
 };
 const decoder = new TextDecoder("utf-8", { fatal: true });
+const MAX_DOCX_EXPANDED_BYTES = 32 * 1024 * 1024;
 function fail(code) { throw Object.assign(new Error(code), { code }); }
 function u16(b, p) { return b[p] | (b[p + 1] << 8); }
 function u32(b, p) { return (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0; }
 
-function validateDocx(bytes) {
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+async function inflateRaw(bytes) {
+  try {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch {
+    fail("invalid_docx_compression");
+  }
+}
+async function validateDocx(bytes) {
   const floor = Math.max(0, bytes.length - 22 - 65535);
   let eocd = -1;
   for (let p = bytes.length - 22; p >= floor; p--) {
@@ -27,6 +44,7 @@ function validateDocx(bytes) {
       offset + size !== eocd) fail("invalid_docx_directory");
 
   const entries = new Set();
+  const checkedEntries = [];
   const ranges = [];
   let p = offset, total = 0;
   for (let i = 0; i < count; i++) {
@@ -72,9 +90,10 @@ function validateDocx(bytes) {
       dataLimit += 12;
     }
     ranges.push([localOffset, dataLimit]);
+    checkedEntries.push({ name, crc, compressed, uncompressed, method, dataStart });
     entries.add(name);
     total += uncompressed;
-    if (total > 100 * 1024 * 1024 || (uncompressed > 0 && compressed === 0) ||
+    if (total > MAX_DOCX_EXPANDED_BYTES || (uncompressed > 0 && compressed === 0) ||
         (compressed > 0 && uncompressed / compressed > 100)) fail("docx_expansion_limit");
     p = end;
   }
@@ -85,9 +104,14 @@ function validateDocx(bytes) {
   for (let i = 1; i < ranges.length; i++) {
     if (ranges[i][0] < ranges[i - 1][1]) fail("overlapping_docx_entries");
   }
+  for (const entry of checkedEntries) {
+    const compressedData = bytes.subarray(entry.dataStart, entry.dataStart + entry.compressed);
+    const content = entry.method === 0 ? compressedData : await inflateRaw(compressedData);
+    if (content.byteLength !== entry.uncompressed || crc32(content) !== entry.crc) fail("invalid_docx_crc_or_size");
+  }
 }
 
-export function validateUpload({ bytes, filename, declaredMime }) {
+export async function validateUpload({ bytes, filename, declaredMime }) {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > MAX_BYTES) fail("invalid_file_size");
   if (typeof filename !== "string" || filename.length > 255 || /[\\/\0]/.test(filename)) fail("invalid_filename");
   const ext = filename.split(".").pop()?.toLowerCase();
@@ -97,7 +121,7 @@ export function validateUpload({ bytes, filename, declaredMime }) {
     if (bytes.length < 8 || decoder.decode(bytes.subarray(0, 5)) !== "%PDF-") fail("invalid_pdf_signature");
   } else if (ext === "docx") {
     if (bytes.length < 22 || u32(bytes, 0) !== 0x04034b50) fail("invalid_docx_signature");
-    validateDocx(bytes);
+    await validateDocx(bytes);
   } else {
     let text;
     try { text = decoder.decode(bytes); } catch { fail("invalid_utf8_text"); }
