@@ -1330,6 +1330,8 @@ begin
   perform public.finish_forget(t.id(doc),o,j.id,j.claim_token);
 end $$;
 
+grant usage on schema storage, auth, public to postgres;
+
 -- ===== test.sql =====
 \set ON_ERROR_STOP off
 insert into auth.users(id,email) select t.id(n), n||'@x' from unnest(array['A','B','C']) n;
