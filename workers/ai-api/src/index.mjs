@@ -5,7 +5,8 @@ import { extractDocument } from "./extract.mjs";
 const MAX_BODY = 64 * 1024;
 const MAX_CHUNKS = 1200;
 const CHUNK_CHARS = 2200;
-const EMBED_BATCH = 4;
+const EMBED_BATCH = 8;
+const MAX_JOBS_PER_TICK = 4;
 const LEASE_SECONDS = 300;
 const MIME_BY_EXT = {
   pdf: "application/pdf",
@@ -96,8 +97,9 @@ function originHeaders(request, env) {
 }
 async function readJson(request) {
   const declared = request.headers.get("content-length");
-  if (declared !== null && (!/^\\d+$/.test(declared) || Number(declared) > MAX_BODY)) {
-    throw new HttpError(413, "request_too_large");
+  if (declared !== null) {
+    if (!/^\d+$/.test(declared)) throw new HttpError(400, "invalid_content_length");
+    if (Number(declared) > MAX_BODY) throw new HttpError(413, "request_too_large");
   }
   if (!request.body) throw new HttpError(400, "invalid_json");
   const reader = request.body.getReader();
@@ -263,7 +265,9 @@ async function stageExtract(env, job) {
   if (await sha256(bytes) !== doc.sha256) throw new Error("file_hash_mismatch");
   const extracted = await extractDocument(bytes, valid.extension);
   const extractedKey = `${job.owner_id}/extracted/${doc.id}.txt`;
+  await renewJobLease(env, job, "extract:storage-write");
   await storageUploadText(env, extractedKey, extracted.text);
+  await renewJobLease(env, job, "extract:document-contents");
   await rest(env, "/rest/v1/document_contents?on_conflict=document_id", {
     method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
     body: {
@@ -272,9 +276,11 @@ async function stageExtract(env, job) {
       warnings: [], parser_name: extracted.parser, parser_version: extracted.version,
     },
   });
+  await renewJobLease(env, job, "extract:document-status");
   await patchDocument(env, doc.id, job.owner_id, {
     status: "indexing", parser_name: extracted.parser, parser_version: extracted.version, status_detail: null,
   });
+  await renewJobLease(env, job, "extract:enqueue-chunk");
   await enqueue(env, job.owner_id, doc.id, "chunk", `nodus:${doc.id}:chunk:v1`);
 }
 async function stageChunk(env, job) {
@@ -283,11 +289,13 @@ async function stageChunk(env, job) {
   for (let i = 0; i < chunks.length; i += 50) {
     const batch = chunks.slice(i, i + 50);
     for (const item of batch) item.content_sha256 = await sha256(new TextEncoder().encode(item.content));
+    await renewJobLease(env, job, `chunk:batch:${i}`);
     await rest(env, "/rest/v1/chunks?on_conflict=document_id%2Cordinal", {
       method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
       body: batch,
     });
   }
+  await renewJobLease(env, job, "chunk:enqueue-embed");
   await enqueue(env, job.owner_id, job.target_id, "embed", `nodus:${job.target_id}:embed:0`, { offset: 0 });
 }
 async function stageEmbed(env, job) {
@@ -299,15 +307,18 @@ async function stageEmbed(env, job) {
   });
   const batch = rows(await rest(env, `/rest/v1/chunks?${q}`));
   if (!batch.length) {
+    await renewJobLease(env, job, "embed:enqueue-verify");
     await enqueue(env, job.owner_id, job.target_id, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: false });
     return;
   }
   for (const chunk of batch) {
     const result = await embed(env, chunk.content, { timeoutMs: 15000 });
     if (result.unavailable) {
+      await renewJobLease(env, job, "embed:provider-unavailable");
       await enqueue(env, job.owner_id, job.target_id, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: true, reason: "google_embeddings_unavailable" });
       return;
     }
+    await renewJobLease(env, job, `embed:chunk:${chunk.id}`);
     await rest(env, "/rest/v1/chunk_embeddings?on_conflict=chunk_id%2Cmodel_id", {
       method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
       body: {
@@ -320,8 +331,10 @@ async function stageEmbed(env, job) {
   }
   if (batch.length === EMBED_BATCH) {
     const next = offset + batch.length;
+    await renewJobLease(env, job, `embed:enqueue:${next}`, { offset: next });
     await enqueue(env, job.owner_id, job.target_id, "embed", `nodus:${job.target_id}:embed:${next}`, { offset: next });
   } else {
+    await renewJobLease(env, job, "embed:enqueue-verify");
     await enqueue(env, job.owner_id, job.target_id, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: false });
   }
 }
@@ -342,8 +355,17 @@ async function stageVerify(env, job) {
       item.dimensions === 768 && item.input_format_version === "nodus-embedding-v1";
   });
   const status = job.checkpoint?.keyword_only || !complete ? "ready_keyword_only" : "ready";
+  await renewJobLease(env, job, "verify:document-status");
   await patchDocument(env, job.target_id, job.owner_id, { status, status_detail: null });
 }
+async function renewJobLease(env, job, stage, checkpoint = job.checkpoint ?? {}) {
+  const renewed = await rpc(env, "checkpoint_job", {
+    p_job: job.id, p_token: job.claim_token, p_stage: stage,
+    p_checkpoint: checkpoint, p_lease: `${LEASE_SECONDS} seconds`,
+  });
+  if (renewed !== true) throw new RetryableError("job_lease_lost");
+}
+
 async function processOne(env) {
   const claimed = await rpc(env, "claim_job", {
     p_worker: `nodus-ai-api:${crypto.randomUUID()}`,
@@ -351,8 +373,9 @@ async function processOne(env) {
     p_types: ["extract", "chunk", "embed", "verify"],
   });
   const job = Array.isArray(claimed) ? claimed[0] : claimed;
-  if (!job?.id || !job.claim_token) return;
+  if (!job?.id || !job.claim_token) return false;
   try {
+    await renewJobLease(env, job, `${job.job_type}:start`);
     if (job.job_type === "extract") await stageExtract(env, job);
     else if (job.job_type === "chunk") await stageChunk(env, job);
     else if (job.job_type === "embed") await stageEmbed(env, job);
@@ -360,6 +383,7 @@ async function processOne(env) {
     else throw new Error("unsupported_job_type");
     const completed = await rpc(env, "complete_job", { p_job: job.id, p_token: job.claim_token });
     if (completed !== true) throw new RetryableError("job_lease_lost");
+    return true;
   } catch (error) {
     const code = error instanceof Error ? error.message : "processing_failed";
     const permanent = !(error instanceof RetryableError) &&
@@ -370,6 +394,16 @@ async function processOne(env) {
       p_job: job.id, p_token: job.claim_token, p_error: code.slice(0, 300), p_permanent: permanent,
     }).catch(() => {});
     throw error;
+  }
+}
+async function drainQueue(env, limit = MAX_JOBS_PER_TICK) {
+  for (let i = 0; i < limit; i += 1) {
+    try {
+      const processed = await processOne(env);
+      if (!processed) break;
+    } catch {
+      // The failed job has already been handed to fail_job; continue draining independent work.
+    }
   }
 }
 async function handleIngest(request, env, user) {
@@ -583,7 +617,7 @@ export default {
     }
   },
   async scheduled(_controller, env, ctx) {
-    ctx.waitUntil(processOne(env).catch((error) => {
+    ctx.waitUntil(drainQueue(env, MAX_JOBS_PER_TICK).catch((error) => {
       const code = error instanceof Error ? error.message : "worker_failed";
       try { console.error("nodus_ai_worker_error", { code: code.slice(0, 120) }); } catch {}
     }));
