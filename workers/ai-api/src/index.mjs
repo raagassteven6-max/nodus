@@ -606,11 +606,16 @@ async function handleChat(request, env, user) {
   }
   if (!answer?.id) throw new RetryableError("assistant_message_persist_failed");
   if (sources.length) {
+    const citedNumbers = new Set([...generated.text.matchAll(/\[(\d+)\]/g)]
+      .map((match) => Number(match[1]))
+      .filter((number) => Number.isInteger(number) && number >= 1 && number <= sources.length));
     await rest(env, "/rest/v1/message_sources?on_conflict=message_id%2Cchunk_id", {
       method: "POST", prefer: "resolution=ignore-duplicates,return=minimal",
-      body: sources.map((s, i) => ({
-        message_id: answer.id, owner_id: user.id, document_id: s.document_id,
-        chunk_id: s.chunk_id, retrieval_rank: i + 1, cited: true, citation_order: i + 1,
+      body: sources.map((source, i) => ({
+        message_id: answer.id, owner_id: user.id, document_id: source.document_id,
+        chunk_id: source.chunk_id, retrieval_rank: i + 1,
+        cited: citedNumbers.has(i + 1),
+        citation_order: citedNumbers.has(i + 1) ? i + 1 : null,
       })),
     });
   }
