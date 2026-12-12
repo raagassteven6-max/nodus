@@ -109,6 +109,14 @@ jobs:
           if (unauthenticated.status !== 401) throw new Error(`Unauthenticated POST expected 401, got ${unauthenticated.status}`);
           console.log("Smoke checks passed: database health, OPTIONS, method guard and unauthenticated API guard.");
           NODE
+      - name: Live synthetic document ingestion, indexing and retrieval test
+        if: ${{ success() && env.CF_API_TOKEN != '' && env.SUPABASE_ANON_KEY_SECRET != '' && env.SUPABASE_SERVICE_ROLE_KEY_SECRET != '' && env.GEMINI_API_KEY_SECRET != '' }}
+        env:
+          SUPABASE_URL: "https://yhutkxwjcorhdoeuibof.supabase.co"
+          SUPABASE_ANON_KEY: "sb_publishable_NyESOaxGSeSC9TqIOtETFw_TcFx8ieo"
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          WORKER_URL: "https://nodus-ai-api.stevenedwardraagas.workers.dev"
+        run: node scripts/staging-ingestion-smoke.mjs
       - name: Live Gemini chat and embedding smoke test
         if: ${{ success() && env.GEMINI_API_KEY_SECRET != '' }}
         env:
