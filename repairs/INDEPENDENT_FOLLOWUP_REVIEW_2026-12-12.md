@@ -258,3 +258,28 @@ This verifies that the function checks wall-clock expiry rather than relying on 
 - The Neon run is isolated validation, not a Supabase integration test and not production sign-off.
 
 **Disposition:** PR #1 remains draft and unmerged. Do not deploy. The source changes and repaired test bundles are on `codex/forget-hardening-2026-12-12` only. No changes were made to `main`, Supabase, or production data.
+
+
+### F-01 two-independent-session lock-wait regression — PASS
+
+The previously open race test has now been executed successfully on the same disposable Neon PostgreSQL 17.12 branch using a real second PostgreSQL connection established through `dblink`.
+
+Test sequence:
+1. A processing job was committed in advance with a lease expiring at `07:08:56.144288 UTC`.
+2. Session A opened an independent connection (Session B) to the same Neon branch.
+3. Session B acquired `SELECT ... FOR UPDATE` on the committed job row, then held that row lock while sleeping for approximately 12 seconds.
+4. Session A confirmed the lease was still valid immediately before calling `checkpoint_job()`.
+5. `checkpoint_job()` blocked on the row lock until Session B released it.
+6. After the lock wait, Session A evaluated the lease with `clock_timestamp()` and rejected the expired lease.
+
+Observed result:
+- Before lock wait: `07:08:52.860966 UTC` — lease valid.
+- Lease deadline: `07:08:56.144288 UTC`.
+- After lock wait: `07:09:04.822883 UTC` — lease expired.
+- Actual lock wait: **11.961917 seconds**.
+- `checkpoint_job()`: **false**.
+- Job's `locked_until` and claim token remained unchanged.
+
+This is the genuine two-session row-lock-wait-across-expiry test that was previously outstanding. The second session returned the expected job ID after releasing the row lock. The temporary dblink extension, login role, credentials table, helper functions, and test job were removed after the test. The test was isolated to the disposable Neon branch.
+
+**F-01 disposition: PASS.** The original stale transaction-time hazard is now covered both by the transaction-age test and by a real independent-session row-lock wait crossing lease expiry.
