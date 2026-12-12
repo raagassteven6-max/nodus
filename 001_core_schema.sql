@@ -496,7 +496,7 @@ begin
      set stage = p_stage, checkpoint = coalesce(p_checkpoint, checkpoint), locked_until = clock_timestamp() + p_lease
    where id = p_job and claim_token = p_token and status = 'processing';
   return found;
-end; $;
+end; $$;
 
 create function public.complete_job(p_job uuid, p_token uuid)
 returns boolean language plpgsql security definer set search_path = '' as $$
@@ -514,7 +514,7 @@ begin
      set status = 'completed', claim_token = null, locked_until = null, locked_by = null
    where id = p_job and claim_token = p_token and status = 'processing';
   return found;
-end; $;
+end; $$;
 
 create function public.fail_job(p_job uuid, p_token uuid, p_error text, p_permanent boolean default false)
 returns boolean language plpgsql security definer set search_path = '' as $$
@@ -532,7 +532,7 @@ begin
          claim_token = null, locked_until = null, locked_by = null
    where id = p_job and claim_token = p_token and status = 'processing';
   return found;
-end; $;
+end; $$;
 
 -- =====================================================================
 -- FORGET FUNCTIONS (backend only)
