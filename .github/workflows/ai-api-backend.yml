@@ -6,6 +6,7 @@ on:
       - "workers/ai-api/**"
       - "model_route/**"
       - "007_owner_scoped_vector_retrieval.sql"
+      - "008_ai_api_job_fenced_writes.sql"
       - ".github/workflows/ai-api-backend.yml"
   push:
     branches:
