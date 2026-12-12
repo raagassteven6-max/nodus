@@ -225,7 +225,7 @@ commit;
 -- Propagate an owner's explicit review removal through every answer that used it as prompt context.
 -- The message_context graph is acyclic (context must predate the answer) and remains after document deletion.
 create function public._redact_review_descendants(p_root_task uuid) returns int
-language plpgsql security definer set search_path = '' as $
+language plpgsql security definer set search_path = '' as $$
 declare root public.redaction_tasks; v_msg uuid; v_task uuid; v_redacted boolean; v_depth int; n int := 0;
 begin
   select * into root from public.redaction_tasks where id = p_root_task;
@@ -290,12 +290,12 @@ begin
     end if;
   end loop;
   return n;
-end $;
+end $$;
 
 -- Replace the original review action so its graph lock is acquired before
 -- locking the root message, then propagate removal atomically.
 create or replace function public.review_remove_answer(p_task uuid) returns void
-language plpgsql security definer set search_path = '' as $
+language plpgsql security definer set search_path = '' as $$
 declare t public.redaction_tasks; v_conversation uuid;
 begin
   select m.conversation_id into v_conversation
@@ -319,5 +319,7 @@ begin
 
   perform public._redact_whole(t.id, 'user');
   perform public._redact_review_descendants(t.id);
-end $;
+end $$;
 
+
+revoke all on function public._redact_review_descendants(uuid) from public, anon, authenticated, service_role;
