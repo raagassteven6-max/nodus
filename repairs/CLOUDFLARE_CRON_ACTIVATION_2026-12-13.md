@@ -42,3 +42,14 @@ The scheduled handler's empty-queue behavior was not altered. A new real invocat
 Next backend step, after confirming a fresh scheduled invocation: begin the Backend Readiness & API Contract milestone. Keep it separate from this Cloudflare-only activation task.
 
 No primary Supabase Nodus or Postloom project was accessed or modified. No Supabase schema/data, production environment, Worker code, or secrets were changed.
+
+
+## Fresh invocation follow-up — 2026-12-13 04:25 PHT
+
+The schedule remains attached and fresh scheduled executions are now visible. A read-only architecture/configuration read at 04:25:28 PHT returned the exact schedule `* * * * *` on `nodus-forget-worker`, with deployment `cd02916b-f2e0-4a96-94ec-7f667c0ba4c5`, version `bb6af2f3-e5d0-44e9-bbee-7cef5ed9f476` at 100% traffic.
+
+Cloudflare Workers Observability was queried for 04:10:00–04:25:44 PHT. It returned six scheduled events (approximately 04:20:18 through 04:25:18 PHT), all for this Worker and active version, all with `outcome: ok`; wall time ranged from 330–1,655 ms and CPU time from 0–1 ms. A separate error-event query returned zero events. The event payloads expose only the scheduled-event record and Cron expression, not application logs, queue depth, or database mutation counts.
+
+**Updated result:** Cron configuration **PASS**; fresh scheduled invocation **PASS**; no telemetry-reported errors **PASS**; fresh empty-queue/no-unintended-write proof **NOT VERIFIED**. Successful platform outcomes establish that the scheduled handler completed, not that the queue was empty or that no writes occurred. Earlier staging residue checks and the prior no-job/no-op test remain historical evidence only; they were not repeated in this Cloudflare-only run.
+
+No Worker code, deployment, bindings, secrets, Supabase project/schema/data, or production resource was changed. Next: close the empty-queue evidence gap with an approved staging-only test that captures before/after queue state and an explicit application-level no-work result. Then proceed to Backend Readiness & API Contract.
