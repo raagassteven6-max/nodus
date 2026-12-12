@@ -10,6 +10,7 @@ on:
       - "009_ai_api_embedding_batch_write.sql"
       - "010_content_addressed_extraction_objects.sql"
       - ".github/workflows/ai-api-backend.yml"
+      - ".github/workflows/ai-api-validation-tests.yml"
   push:
     branches:
       - main
