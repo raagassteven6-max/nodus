@@ -1657,7 +1657,7 @@ begin
   if not exists (select 1 from public.documents where id=t.id(doc)) then return; end if;
   o := case when owner_name is null then j.owner_id else t.id(owner_name) end;
   perform public.finish_forget(t.id(doc),o,j.id,j.claim_token);
-end $;
+end $$;
 
 -- ===== vhelpers.sql =====
 create function t.mk_doc(n text, o text, ch text) returns void language plpgsql as $$ begin
