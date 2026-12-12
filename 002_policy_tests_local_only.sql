@@ -1867,7 +1867,7 @@ select t.chk('evaluate again changes nothing','postgres',null,$q$select (public.
 select t.chk('begin_forget again: same job','postgres',null,$q$select (public.begin_forget('{X}', '{A}')::text = (select v from t.kv where k='job'))::text$q$,'true');
 select t.chk('task table identical after retries','postgres',null,$q$select (t.snap('X') = (select v from t.kv where k='snap1'))::text$q$,'true');
 select t.fails('redaction still refused: in-flight answer not compared yet','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
-select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select t.finish('{X}','A')$q$);
+select t.fails('finish refused: unevaluated + pending tasks','service_role',null,$q$select t.finish('X','A')$q$);
 select t.works('in-flight answer completes (copies the document)','postgres',null,$q$update public.messages set content='Here you go: the zanzibar protocol requires quarterly reconciliation of every ledger entry before signing.', status='completed' where id='{aInflight}'$q$);
 select t.chk('second pass evaluates exactly the deferred answer','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'1');
 select t.task_is('in-flight answer now whole','aInflight','redact_whole_message:pending');
@@ -1886,7 +1886,7 @@ select t.chk('REGRESSION aMulti: ALL segment attribution gone (both documents)',
 select t.chk('aMulti: retrieval lineage kept but cited reset','postgres',null,$q$select count(*)||':'||count(*) filter (where cited)||':'||count(distinct document_id) from public.message_sources where message_id='{aMulti}'$q$,'2:0:2');
 select t.chk('aMulti marked fully redacted','postgres',null,$q$select fully_redacted::text from public.messages where id='{aMulti}'$q$,'true');
 -- crash here: finish must refuse, evaluation must be a no-op, then resume
-select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select t.finish('{X}','A')$q$);
+select t.fails('finish refused mid-way (pending tasks)','service_role',null,$q$select t.finish('X','A')$q$);
 select t.chk('resume: evaluate no-op','postgres',null,$q$select (public.evaluate_forget('{X}', '{A}')->>'evaluated')$q$,'0');
 select t.works('repeat a finished redaction = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{aCopy}'), '{A}')$q$);
 select t.works('repeat a finished cut = no-op','service_role',null,$q$select public.complete_redaction_task((select id from public.redaction_tasks where message_id='{U}'), '{A}', md5((select content from public.messages where id='{U}')), 'DIFFERENT')$q$);
@@ -1927,7 +1927,7 @@ select t.chk('no answer contains the elaboration that only appeared in redacted 
 select t.chk('every remaining verbatim overlap sits in the review list (none elsewhere)','postgres',null,$q$select count(*)::text from public.messages m where public.overlap_hits(m.content,'{X}','{A}','{}',6) >= 1 and not exists (select 1 from public.redaction_tasks r where r.message_id=m.id and r.status in ('awaiting_review','dismissed'))$q$,'0');
 select t.chk('active lineage: nothing left pointing at X for system-redacted answers','postgres',null,$q$select count(*)::text from public.segment_sources where document_id='{X}' and message_id in (select message_id from public.redaction_tasks where status='done')$q$,'0');
 select t.purge('X');
-select t.works('finish_forget (review items do not block it)','service_role',null,$q$select t.finish('{X}','A')$q$);
+select t.works('finish_forget (review items do not block it)','service_role',null,$q$select t.finish('X','A')$q$);
 select t.chk('X, chunks and lineage gone','postgres',null,$q$select ((select count(*) from public.documents where id='{X}')+(select count(*) from public.chunks where document_id='{X}')+(select count(*) from public.message_sources where document_id='{X}')+(select count(*) from public.segment_sources where document_id='{X}'))::text$q$,'0');
 select t.chk('Y and its chunk intact','postgres',null,$q$select (select count(*) from public.documents where id='{Y}')||':'||(select count(*) from public.chunks where document_id='{Y}')$q$,'1:2');
 select t.chk('aMulti Y-lineage row survives','postgres',null,$q$select count(*)::text from public.message_sources where message_id='{aMulti}' and document_id='{Y}'$q$,'1');
@@ -1935,7 +1935,7 @@ select t.chk('aKeep (only Y) untouched','postgres',null,$q$select content from p
 select t.chk('A review list still 5 after the document is gone','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'5');
 select t.works('A removes flagged follow-up D3 AFTER the document is gone','authenticated','A',$q$select public.review_remove_answer('{tk_D3}')$q$);
 select t.chk('review list 4','authenticated','A',$q$select count(*)::text from public.redaction_tasks$q$,'4');
-select t.chk('finish_forget twice no-op','postgres',null,$q$select t.finish('{X}','A')::text$q$,'');
+select t.chk('finish_forget twice no-op','postgres',null,$q$select t.finish('X','A')::text$q$,'');
 
 -- ===================== PART 7: aggregate report =====================
 select t.chk('report row','service_role',null,$q$select answers_affected||'|'||cut_cited_segments||'|'||redacted_whole_retrieved||'|'||redacted_whole_derived||'|'||flagged_total||'|'||flagged_open_retrieved||'|'||flagged_open_derived||'|'||review_removed||'|'||review_kept||'|'||not_yet_evaluated from public.forget_report where document_id='{X}'$q$,'16|2|5|2|7|3|1|2|1|0');
