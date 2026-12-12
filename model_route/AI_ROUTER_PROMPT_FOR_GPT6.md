@@ -19,25 +19,18 @@ TASK: Write a provider-fallback AI router (TypeScript, Cloudflare Worker module,
 
 **Google** (`https://generativelanguage.googleapis.com/v1beta/models/{id}:generateContent`, header `x-goog-api-key`):
 1. `gemini-3.8-flash`
-2. `gemini-3.6-flash`
-3. `gemini-3.5-flash-lite`
-4. `gemini-3.1-flash-lite`
-5. `gemini-2.5-flash-lite`
-6. `gemma-4-31b-it`
-7. `gemma-4-26b-a4b-it`
+2. `gemini-3.5-flash-lite`
 
-Excluded: `gemini-3.1-pro-preview` and `gemini-4-argon` are not free; `gemini-4-argon` is also deprecated. `gemini-3-flash-preview` is free but preview: add it last in the Google list if wanted.
+Use these two current stable models as the production default. The former `gemini-3.6-flash` was retired on 2026-11-19. Gemini 2.5 models are restricted/legacy and route to 3.5 Flash-Lite for new workloads; do not add them as independent candidates. Gemma 4 IDs are marked unstable/experimental and are not in the default fallback chain. `gemini-3.1-flash-lite` is not needed while the current recommended 3.5 Flash-Lite model is available.
 
 **Groq** (`https://api.groq.com/openai/v1/chat/completions`, OpenAI format):
 8. `openai/gpt-oss-120b`
 9. `qwen/qwen3.8-27b`
-10. `llama-3.3-70b-versatile`
-11. `openai/gpt-oss-20b`
-12. `llama-3.1-8b-instant`
-13. `minimaxai/minimax-m2.7` (preview)
-14. `meta-models/muse-spark-open` (preview)
+10. `openai/gpt-oss-20b`
+11. `minimaxai/minimax-m2.7` (enterprise-tier availability may apply)
+12. `meta-models/muse-spark-open` (enterprise-tier availability may apply)
 
-Excluded: `openai/gpt-oss-safeguard-20b`, `meta-llama/llama-prompt-guard-2-*`, `whisper-*`, `canopylabs/orpheus-*` (not chat models).
+Removed from the current list: `llama-3.3-70b-versatile` and `llama-3.1-8b-instant` were shut down on 2026-08-16; `qwen/qwen3.6-27b` was replaced by `qwen/qwen3.8-27b`. Excluded: `openai/gpt-oss-safeguard-20b`, `meta-llama/llama-prompt-guard-2-*`, `whisper-*`, `canopylabs/orpheus-*` (not chat models).
 
 **Last, paid emergency: Claude Haiku 5.5**
 15. OpenRouter `https://openrouter.ai/api/v1/chat/completions`, model `anthropic/claude-haiku-5.5`.
@@ -53,7 +46,7 @@ Excluded: `openai/gpt-oss-safeguard-20b`, `meta-llama/llama-prompt-guard-2-*`, `
 1. `gemini-embedding-2`
 2. `gemini-embedding-001`
 
-Google only. Fix `output_dimensionality` to one value (768) for both. Return the model id with every vector. Vectors from different models are NOT comparable: the caller must store the model id per vector and never mix models in one search. If both fail, return `{unavailable: true}` and let the app fall back to keyword search. Never call a paid model for embeddings.
+Google only. Fix `outputDimensionality` to 768 for both. Use `RETRIEVAL_DOCUMENT` for stored chunks and `RETRIEVAL_QUERY` for user queries. Ingestion sends bounded batches of 32 through `:batchEmbedContents`; interactive retrieval uses `:embedContent`. Return the model ID with every vector. Vectors from different models are NOT comparable: the caller must store the model ID per vector and never mix models in one search. If both fail, return `{unavailable: true}` and let the app fall back to keyword search. Never call a paid model for embeddings.
 
 ### Implementation hints
 - One config array of `{provider, model, kind}`; one adapter per provider that converts a common `{system, messages:[{role, content}]}` into that API's shape and back (Gemini uses `systemInstruction` and roles `user`/`model`; Groq/OpenRouter use OpenAI chat format).
