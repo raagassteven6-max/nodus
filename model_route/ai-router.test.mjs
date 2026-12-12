@@ -128,7 +128,7 @@ test("blocked and empty responses are treated as model failures", async () => {
     },
   });
   assert.equal(result.text, "recovered");
-  assert.equal(result.skipped[0].reason, "blocked_or_incomplete_safety");
+  assert.equal(result.skipped.find((item) => item.model === routerModels.chat.google[0]).reason, "blocked_or_incomplete_safety");
 });
 
 test("timeout setting is bounded", async () => {
