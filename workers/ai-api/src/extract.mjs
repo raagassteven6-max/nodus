@@ -1,4 +1,5 @@
 import mammoth from "mammoth";
+import { Buffer } from "node:buffer";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 
 const MAX_PAGES = 1000;
@@ -39,13 +40,12 @@ async function extractPdf(bytes) {
     const combined = boundedText(pages.map((p) => `[[PAGE:${p.page}]]\n${p.text}`).join("\n\n"));
     return { text: combined, parser: "pdfjs-dist", version: "6.5.438", structure: { page_count: pdf.numPages } };
   } finally {
-    await pdf.destroy();
+    await task.destroy();
   }
 }
 
 async function extractDocx(bytes) {
-  const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-  const result = await mammoth.extractRawText({ arrayBuffer });
+  const result = await mammoth.extractRawText({ buffer: Buffer.from(bytes) });
   const text = boundedText(result.value);
   return {
     text,
