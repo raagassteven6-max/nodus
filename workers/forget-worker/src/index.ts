@@ -113,7 +113,7 @@ async function getDocument(env: Env, job: Job): Promise<{ storage_object_key: st
     owner_id: `eq.${job.owner_id}`,
     limit: "1",
   });
-  const rows = await api(env, `/rest/v1/documents?${query}`) as { storage_object_key: string | null }[];
+  const rows = await api(env, `/rest/v1/documents?${query}`) as { storage_object_key: string | null; deleted_at: string | null }[];
   return rows[0] ?? null;
 }
 
