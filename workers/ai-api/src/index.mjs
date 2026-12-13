@@ -284,7 +284,8 @@ async function stageExtract(env, job) {
   await renewJobLease(env, job, "extract:document-status");
   await setDocumentStatusFromJob(env, job, "indexing", null, extracted.parser, extracted.version);
   await renewJobLease(env, job, "extract:enqueue-chunk");
-  await enqueueJobFromJob(env, job, "chunk", `nodus:${doc.id}:chunk:v1`);
+  const pipelineKey = String(job.checkpoint?.pipeline_key ?? "v2");
+  await enqueueJobFromJob(env, job, "chunk", `nodus:${doc.id}:chunk:${pipelineKey}`, { pipeline_key: pipelineKey });
 }
 async function stageChunk(env, job) {
   const text = await getExtractedText(env, job.owner_id, job.target_id);
@@ -296,7 +297,8 @@ async function stageChunk(env, job) {
     await fencedJobRpc(env, job, "write_chunks_for_job", { p_rows: batch });
   }
   await renewJobLease(env, job, "chunk:enqueue-embed");
-  await enqueueJobFromJob(env, job, "embed", `nodus:${job.target_id}:embed:0`, { offset: 0 });
+  const pipelineKey = String(job.checkpoint?.pipeline_key ?? "v2");
+  await enqueueJobFromJob(env, job, "embed", `nodus:${job.target_id}:embed:${pipelineKey}:0`, { offset: 0, pipeline_key: pipelineKey });
 }
 async function stageEmbed(env, job) {
   const offset = Number(job.checkpoint?.offset ?? 0);
@@ -308,7 +310,7 @@ async function stageEmbed(env, job) {
   const batch = rows(await rest(env, `/rest/v1/chunks?${q}`));
   if (!batch.length) {
     await renewJobLease(env, job, "embed:enqueue-verify");
-    await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: false });
+    await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:${String(job.checkpoint?.pipeline_key ?? "v2")}`, { keyword_only: false });
     return;
   }
   await renewJobLease(env, job, `embed:provider-batch:${offset}`, { offset });
@@ -317,8 +319,8 @@ async function stageEmbed(env, job) {
   });
   if (result.unavailable) {
     await renewJobLease(env, job, "embed:provider-unavailable");
-    await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:v1`, {
-      keyword_only: true, reason: "google_embeddings_unavailable",
+    await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:${String(job.checkpoint?.pipeline_key ?? "v2")}`, {
+      keyword_only: true, reason: "google_embeddings_unavailable", pipeline_key: String(job.checkpoint?.pipeline_key ?? "v2"),
     });
     return;
   }
@@ -337,10 +339,11 @@ async function stageEmbed(env, job) {
   if (batch.length === EMBED_BATCH) {
     const next = offset + batch.length;
     await renewJobLease(env, job, `embed:enqueue:${next}`, { offset: next });
-    await enqueueJobFromJob(env, job, "embed", `nodus:${job.target_id}:embed:${next}`, { offset: next });
+    const pipelineKey = String(job.checkpoint?.pipeline_key ?? "v2");
+    await enqueueJobFromJob(env, job, "embed", `nodus:${job.target_id}:embed:${pipelineKey}:${next}`, { offset: next, pipeline_key: pipelineKey });
   } else {
     await renewJobLease(env, job, "embed:enqueue-verify");
-    await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:v1`, { keyword_only: false });
+    await enqueueJobFromJob(env, job, "verify", `nodus:${job.target_id}:verify:${String(job.checkpoint?.pipeline_key ?? "v2")}`, { keyword_only: false });
   }
 }
 async function stageVerify(env, job) {
@@ -562,14 +565,12 @@ async function handleIngest(request, env, user) {
   if (!doc || doc.deleted_at) throw new HttpError(404, "document_not_found");
   if (!safeKey(doc.storage_object_key, user.id, doc.id)) throw new HttpError(400, "invalid_document_storage_path");
   if (!MIME_BY_EXT[doc.original_filename.split(".").pop()?.toLowerCase()]) throw new HttpError(415, "unsupported_file_type");
-  if (!["uploading", "uploaded", "extracting", "indexing"].includes(doc.status)) {
-    if (["ready", "ready_keyword_only"].includes(doc.status)) return json({ documentId: doc.id, status: doc.status }, 200);
-    throw new HttpError(409, "document_not_ingestible");
-  }
-  await enqueue(env, user.id, doc.id, "extract", `nodus:${doc.id}:extract:v1`);
-  if (doc.status === "uploading" || doc.status === "uploaded") {
-    await patchDocument(env, doc.id, user.id, { status: "uploaded", status_detail: null });
-  }
+  if (["ready", "ready_keyword_only"].includes(doc.status)) return json({ documentId: doc.id, status: doc.status }, 200);
+  if (["extracting", "indexing"].includes(doc.status)) return json({ documentId: doc.id, status: "queued" }, 202);
+  if (!["uploading", "uploaded", "failed"].includes(doc.status)) throw new HttpError(409, "document_not_ingestible");
+  const retryKey = doc.status === "failed" ? `retry-${Date.parse(doc.updated_at ?? "") || Date.now()}` : "v2";
+  await enqueue(env, user.id, doc.id, "extract", `nodus:${doc.id}:extract:${retryKey}`, { pipeline_key: retryKey });
+  await patchDocument(env, doc.id, user.id, { status: "extracting", status_detail: null });
   return json({ documentId: doc.id, status: "queued" }, 202);
 }
 async function handleConversation(request, env, user) {
