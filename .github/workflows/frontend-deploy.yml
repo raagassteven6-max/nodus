@@ -127,6 +127,14 @@ jobs:
             }
           }
           NODE
+      - name: Verify deployed AI API and its Supabase database connection
+        run: |
+          node --input-type=module <<'NODE'
+          const response = await fetch("https://nodus-ai-api.stevenedwardraagas.workers.dev/health", { cache: "no-store" });
+          const body = await response.json().catch(() => ({}));
+          console.log(JSON.stringify({ check: "AI API health", httpStatus: response.status, database: body.database ?? null, service: body.service ?? null }));
+          if (!response.ok || body.database !== "reachable") throw new Error("Nodus AI API cannot reach its configured Supabase database.");
+          NODE
       - name: Build production assets
         run: npm run build
         env:
