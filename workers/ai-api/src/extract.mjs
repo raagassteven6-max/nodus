@@ -64,6 +64,8 @@ async function extractPdfWithOcr(bytes, pageCount, env, fetchImpl) {
 }
 
 async function extractPdf(bytes, env, fetchImpl = fetch) {
+  // PDF.js may transfer/detach the input buffer; retain a copy for a possible OCR fallback.
+  const ocrBytes = bytes.slice();
   const task = pdfjs.getDocument({
     data: bytes,
     useWorkerFetch: false,
@@ -89,7 +91,7 @@ async function extractPdf(bytes, env, fetchImpl = fetch) {
       page.cleanup();
     }
     const readablePages = pages.filter((page) => page.text.trim()).length;
-    if (!readablePages) return await extractPdfWithOcr(bytes, pdf.numPages, env, fetchImpl);
+    if (!readablePages) return await extractPdfWithOcr(ocrBytes, pdf.numPages, env, fetchImpl);
     const combined = boundedText(pages.map((p) => "[[PAGE:" + p.page + "]]\n" + p.text).join("\n\n"));
     return { text: combined, parser: "pdfjs-dist", version: "6.5.438", structure: { page_count: pdf.numPages, pages_with_text: readablePages } };
   } finally {
