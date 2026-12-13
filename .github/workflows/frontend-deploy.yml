@@ -1,4 +1,5 @@
 name: Nodus frontend build and deploy
+# Build-time public Supabase configuration is validated before publishing assets.
 
 on:
   push:
