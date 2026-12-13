@@ -101,6 +101,23 @@ jobs:
           }
           const options = await fetch(`${base}/health`, { method: "OPTIONS" });
           if (options.status !== 204) throw new Error(`OPTIONS expected 204, got ${options.status}`);
+          const frontendOrigin = "https://nodus.stevenedwardraagas.workers.dev";
+          const uploadOptions = await fetch(`${base}/v1/documents/upload`, {
+            method: "OPTIONS",
+            headers: {
+              Origin: frontendOrigin,
+              "Access-Control-Request-Method": "POST",
+              "Access-Control-Request-Headers": "authorization,content-type",
+            },
+          });
+          if (uploadOptions.status !== 204) throw new Error(`Upload preflight expected 204, got ${uploadOptions.status}`);
+          if (uploadOptions.headers.get("access-control-allow-origin") !== frontendOrigin) {
+            throw new Error("Upload preflight did not allow the deployed frontend origin");
+          }
+          const allowedHeaders = (uploadOptions.headers.get("access-control-allow-headers") ?? "").toLowerCase();
+          if (!allowedHeaders.includes("authorization") || !allowedHeaders.includes("content-type")) {
+            throw new Error("Upload preflight did not allow authorization and content-type headers");
+          }
           const wrongMethod = await fetch(`${base}/v1/chat`);
           if (wrongMethod.status !== 405) throw new Error(`GET /v1/chat expected 405, got ${wrongMethod.status}`);
           const unauthenticated = await fetch(`${base}/v1/chat`, {
@@ -109,7 +126,7 @@ jobs:
             body: "{}",
           });
           if (unauthenticated.status !== 401) throw new Error(`Unauthenticated POST expected 401, got ${unauthenticated.status}`);
-          console.log("Smoke checks passed: database health, OPTIONS, method guard and unauthenticated API guard.");
+          console.log("Smoke checks passed: database health, Vault upload CORS preflight, method guard and unauthenticated API guard.");
           NODE
       - name: Live synthetic document ingestion, indexing and retrieval test
         if: ${{ success() && env.CF_API_TOKEN != '' && env.SUPABASE_ANON_KEY_SECRET != '' && env.SUPABASE_SERVICE_ROLE_KEY_SECRET != '' && env.GEMINI_API_KEY_SECRET != '' }}
