@@ -36,9 +36,9 @@ function rehypeCitationMarks() {
 }
 
 const components: Components = {
-  a: ({ children, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer">{children}</a>,
-  table: ({ children, ...props }) => <div className="markdown-table-wrap"><table {...props}>{children}</table></div>,
-  pre: ({ children, ...props }) => <pre className="markdown-code-block" {...props}>{children}</pre>,
+  a: ({ children, node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer">{children}</a>,
+  table: ({ children, node: _node, ...props }) => <div className="markdown-table-wrap"><table {...props}>{children}</table></div>,
+  pre: ({ children, node: _node, ...props }) => <pre className="markdown-code-block" {...props}>{children}</pre>,
 };
 
 export function MessageMarkdown({ content }: { content: string }) {
