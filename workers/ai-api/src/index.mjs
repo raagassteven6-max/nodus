@@ -456,7 +456,7 @@ const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 async function handleUpload(request, env, user) {
   const declaredLength = request.headers.get("content-length");
   if (declaredLength !== null) {
-    if (!/^\\d+$/.test(declaredLength)) throw new HttpError(400, "invalid_content_length");
+    if (!/^\d+$/.test(declaredLength)) throw new HttpError(400, "invalid_content_length");
     if (Number(declaredLength) > MAX_UPLOAD_BYTES + 1024 * 1024) throw new HttpError(413, "file_size_limit");
   }
 
@@ -473,7 +473,9 @@ async function handleUpload(request, env, user) {
   const ext = filename.split(".").pop()?.toLowerCase();
   const declaredMime = file.type || MIME_BY_EXT[ext];
   const bytes = new Uint8Array(await file.arrayBuffer());
-  let valid;\n  try { valid = await validateUpload({ bytes, filename, declaredMime }); }\n  catch (error) { throw new HttpError(400, error?.code ?? "invalid_file"); }
+  let valid;
+  try { valid = await validateUpload({ bytes, filename, declaredMime }); }
+  catch (error) { throw new HttpError(400, error?.code ?? "invalid_file"); }
   const id = crypto.randomUUID();
   const key = `${user.id}/original/${id}.${valid.extension}`;
   const hash = await sha256(bytes);
@@ -482,14 +484,14 @@ async function handleUpload(request, env, user) {
     method: "POST", prefer: "return=representation", token: user.token,
     body: {
       id, owner_id: user.id,
-      title: filename.replace(/\\.[^.]+$/, "").slice(0, 300) || filename,
+      title: filename.replace(/\.[^.]+$/, "").slice(0, 300) || filename,
       original_filename: filename, mime_type: valid.mimeType,
       file_size: valid.size, storage_object_key: key, sha256: hash, status: "uploading",
     },
   }))[0];
   if (!inserted?.id) throw new Error("document_record_create_failed");
 
-  const base = required(env.SUPABASE_URL, "SUPABASE_URL").replace(/\\/$/, "");
+  const base = required(env.SUPABASE_URL, "SUPABASE_URL").replace(/\/$/, "");
   const path = key.split("/").map(encodeURIComponent).join("/");
   const secret = required(env.SUPABASE_SERVICE_ROLE_KEY, "SUPABASE_SERVICE_ROLE_KEY");
   const headers = { apikey: secret, "content-type": valid.mimeType, "x-upsert": "false" };
