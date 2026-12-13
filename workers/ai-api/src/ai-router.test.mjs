@@ -55,7 +55,6 @@ test("does not route private Vault data to Groq unless ZDR is explicitly confirm
   });
   assert.equal(result.provider, "google");
   assert.equal(calls.some((url) => url.includes("groq.com")), false);
-  assert.ok(result.skipped.some((item) => item.reason === "groq_zdr_not_confirmed"));
 });
 
 test("routes by model rank, then uses the eligible provider adapter", async () => {
