@@ -1,6 +1,10 @@
 import mammoth from "mammoth";
 import { Buffer } from "node:buffer";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
+// Cloudflare Workers cannot start nested workers. Bundle PDF.js's worker module
+// into this Worker and expose its handler for PDF.js's in-process fallback.
+import * as pdfWorker from "pdfjs-dist/legacy/build/pdf.worker.mjs";
+globalThis.pdfjsWorker = pdfWorker;
 
 const MAX_PAGES = 1000;
 const MAX_CHARS = 5_000_000;
