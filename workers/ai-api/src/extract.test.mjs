@@ -10,8 +10,7 @@ function crc32(bytes) {
   }
   return (crc ^ 0xffffffff) >>> 0;
 }
-function makePdf() {
-  const stream = "BT /F1 12 Tf 72 720 Td (Nodus parser test) Tj ET";
+function makePdf(stream = "BT /F1 12 Tf 72 720 Td (Nodus parser test) Tj ET") {
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -65,6 +64,28 @@ test("extracts a real one-page PDF and preserves page lineage", async () => {
   assert.equal(result.structure.page_count, 1);
   assert.equal(result.parser, "pdfjs-dist");
 });
+
+test("uses Gemini OCR when a PDF has pages but no extractable text layer", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({
+      candidates: [{ finishReason: "STOP", content: { parts: [{ text: "[[PAGE:1]]\nOCR recovered Nodus content." }] } }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const result = await extractDocument(makePdf("q Q"), "pdf", { GEMINI_API_KEY: "test-key" }, fetchImpl);
+  assert.match(result.text, /OCR recovered Nodus content/);
+  assert.equal(result.parser, "pdfjs-dist+gemini-ocr");
+  assert.equal(result.structure.ocr_fallback, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /gemini-3\.8-flash:generateContent$/);
+  assert.equal(calls[0].body.contents[0].parts[0].inline_data.mime_type, "application/pdf");
+  assert.ok(calls[0].body.contents[0].parts[0].inline_data.data.length > 0);
+});
+test("reports a clear OCR-required error when a PDF has no text and Gemini is not configured", async () => {
+  await assert.rejects(extractDocument(makePdf("q Q"), "pdf"), /pdf_text_not_found_ocr_unavailable/);
+});
+
 test("extracts a deflated DOCX through Mammoth after ZIP integrity validation", async () => {
   const result = await extractDocument(await makeDocx(), "docx");
   assert.match(result.text, /Nodus DOCX parser test/);

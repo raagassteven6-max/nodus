@@ -77,6 +77,45 @@ test("prevents cross-user document ingestion and does not enqueue a job", async 
   } finally { globalThis.fetch = original; }
 });
 
+
+test("requeues a failed document for a fresh extraction pipeline", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const documentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ url: String(url), method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/documents" && (init.method ?? "GET") === "GET") {
+      return Response.json([{
+        id: documentId, owner_id: ownerId, title: "Scanned PDF", original_filename: "scanned.pdf",
+        mime_type: "application/pdf", file_size: 1000, storage_object_key: ownerId + "/original/" + documentId + ".pdf",
+        status: "failed", status_detail: "no_chunks_generated", updated_at: "2026-12-13T09:46:08.048Z",
+        sha256: "a".repeat(64), deleted_at: null,
+      }]);
+    }
+    if (parsed.pathname === "/rest/v1/processing_jobs" && init.method === "POST") return Response.json([{ id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" }], { status: 201 });
+    if (parsed.pathname === "/rest/v1/documents" && init.method === "PATCH") return Response.json([{ id: documentId, status: "extracting" }]);
+    throw new Error("unexpected_mock_route " + parsed.pathname + " " + (init.method ?? "GET"));
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/documents/ingest", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ documentId }),
+    }), env);
+    assert.equal(response.status, 202);
+    assert.deepEqual(await response.json(), { documentId, status: "queued" });
+    const job = calls.find((call) => call.url.includes("/processing_jobs"));
+    assert.equal(job.body.idempotency_key, "nodus:" + documentId + ":extract:retry-1797155168048");
+    assert.equal(job.body.checkpoint.pipeline_key, "retry-1797155168048");
+    const patch = calls.find((call) => call.method === "PATCH");
+    assert.equal(patch.body.status, "extracting");
+    assert.equal(patch.body.status_detail, null);
+  } finally { globalThis.fetch = original; }
+});
+
 test("returns CORS headers only to configured origins", async () => {
   const original = globalThis.fetch;
   globalThis.fetch = async () => Response.json({ ok: true });
