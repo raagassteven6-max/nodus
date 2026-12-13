@@ -111,7 +111,12 @@ jobs:
                 corsOriginMatches: label.includes("CORS") ? allowOrigin === origin || allowOrigin === "*" : undefined,
                 corsMethods: label.includes("CORS") ? allowMethods : undefined,
               }));
-              if (label === "REST table access" && !response.ok) throw new Error("Supabase rejected the public key for Vault REST access.");
+              if (label === "REST table access" && !response.ok && !(response.status === 401 && responseBody.code === "42501")) {
+                throw new Error("Supabase rejected the public key for Vault REST access.");
+              }
+              if (label === "REST table access" && response.status === 401 && responseBody.code === "42501") {
+                console.log("Vault REST denies the unauthenticated anon role as expected; owner-scoped reads require a signed-in user.");
+              }
               if (!response.ok && response.status >= 500) throw new Error(`${label} returned server error`);
               if (label.includes("CORS") && !(allowOrigin === origin || allowOrigin === "*")) {
                 throw new Error("Supabase Auth CORS does not allow the deployed Nodus origin.");
