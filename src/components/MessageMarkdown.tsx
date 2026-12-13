@@ -1,6 +1,6 @@
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { Element, Root } from "hast";
+import type { Root } from "hast";
 
 /**
  * Convert plain citation markers into superscripts after Markdown parsing.
@@ -8,18 +8,18 @@ import type { Element, Root } from "hast";
  */
 function rehypeCitationMarks() {
   return (tree: Root) => {
-    const walk = (node: Element | Root, inCode = false) => {
+    const walk = (node: any, inCode = false) => {
       const isCode = node.type === "element" && (node.tagName === "code" || node.tagName === "pre");
       const codeContext = inCode || isCode;
       if (!("children" in node) || !Array.isArray(node.children)) return;
-      const next: typeof node.children = [];
+      const next: any[] = [];
       for (const child of node.children) {
         if (child.type === "text" && !codeContext) {
           const parts = child.value.split(/(\[\d+(?:\s*,\s*\d+)*\])/g);
           for (const part of parts) {
             if (!part) continue;
             if (/^\[\d+(?:\s*,\s*\d+)*\]$/.test(part)) {
-              next.push({ type: "element", tagName: "sup", properties: { className: ["citation-mark"] }, children: [{ type: "text", value: part }] } as Element);
+              next.push({ type: "element", tagName: "sup", properties: { className: ["citation-mark"] }, children: [{ type: "text", value: part }] });
             } else {
               next.push({ type: "text", value: part });
             }
