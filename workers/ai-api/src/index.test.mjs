@@ -487,6 +487,7 @@ test("uploads a validated private Vault file through the authenticated API Worke
     const parsed = new URL(String(url));
     calls.push({ path: parsed.pathname, method: init.method ?? "GET", headers: init.headers, body: init.body });
     if (parsed.pathname.endsWith("/auth/v1/user")) return Response.json({ id: userId });
+    if (parsed.pathname.endsWith("/rest/v1/documents") && (init.method ?? "GET") === "GET") return Response.json([]);
     if (parsed.pathname.endsWith("/rest/v1/documents") && init.method === "POST") {
       const row = JSON.parse(init.body);
       createdId = row.id;
