@@ -1,0 +1,478 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker from "./index.mjs";
+
+const env = {
+  SUPABASE_URL: "https://staging.example.supabase.co",
+  SUPABASE_ANON_KEY: "anon-test-key",
+  SUPABASE_SERVICE_ROLE_KEY: "sb_secret_test_key",
+  ALLOWED_ORIGINS: "https://app.example.test",
+};
+
+test("rejects unauthenticated chat requests before database access", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error("should_not_fetch"); };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: "00000000-0000-4000-8000-000000000001", message: "hello" }),
+    }), env);
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: "authentication_required" });
+    assert.equal(calls, 0);
+  } finally { globalThis.fetch = original; }
+});
+
+test("prevents cross-user conversation access", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    if (String(url).includes("/rest/v1/conversations?")) return Response.json([]);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        message: "private data",
+        scope: "vault",
+        idempotencyKey: "cross-user-test-0001",
+      }),
+    }), env);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: "conversation_not_found" });
+    const query = new URL(calls.find((c) => c.url.includes("/rest/v1/conversations?")).url).searchParams;
+    assert.equal(query.get("owner_id"), "eq.aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    assert.equal(calls.length, 2);
+  } finally { globalThis.fetch = original; }
+});
+
+test("prevents cross-user document ingestion and does not enqueue a job", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    if (String(url).includes("/rest/v1/documents?")) return Response.json([]);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/documents/ingest", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ documentId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }),
+    }), env);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: "document_not_found" });
+    assert.equal(calls.some((c) => c.url.includes("/processing_jobs")), false);
+  } finally { globalThis.fetch = original; }
+});
+
+test("returns CORS headers only to configured origins", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: true });
+  try {
+    const allowed = await worker.fetch(new Request("https://api.example.test/health", {
+      headers: { origin: "https://app.example.test" },
+    }), env);
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers.get("access-control-allow-origin"), "https://app.example.test");
+    const blocked = await worker.fetch(new Request("https://api.example.test/health", {
+      headers: { origin: "https://attacker.example" },
+    }), env);
+    assert.equal(blocked.status, 403);
+  } finally { globalThis.fetch = original; }
+});
+
+test("scheduled queue poll safely treats an empty queue as no work", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (String(url).includes("/rpc/claim_job")) return Response.json(null);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, env, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].includes("/rpc/claim_job"));
+  } finally { globalThis.fetch = original; }
+});
+
+
+test("rejects chunked request bodies over the limit without buffering the full body", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    throw new Error("database_must_not_be_reached");
+  };
+  try {
+    const payload = new Uint8Array(70 * 1024).fill(65);
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(payload.subarray(0, 32 * 1024));
+        controller.enqueue(payload.subarray(32 * 1024));
+        controller.close();
+      },
+    });
+    const response = await worker.fetch(new Request("https://api.example.test/v1/conversations", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body,
+      duplex: "half",
+    }), env);
+    assert.equal(response.status, 413);
+    assert.deepEqual(await response.json(), { error: "request_too_large" });
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = original; }
+});
+
+
+test("rejects workspace retrieval against a vault conversation", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    if (String(url).includes("/rest/v1/conversations?")) {
+      return Response.json([{ id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", workspace_id: null }]);
+    }
+    throw new Error("must_not_reach_messages_or_retrieval");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        message: "workspace question",
+        scope: "workspace",
+        workspaceId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        idempotencyKey: "workspace-scope-test-01",
+      }),
+    }), env);
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: "workspace_mismatch" });
+    assert.equal(calls.length, 2);
+  } finally { globalThis.fetch = original; }
+});
+
+
+test("stops a claimed job when lease renewal rejects its fencing token", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path.endsWith("/rpc/claim_job")) {
+      if (calls.filter((p) => p.endsWith("/rpc/claim_job")).length === 1) {
+        return Response.json({
+          id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          claim_token: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+          job_type: "verify",
+          target_id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+          owner_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          checkpoint: {},
+        });
+      }
+      return Response.json(null);
+    }
+    if (path.endsWith("/rpc/checkpoint_job")) return Response.json(false);
+    if (path.endsWith("/rpc/fail_job")) return Response.json(false);
+    throw new Error("stale_worker_must_not_write");
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, env, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    assert.equal(calls.filter((p) => p.endsWith("/rpc/checkpoint_job")).length, 1);
+    assert.equal(calls.filter((p) => p.endsWith("/rpc/fail_job")).length, 1);
+    assert.equal(calls.some((p) => /documents|chunks|chunk_embeddings|document_contents|storage/.test(p)), false);
+  } finally { globalThis.fetch = original; }
+});
+
+test("rejects malformed Content-Length values instead of treating them as valid numbers", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    if (String(url).endsWith("/auth/v1/user")) {
+      return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    }
+    throw new Error("database_must_not_be_reached");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/conversations", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer user-jwt",
+        "content-type": "application/json",
+        "content-length": "not-a-number",
+      },
+      body: "{}",
+    }), env);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_content_length" });
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = original; }
+});
+
+
+test("verifies embedding coverage across paginated result sets beyond the PostgREST row cap", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const jobId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const token = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const docId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    const path = parsed.pathname;
+    calls.push({ path, method: init.method ?? "GET", offset: parsed.searchParams.get("offset") });
+    if (path.endsWith("/rpc/claim_job")) {
+      if (calls.filter((c) => c.path.endsWith("/rpc/claim_job")).length === 1) {
+        return Response.json({
+          id: jobId, claim_token: token, job_type: "verify", target_id: docId,
+          owner_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", checkpoint: {},
+        });
+      }
+      return Response.json(null);
+    }
+    if (path.endsWith("/rpc/checkpoint_job")) return Response.json(true);
+    if (path.endsWith("/rpc/complete_job")) return Response.json(true);
+    if (path.endsWith("/rpc/set_document_status_for_job")) return Response.json(true);
+    if (path.endsWith("/rest/v1/chunks")) {
+      const offset = Number(parsed.searchParams.get("offset") ?? 0);
+      return Response.json(Array.from({ length: Math.min(500, 1200 - offset) }, (_, i) => ({ id: `chunk-${offset + i}` })));
+    }
+    if (path.endsWith("/rest/v1/chunk_embeddings")) {
+      const offset = Number(parsed.searchParams.get("offset") ?? 0);
+      return Response.json(Array.from({ length: Math.min(500, 1200 - offset) }, (_, i) => ({
+        chunk_id: `chunk-${offset + i}`, model_id: "gemini-embedding-2",
+        provider: "google", dimensions: 768, input_format_version: "nodus-embedding-v1",
+      })));
+    }
+    if (path.endsWith("/rest/v1/documents") && init.method === "PATCH") return Response.json([{ id: docId, status: "ready" }]);
+    throw new Error(`unexpected_route_${path}`);
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, env, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    const chunkPages = calls.filter((c) => c.path.endsWith("/rest/v1/chunks"));
+    const embeddingPages = calls.filter((c) => c.path.endsWith("/rest/v1/chunk_embeddings"));
+    assert.deepEqual(chunkPages.map((c) => c.offset), ["0", "500", "1000"]);
+    assert.deepEqual(embeddingPages.map((c) => c.offset), ["0", "500", "1000"]);
+    assert.equal(calls.some((c) => c.path.endsWith("/rpc/complete_job")), true);
+    assert.equal(calls.some((c) => c.path.endsWith("/rpc/set_document_status_for_job")), true);
+  } finally { globalThis.fetch = original; }
+});
+
+
+test("marks a user message failed when all private-data providers fail", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const conversationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const messageId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ path: parsed.pathname, method: init.method ?? "GET", body: init.body });
+    if (parsed.pathname.endsWith("/auth/v1/user")) return Response.json({ id: userId });
+    if (parsed.pathname.endsWith("/rest/v1/conversations")) {
+      return Response.json([{ id: conversationId, workspace_id: null }]);
+    }
+    if (parsed.pathname.endsWith("/rest/v1/messages") && (init.method ?? "GET") === "GET") {
+      return Response.json([]);
+    }
+    if (parsed.pathname.endsWith("/rest/v1/messages") && init.method === "POST") {
+      return Response.json([{ id: messageId, content: "test question", status: "processing" }]);
+    }
+    if (parsed.pathname.endsWith("/rpc/search_chunks_keyword")) return Response.json([]);
+    if (parsed.pathname.endsWith("/rest/v1/messages") && init.method === "PATCH") return Response.json([]);
+    throw new Error(`unexpected_route_${parsed.pathname}`);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId, message: "test question", scope: "vault",
+        idempotencyKey: "provider-failure-test-001",
+      }),
+    }), env);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "ai_provider_unavailable" });
+    const failurePatches = calls.filter((c) => c.method === "PATCH" && c.path.endsWith("/rest/v1/messages"));
+    assert.ok(failurePatches.some((c) => JSON.parse(c.body).status === "failed"));
+  } finally { globalThis.fetch = original; }
+});
+
+test("persists retrieved sources separately from sources actually cited", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const conversationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const userMessageId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const answerId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const sources = [
+    { chunk_id: "chunk-1", document_id: "doc-1", page_start: 1, page_end: 1, heading_path: "Intro", content: "Evidence one" },
+    { chunk_id: "chunk-2", document_id: "doc-2", page_start: 2, page_end: 2, heading_path: "Details", content: "Evidence two" },
+  ];
+  let sourceInsert;
+  let assistantInsert;
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    const path = parsed.pathname;
+    calls.push({ path, method: init.method ?? "GET", body: init.body });
+    if (path.endsWith("/auth/v1/user")) return Response.json({ id: userId });
+    if (path.endsWith("/rest/v1/conversations")) {
+      if (init.method === "PATCH") return Response.json([{ id: conversationId }]);
+      return Response.json([{ id: conversationId, workspace_id: null }]);
+    }
+    if (path.endsWith("/rest/v1/messages")) {
+      if ((init.method ?? "GET") === "GET") return Response.json([]);
+      if (init.method === "POST") {
+        const body = JSON.parse(init.body);
+        if (body.role === "user") return Response.json([{ id: userMessageId, ...body }]);
+        assistantInsert = body;
+        return Response.json([{ id: answerId, ...body }]);
+      }
+      if (init.method === "PATCH") {
+        if (parsed.searchParams.get("id") === `eq.${answerId}`) return Response.json([{ id: answerId, status: "completed" }]);
+        return Response.json([{ id: userMessageId, status: "completed" }]);
+      }
+    }
+    if (path.endsWith("/rpc/search_chunks_vector")) return Response.json(sources);
+    if (path.endsWith("/rpc/search_chunks_keyword")) return Response.json([]);
+    if (path.endsWith("/rpc/record_message_context")) return Response.json(true);
+    if (path.includes("/models/gemini-embedding-2:embedContent")) {
+      return Response.json({ embedding: { values: Array(768).fill(0.1) } });
+    }
+    if (path.includes("/models/gemini-3.8-flash:generateContent")) {
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Evidence supports this. [1]" }] } }] });
+    }
+    if (path.endsWith("/rest/v1/message_sources") && init.method === "POST") {
+      sourceInsert = JSON.parse(init.body);
+      return Response.json([]);
+    }
+    throw new Error(`unexpected_route_${path}`);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId, message: "Which source supports this?", scope: "vault",
+        idempotencyKey: "citation-lineage-test-001",
+      }),
+    }), { ...env, GEMINI_API_KEY: "test-key" });
+    assert.equal(response.status, 200);
+    assert.deepEqual(sourceInsert.map((row) => row.cited), [true, false]);
+    assert.deepEqual(sourceInsert.map((row) => row.citation_order), [1, null]);
+    assert.equal(assistantInsert.status, "processing");
+    assert.ok(calls.some((c) => c.method === "PATCH" && c.path.endsWith("/rest/v1/messages")));
+  } finally { globalThis.fetch = original; }
+});
+
+
+test("drains a bounded batch of independent queue jobs per scheduled tick", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  let claimed = 0;
+  globalThis.fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path.endsWith("/rpc/claim_job")) {
+      claimed += 1;
+      if (claimed > 4) return Response.json(null);
+      return Response.json({
+        id: `dddddddd-dddd-4ddd-8ddd-${String(claimed).padStart(12, "0")}`,
+        claim_token: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        job_type: "verify",
+        target_id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        owner_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        checkpoint: {},
+      });
+    }
+    if (path.endsWith("/rpc/checkpoint_job")) return Response.json(false);
+    if (path.endsWith("/rpc/fail_job")) return Response.json(false);
+    throw new Error("a stale claim must stop before any stage write");
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, env, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    assert.equal(claimed, 4);
+    assert.equal(calls.filter((path) => path.endsWith("/rpc/checkpoint_job")).length, 4);
+    assert.equal(calls.some((path) => /documents|chunks|chunk_embeddings|document_contents|storage/.test(path)), false);
+  } finally { globalThis.fetch = original; }
+});
+
+
+test("processes 32 document chunks with one Google batch request and one atomic fenced write", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const jobId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const token = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const docId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  let batchWrite;
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    const path = parsed.pathname;
+    calls.push({ path, method: init.method ?? "GET", body: init.body });
+    if (path.endsWith("/rpc/claim_job")) {
+      if (calls.filter((c) => c.path.endsWith("/rpc/claim_job")).length === 1) {
+        return Response.json({
+          id: jobId, claim_token: token, job_type: "embed", target_id: docId,
+          owner_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", checkpoint: { offset: 0 },
+        });
+      }
+      return Response.json(null);
+    }
+    if (path.endsWith("/rpc/checkpoint_job")) return Response.json(true);
+    if (path.endsWith("/rpc/write_embeddings_for_job")) {
+      batchWrite = JSON.parse(init.body);
+      return Response.json(true);
+    }
+    if (path.endsWith("/rpc/enqueue_job_for_job")) return Response.json(true);
+    if (path.endsWith("/rpc/complete_job")) return Response.json(true);
+    if (path.endsWith("/rest/v1/chunks")) {
+      return Response.json(Array.from({ length: 32 }, (_, i) => ({ id: `chunk-${i}`, content: `text ${i}` })));
+    }
+    if (path.endsWith("/models/gemini-embedding-2:batchEmbedContents")) {
+      const request = JSON.parse(init.body);
+      assert.equal(request.requests.length, 32);
+      return Response.json({ embeddings: request.requests.map((_, i) => ({ values: Array(768).fill(i / 100) })) });
+    }
+    throw new Error(`unexpected_route_${path}`);
+  };
+  try {
+    const pending = [];
+    worker.scheduled({}, { ...env, GEMINI_API_KEY: "test-key" }, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+    assert.equal(batchWrite.p_rows.length, 32);
+    assert.ok(batchWrite.p_rows.every((row) => row.provider === "google" && row.dimensions === 768));
+    assert.ok(batchWrite.p_rows.every((row) => row.input_format_version === "nodus-embedding-v1"));
+    assert.equal(calls.filter((c) => c.path.endsWith("/models/gemini-embedding-2:batchEmbedContents")).length, 1);
+    assert.equal(calls.filter((c) => c.path.endsWith("/rpc/write_embeddings_for_job")).length, 1);
+    assert.equal(calls.filter((c) => c.path.endsWith("/rpc/enqueue_job_for_job")).length, 1);
+    assert.equal(calls.filter((c) => c.path.endsWith("/rpc/complete_job")).length, 1);
+  } finally { globalThis.fetch = original; }
+});
