@@ -524,6 +524,51 @@ test("uploads a validated private Vault file through the authenticated API Worke
   } finally { globalThis.fetch = original; }
 });
 
+test("recovers a duplicate file whose previous failed record never reached Storage", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const documentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const storageKey = userId + "/original/" + documentId + ".txt";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ path: parsed.pathname, method: init.method ?? "GET", headers: init.headers, body: init.body });
+    if (parsed.pathname.endsWith("/auth/v1/user")) return Response.json({ id: userId });
+    if (parsed.pathname.endsWith("/rest/v1/documents") && (init.method ?? "GET") === "GET") {
+      assert.equal(parsed.searchParams.get("sha256")?.startsWith("eq."), true);
+      return Response.json([{
+        id: documentId, status: "failed",
+        status_detail: "Recovery: original upload did not reach Supabase Storage. No matching storage object, processing job, or Storage request log was found.",
+        storage_object_key: storageKey,
+      }]);
+    }
+    if (parsed.pathname.endsWith("/storage/v1/object/vault/" + storageKey)) {
+      assert.equal(init.method, "POST");
+      assert.equal(new Headers(init.headers).get("x-upsert"), "true");
+      assert.equal(new TextDecoder().decode(init.body), "same content");
+      return Response.json({ Key: storageKey });
+    }
+    if (parsed.pathname.endsWith("/rest/v1/documents") && init.method === "PATCH") {
+      assert.deepEqual(JSON.parse(init.body), { status: "uploaded", status_detail: null });
+      return Response.json([{ id: documentId, status: "uploaded" }]);
+    }
+    throw new Error("unexpected_mock_route_" + parsed.pathname);
+  };
+  try {
+    const form = new FormData();
+    form.append("file", new Blob(["same content"], { type: "text/plain" }), "previously-failed.txt");
+    const response = await worker.fetch(new Request("https://api.example.test/v1/documents/upload", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", origin: "https://app.example.test" },
+      body: form,
+    }), env);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { documentId, status: "uploaded" });
+    assert.equal(calls.some((call) => call.path.endsWith("/rest/v1/documents") && call.method === "POST"), false);
+    assert.equal(calls.filter((call) => call.path.includes("/storage/v1/object/")).length, 1);
+  } finally { globalThis.fetch = original; }
+});
+
 test("rejects invalid Vault file contents before creating a document or writing Storage", async () => {
   const original = globalThis.fetch;
   const calls = [];
