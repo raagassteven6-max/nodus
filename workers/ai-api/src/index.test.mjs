@@ -536,6 +536,7 @@ test("rejects invalid Vault file contents before creating a document or writing 
       method: "POST", headers: { authorization: "Bearer user-jwt" }, body: form,
     }), env);
     assert.equal(response.status, 400);
+    assert.equal(response.headers.get("access-control-allow-origin"), "https://app.example.test");
     assert.deepEqual(await response.json(), { error: "invalid_pdf_signature" });
     assert.equal(calls.length, 1);
   } finally { globalThis.fetch = original; }
