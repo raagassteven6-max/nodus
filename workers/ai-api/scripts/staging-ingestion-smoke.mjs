@@ -183,6 +183,14 @@ try {
   failed = error;
 } finally {
   const cleanupErrors = [];
+  // Remove extraction objects left by the two earlier failed runs; both prefixes belong
+  // to temporary Auth users created by this smoke test and are not user data.
+  for (const prefix of [
+    "775f4a87-480e-445c-b5fa-77ffd84c69e7/extracted/5e8e4f4a-647c-4df7-ba9e-f259f3dbdcce/",
+    "f3ccf6bf-6e5b-4f77-8f2f-182b4a5dfb4f/extracted/f241f039-cd44-46e1-aa0d-01dc1dbac0b3/",
+  ]) {
+    try { await storageDelete(prefix); } catch { cleanupErrors.push("previous_failed_run_extraction_cleanup_failed"); }
+  }
   if (extractedKey) {
     try { await storageDelete(extractedKey); } catch { cleanupErrors.push("extracted_object_cleanup_failed"); }
   }
