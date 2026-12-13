@@ -689,9 +689,17 @@ function addHeaders(response, headers) {
   return new Response(response.body, { status: response.status, headers: merged });
 }
 export default {
-  async fetch(request, env) {
-    try { return await handle(request, env); }
-    catch (error) {
+  async fetch(request, env, ctx) {
+    try {
+      const response = await handle(request, env);
+      if (request.method === "POST" && new URL(request.url).pathname === "/v1/documents/ingest" && response.status === 202) {
+        ctx?.waitUntil?.(drainQueue(env, MAX_JOBS_PER_TICK).catch((error) => {
+          const code = error instanceof Error ? error.message : "worker_failed";
+          try { console.error("nodus_ai_ingest_drain_error", { code: code.slice(0, 120) }); } catch {}
+        }));
+      }
+      return response;
+    } catch (error) {
       const status = error instanceof HttpError ? error.status : error instanceof RetryableError ? 503 : 500;
       const code = error instanceof HttpError ? error.code : error instanceof RetryableError ? "temporary_backend_failure" : "internal_error";
       try { console.error("nodus_ai_api_error", { code, status, path: new URL(request.url).pathname }); } catch {}
