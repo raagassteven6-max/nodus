@@ -104,11 +104,10 @@ function accountFor(env, provider) {
 function taskFor(input, options) {
   if (["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"].includes(options.task)) return options.task;
   const userText = (input.messages ?? []).filter((m) => m.role === "user").map((m) => m.content).join("\n").toLowerCase();
-  const allText = `${input.system ?? ""}\n${userText}`.toLowerCase();
-  if (/extract|return (only )?(json|csv)|structured data|fields? from|classify these/.test(allText)) return "extraction";
-  if (/summari[sz]e|tl;dr|key takeaways|executive summary/.test(allText)) return "summarization";
-  if (/document|attached file|uploaded file|according to (the )?(file|document)|in the vault|sources? say|cite/.test(allText) || userText.length > 7000) return "document_analysis";
-  if (/prove|derive|step by step|reason through|debug|root cause|architecture|trade-?offs|compare .*design/.test(allText)) return "reasoning";
+  if (/extract|return (only )?(json|csv)|structured data|fields? from|classify these/.test(userText)) return "extraction";
+  if (/summari[sz]e|tl;dr|key takeaways|executive summary/.test(userText)) return "summarization";
+  if (/document|attached file|uploaded file|according to (the )?(file|document)|in the vault|sources? say|cite/.test(userText) || userText.length > 7000 || String(input.system ?? "").length > 9000) return "document_analysis";
+  if (/prove|derive|step by step|reason through|debug|root cause|architecture|trade-?offs|compare .*design/.test(userText)) return "reasoning";
   if (/what is|who is|when did|where is|how does|why does|explain/.test(userText)) return "qa";
   return "conversation";
 }
