@@ -59,7 +59,7 @@ async function rest(env, path, { method = "GET", body, prefer, token, raw = fals
   });
   if (!response.ok) {
     const text = await response.text();
-    if ([408, 409, 425, 429].includes(response.status) || response.status >= 500) {
+    if ([408, 425, 429].includes(response.status) || response.status >= 500) {
       throw new RetryableError(`supabase_http_${response.status}`);
     }
     throw new HttpError(response.status, `supabase_http_${response.status}`);
@@ -479,6 +479,43 @@ async function handleUpload(request, env, user) {
   const id = crypto.randomUUID();
   const key = `${user.id}/original/${id}.${valid.extension}`;
   const hash = await sha256(bytes);
+
+  // A failed earlier upload may already own this content hash. Recover that
+  // document instead of letting the unique owner/hash index surface as a 503.
+  const duplicateQuery = new URLSearchParams({
+    select: "id,status,status_detail,storage_object_key",
+    owner_id: `eq.${user.id}`,
+    sha256: `eq.${hash}`,
+    deleted_at: "is.null",
+    limit: "1",
+  });
+  const duplicate = rows(await rest(env, `/rest/v1/documents?${duplicateQuery}`, { token: user.token }))[0];
+  if (duplicate) {
+    if (["uploading", "uploaded", "extracting", "indexing", "ready", "ready_keyword_only"].includes(duplicate.status)) {
+      return json({ documentId: duplicate.id, status: duplicate.status }, 200);
+    }
+    const recoverable = duplicate.status === "failed" &&
+      String(duplicate.status_detail ?? "").startsWith("Recovery: original upload did not reach Supabase Storage.") &&
+      safeKey(duplicate.storage_object_key, user.id, duplicate.id);
+    if (!recoverable) throw new HttpError(409, "duplicate_document_exists");
+
+    const base = required(env.SUPABASE_URL, "SUPABASE_URL").replace(/\/$/, "");
+    const path = duplicate.storage_object_key.split("/").map(encodeURIComponent).join("/");
+    const secret = required(env.SUPABASE_SERVICE_ROLE_KEY, "SUPABASE_SERVICE_ROLE_KEY");
+    const headers = { apikey: secret, "content-type": valid.mimeType, "x-upsert": "true" };
+    if (!secret.startsWith("sb_secret_")) headers.authorization = `Bearer ${secret}`;
+    const restored = await fetch(`${base}/storage/v1/object/vault/${path}`, {
+      method: "POST", headers, body: bytes,
+    });
+    if (!restored.ok) {
+      if ([408, 429].includes(restored.status) || restored.status >= 500) {
+        throw new RetryableError(`storage_upload_${restored.status}`);
+      }
+      throw new HttpError(502, "storage_upload_failed");
+    }
+    await patchDocument(env, duplicate.id, user.id, { status: "uploaded", status_detail: null });
+    return json({ documentId: duplicate.id, status: "uploaded" }, 200);
+  }
 
   const inserted = rows(await rest(env, "/rest/v1/documents", {
     method: "POST", prefer: "return=representation", token: user.token,
