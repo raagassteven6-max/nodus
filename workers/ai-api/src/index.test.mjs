@@ -533,7 +533,7 @@ test("rejects invalid Vault file contents before creating a document or writing 
     const form = new FormData();
     form.append("file", new Blob(["not a PDF"], { type: "application/pdf" }), "bad.pdf");
     const response = await worker.fetch(new Request("https://api.example.test/v1/documents/upload", {
-      method: "POST", headers: { authorization: "Bearer user-jwt" }, body: form,
+      method: "POST", headers: { authorization: "Bearer user-jwt", origin: "https://app.example.test" }, body: form,
     }), env);
     assert.equal(response.status, 400);
     assert.equal(response.headers.get("access-control-allow-origin"), "https://app.example.test");
