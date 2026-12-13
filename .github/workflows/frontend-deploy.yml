@@ -46,8 +46,47 @@ jobs:
           if (!/^https:\/\//i.test(url)) throw new Error("VITE_SUPABASE_URL must be an HTTPS URL.");
           console.log("Public Supabase build configuration is present; values redacted.");
           NODE
+      - name: Validate public Supabase build configuration
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          const url = process.env.VITE_SUPABASE_URL?.trim();
+          const anon = process.env.VITE_SUPABASE_ANON_KEY?.trim();
+          if (!url || !anon) {
+            throw new Error("Missing GitHub Actions environment secrets: VITE_SUPABASE_URL and/or VITE_SUPABASE_ANON_KEY. Add the public Nodus Supabase project URL and anon/publishable key to the nodus-staging environment.");
+          }
+          if (!/^https:\\/\\/[a-z0-9-]+\\.supabase\\.co\\/?$/i.test(url)) {
+            throw new Error("VITE_SUPABASE_URL is not a valid Supabase project URL.");
+          }
+          console.log("Public Supabase build configuration is present and valid (values redacted).");
+          NODE
       - name: Build production assets
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_NODUS_API_URL: https://nodus-ai-api.stevenedwardraagas.workers.dev
         run: npm run build
+      - name: Verify Supabase config and Markdown renderer in built assets
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, readdirSync } from "node:fs";
+          const files = readdirSync("dist/assets").filter((name) => name.endsWith(".js"));
+          const bundle = files.map((name) => readFileSync(`dist/assets/${name}`, "utf8")).join("\\n");
+          const url = process.env.VITE_SUPABASE_URL;
+          const anon = process.env.VITE_SUPABASE_ANON_KEY;
+          if (!url || !anon || !bundle.includes(url) || !bundle.includes(anon)) {
+            throw new Error("Built frontend bundle is missing public Supabase configuration.");
+          }
+          if (!bundle.includes("remark-gfm") && !bundle.includes("react-markdown")) {
+            throw new Error("Built frontend bundle is missing the Markdown renderer.");
+          }
+          console.log("Built assets contain Supabase configuration and Markdown renderer (credential values redacted).");
+          NODE
         env:
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
