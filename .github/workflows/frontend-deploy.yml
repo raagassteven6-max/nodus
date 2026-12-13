@@ -47,10 +47,26 @@ jobs:
           if (!/^https:\/\//i.test(url)) throw new Error("VITE_SUPABASE_URL must be an HTTPS URL.");
           console.log("Public Supabase build configuration is present; values redacted.");
           NODE
-      - name: Diagnose Supabase Auth, REST and browser CORS
+      - name: Normalize and export Supabase build configuration
         env:
-          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
+          SUPABASE_URL_INPUT: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
+          SUPABASE_ANON_INPUT: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from "node:fs";
+          const raw = process.env.SUPABASE_URL_INPUT?.trim();
+          const anon = process.env.SUPABASE_ANON_INPUT?.trim();
+          if (!raw || !anon) throw new Error("Missing public Supabase configuration.");
+          const parsed = new URL(raw);
+          if (parsed.hostname.endsWith(".supabase.com")) {
+            parsed.hostname = parsed.hostname.replace(/\\.supabase\\.com$/, ".supabase.co");
+          }
+          if (parsed.protocol !== "https:") throw new Error("Supabase URL must use HTTPS.");
+          const normalized = parsed.toString().replace(/\\/$/, "");
+          appendFileSync(process.env.GITHUB_ENV, `VITE_SUPABASE_URL=${normalized}\\nVITE_SUPABASE_ANON_KEY=${anon}\\n`);
+          console.log(JSON.stringify({ check: "Supabase URL normalization", host: parsed.host, correctedLegacyDomain: raw !== normalized }));
+          NODE
+      - name: Diagnose Supabase Auth, REST and browser CORS
         run: |
           node --input-type=module <<'NODE'
           let base = process.env.VITE_SUPABASE_URL?.trim();
@@ -97,13 +113,8 @@ jobs:
       - name: Build production assets
         run: npm run build
         env:
-          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
           VITE_NODUS_API_URL: https://nodus-ai-api.stevenedwardraagas.workers.dev
       - name: Verify Supabase configuration in built assets
-        env:
-          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
         run: |
           node --input-type=module <<'NODE'
           import { readFileSync, readdirSync } from "node:fs";
