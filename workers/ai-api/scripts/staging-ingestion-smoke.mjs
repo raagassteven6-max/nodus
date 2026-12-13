@@ -129,6 +129,20 @@ try {
     throw new Error("actual_docx_expected_content_missing_from_chunks");
   }
 
+  const keywordProbe = await request(`${base}/rest/v1/rpc/search_chunks_keyword`, {
+    method: "POST",
+    headers: { ...publicHeaders, authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify({
+      query_text: "ambient mana Slayer Arts PDMB",
+      scope: "vault",
+      p_workspace_id: null,
+      match_count: 8,
+    }),
+  }, [200]);
+  const keywordRows = Array.isArray(keywordProbe.body) ? keywordProbe.body : [];
+  const keywordHits = keywordRows.filter(row => row.document_id === documentId).length;
+  if (keywordHits < 1) throw new Error(`actual_docx_keyword_retrieval_empty_rows_${keywordRows.length}`);
+
   const embeddingsQ = new URLSearchParams({ select: "chunk_id,model_id,provider,dimensions", document_id: `eq.${documentId}`, owner_id: `eq.${userId}` });
   const embeddings = await rest(`chunk_embeddings?${embeddingsQ}`);
   const embeddedIds = new Set((embeddings.body ?? []).filter(e => e.provider === "google" && e.dimensions === 768).map(e => e.chunk_id));
