@@ -21,7 +21,7 @@ async function extractPdfWithOcr(bytes, pageCount, env, fetchImpl) {
   if (!key) throw new Error("pdf_text_not_found_ocr_unavailable");
   const model = String(env.PDF_OCR_MODEL || "gemini-3.8-flash").trim();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort("pdf OCR timeout"), 30_000);
+  const timer = setTimeout(() => controller.abort("pdf OCR timeout"), 120_000);
   try {
     const response = await fetchImpl("https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent", {
       method: "POST",
