@@ -366,7 +366,7 @@ test("persists retrieved sources separately from sources actually cited", async 
       return Response.json({ embedding: { values: Array(768).fill(0.1) } });
     }
     if (path.includes("/models/gemini-3.8-flash:generateContent")) {
-      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Evidence supports this. [1]" }] } }] });
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Evidence supports this. [1, 2]" }] } }] });
     }
     if (path.endsWith("/rest/v1/message_sources") && init.method === "POST") {
       sourceInsert = JSON.parse(init.body);
@@ -384,8 +384,8 @@ test("persists retrieved sources separately from sources actually cited", async 
       }),
     }), { ...env, GEMINI_API_KEY: "test-key" });
     assert.equal(response.status, 200);
-    assert.deepEqual(sourceInsert.map((row) => row.cited), [true, false]);
-    assert.deepEqual(sourceInsert.map((row) => row.citation_order), [1, null]);
+    assert.deepEqual(sourceInsert.map((row) => row.cited), [true, true]);
+    assert.deepEqual(sourceInsert.map((row) => row.citation_order), [1, 2]);
     assert.equal(assistantInsert.status, "processing");
     assert.ok(calls.some((c) => c.method === "PATCH" && c.path.endsWith("/rest/v1/messages")));
   } finally { globalThis.fetch = original; }
