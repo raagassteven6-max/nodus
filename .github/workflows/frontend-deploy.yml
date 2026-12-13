@@ -57,6 +57,8 @@ jobs:
           while (base?.endsWith("/")) base = base.slice(0, -1);
           const key = process.env.VITE_SUPABASE_ANON_KEY?.trim();
           const origin = "https://nodus.stevenedwardraagas.workers.dev";
+          const targetHost = new URL(base).host;
+          console.log(JSON.stringify({ check: "Supabase target host", host: targetHost }));
           if (!base || !key) throw new Error("Supabase public configuration missing; values redacted.");
           for (const [label, url, init] of [
             ["Auth settings", `${base}/auth/v1/settings`, { headers: { apikey: key } }],
@@ -76,6 +78,7 @@ jobs:
               const allowMethods = response.headers.get("access-control-allow-methods");
               console.log(JSON.stringify({
                 check: label,
+                host: targetHost,
                 status: response.status,
                 reachable: response.status >= 200 && response.status < 500,
                 corsOriginMatches: label.includes("CORS") ? allowOrigin === origin || allowOrigin === "*" : undefined,
@@ -86,7 +89,7 @@ jobs:
                 throw new Error("Supabase Auth CORS does not allow the deployed Nodus origin.");
               }
             } catch (error) {
-              console.error(JSON.stringify({ check: label, failed: true, reason: error instanceof Error ? error.message : "network_error" }));
+              console.error(JSON.stringify({ check: label, failed: true, reason: error instanceof Error ? error.message : "network_error", causeCode: error?.cause?.code ?? null }));
               process.exitCode = 1;
             }
           }
