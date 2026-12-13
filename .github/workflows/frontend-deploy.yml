@@ -32,8 +32,25 @@ jobs:
         run: npm run typecheck
       - name: Test
         run: npm test
+      - name: Validate public Supabase build configuration
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          const url = process.env.VITE_SUPABASE_URL?.trim();
+          const anon = process.env.VITE_SUPABASE_ANON_KEY?.trim();
+          if (!url || !anon) {
+            throw new Error("Missing public Supabase build configuration. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY as GitHub Actions environment variables/secrets (or SUPABASE_URL and SUPABASE_ANON_KEY). Values are never printed.");
+          }
+          if (!/^https:\/\//i.test(url)) throw new Error("VITE_SUPABASE_URL must be an HTTPS URL.");
+          console.log("Public Supabase build configuration is present; values redacted.");
+          NODE
       - name: Build production assets
         run: npm run build
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
       - name: Diagnose Cloudflare token access (read-only)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN1 }}
