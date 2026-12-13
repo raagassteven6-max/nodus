@@ -45,7 +45,7 @@ async function extractPdf(bytes) {
 }
 
 async function extractDocx(bytes) {
-  const result = await mammoth.extractRawText({ buffer: Buffer.from(bytes) });
+  const input = {\n    buffer: Buffer.from(bytes),\n    arrayBuffer: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),\n  };\n  const result = await mammoth.extractRawText(input);
   const text = boundedText(result.value);
   return {
     text,
