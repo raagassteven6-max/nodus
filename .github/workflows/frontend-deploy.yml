@@ -36,7 +36,7 @@ jobs:
         run: npm run build
       - name: Diagnose Cloudflare token access (read-only)
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN1 }}
           CLOUDFLARE_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
         run: |
           node --input-type=module <<'NODE'
@@ -68,7 +68,7 @@ jobs:
       - name: Deploy Nodus frontend to Cloudflare Worker
         run: npx wrangler@4 deploy
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN1 }}
           CLOUDFLARE_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
       - name: Verify deployed frontend responds
         run: |
