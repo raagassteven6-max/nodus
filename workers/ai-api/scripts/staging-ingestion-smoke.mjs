@@ -188,6 +188,7 @@ try {
   for (const key of [
     "775f4a87-480e-445c-b5fa-77ffd84c69e7/extracted/5e8e4f4a-647c-4df7-ba9e-f259f3dbdcce/adcc3adadc7d3c407eb766e2aeecaaf4c9b42df53aeb3afa9cbdc1fb3e38ae36.txt",
     "f3ccf6bf-6e5b-4f77-8f2f-182b4a5dfb4f/extracted/f241f039-cd44-46e1-aa0d-01dc1dbac0b3/adcc3adadc7d3c407eb766e2aeecaaf4c9b42df53aeb3afa9cbdc1fb3e38ae36.txt",
+    "b78764dc-b633-4c30-8f5e-5856b5e31c34/extracted/0ea23aea-4765-4bb2-bfdb-d3616feac24e/78ac95dbab8d69cf5814a71629debf6bf87422d21bb43b5914c7f789f8e710a6.txt",
   ]) {
     try { await storageDelete(key); } catch { cleanupErrors.push("previous_failed_run_extraction_cleanup_failed"); }
   }
