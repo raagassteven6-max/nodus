@@ -80,7 +80,7 @@ jobs:
           if (!base || !key) throw new Error("Supabase public configuration missing; values redacted.");
           for (const [label, url, init] of [
             ["Auth settings", `${base}/auth/v1/settings`, { headers: { apikey: key } }],
-            ["REST discovery", `${base}/rest/v1/`, { headers: { apikey: key, authorization: `Bearer ${key}` } }],
+            ["REST table access", `${base}/rest/v1/documents?select=id&limit=0`, { headers: { apikey: key, authorization: `Bearer ${key}` } }],
             ["Auth browser CORS preflight", `${base}/auth/v1/token?grant_type=password`, {
               method: "OPTIONS",
               headers: {
