@@ -452,6 +452,69 @@ async function drainQueue(env, limit = MAX_JOBS_PER_TICK) {
     }
   }
 }
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+async function handleUpload(request, env, user) {
+  const declaredLength = request.headers.get("content-length");
+  if (declaredLength !== null) {
+    if (!/^\\d+$/.test(declaredLength)) throw new HttpError(400, "invalid_content_length");
+    if (Number(declaredLength) > MAX_UPLOAD_BYTES + 1024 * 1024) throw new HttpError(413, "file_size_limit");
+  }
+
+  let form;
+  try { form = await request.formData(); }
+  catch { throw new HttpError(400, "invalid_upload_form"); }
+  const file = form.get("file");
+  if (!file || typeof file.arrayBuffer !== "function" || typeof file.name !== "string") {
+    throw new HttpError(400, "file_required");
+  }
+  if (file.size < 1 || file.size > MAX_UPLOAD_BYTES) throw new HttpError(413, "file_size_limit");
+
+  const filename = file.name;
+  const ext = filename.split(".").pop()?.toLowerCase();
+  const declaredMime = file.type || MIME_BY_EXT[ext];
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const valid = await validateUpload({ bytes, filename, declaredMime });
+  const id = crypto.randomUUID();
+  const key = `${user.id}/original/${id}.${valid.extension}`;
+  const hash = await sha256(bytes);
+
+  const inserted = rows(await rest(env, "/rest/v1/documents", {
+    method: "POST", prefer: "return=representation", token: user.token,
+    body: {
+      id, owner_id: user.id,
+      title: filename.replace(/\\.[^.]+$/, "").slice(0, 300) || filename,
+      original_filename: filename, mime_type: valid.mimeType,
+      file_size: valid.size, storage_object_key: key, sha256: hash, status: "uploading",
+    },
+  }))[0];
+  if (!inserted?.id) throw new Error("document_record_create_failed");
+
+  const base = required(env.SUPABASE_URL, "SUPABASE_URL").replace(/\\/$/, "");
+  const path = key.split("/").map(encodeURIComponent).join("/");
+  const secret = required(env.SUPABASE_SERVICE_ROLE_KEY, "SUPABASE_SERVICE_ROLE_KEY");
+  const headers = { apikey: secret, "content-type": valid.mimeType, "x-upsert": "false" };
+  if (!secret.startsWith("sb_secret_")) headers.authorization = `Bearer ${secret}`;
+
+  try {
+    const uploaded = await fetch(`${base}/storage/v1/object/vault/${path}`, {
+      method: "POST", headers, body: bytes,
+    });
+    if (!uploaded.ok) {
+      const detail = `storage_upload_${uploaded.status}`;
+      await patchDocument(env, id, user.id, { status: "failed", status_detail: detail });
+      throw new HttpError(502, "storage_upload_failed");
+    }
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    await patchDocument(env, id, user.id, {
+      status: "failed", status_detail: "storage_upload_network_error",
+    }).catch(() => {});
+    throw new HttpError(502, "storage_upload_failed");
+  }
+
+  return json({ documentId: id, status: "uploaded" }, 201);
+}
+
 async function handleIngest(request, env, user) {
   const body = await readJson(request);
   if (!uuid(body.documentId)) throw new HttpError(400, "invalid_document_id");
@@ -678,6 +741,7 @@ async function handle(request, env) {
   }
   if (request.method !== "POST") throw new HttpError(405, "method_not_allowed");
   const user = await authenticate(request, env);
+  if (url.pathname === "/v1/documents/upload") return handleUpload(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/documents/ingest") return handleIngest(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/conversations") return handleConversation(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/chat") return handleChat(request, env, user).then((r) => addHeaders(r, headers));
