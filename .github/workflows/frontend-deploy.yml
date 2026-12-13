@@ -75,12 +75,18 @@ jobs:
           while (base?.endsWith("/")) base = base.slice(0, -1);
           const key = process.env.VITE_SUPABASE_ANON_KEY?.trim();
           const origin = "https://nodus.stevenedwardraagas.workers.dev";
+          const keyKind = key?.startsWith("sb_publishable_") ? "publishable" : key?.startsWith("eyJ") ? "legacy-jwt" : "unknown";
+          let jwtClaims = null;
+          if (keyKind === "legacy-jwt") {
+            try { jwtClaims = JSON.parse(Buffer.from(key.split(".")[1], "base64url").toString("utf8")); } catch {}
+          }
           const targetHost = new URL(base).host;
-          console.log(JSON.stringify({ check: "Supabase target host", host: targetHost }));
+          console.log(JSON.stringify({ check: "Supabase target host", host: targetHost, keyKind, keyProjectMatchesHost: jwtClaims?.ref ? jwtClaims.ref === targetHost.split(".")[0] : null, keyRole: jwtClaims?.role ?? null }));
           if (!base || !key) throw new Error("Supabase public configuration missing; values redacted.");
           for (const [label, url, init] of [
             ["Auth settings", `${base}/auth/v1/settings`, { headers: { apikey: key } }],
             ["REST table access", `${base}/rest/v1/documents?select=id&limit=0`, { headers: { apikey: key, authorization: `Bearer ${key}` } }],
+            ["REST table access (apikey only)", `${base}/rest/v1/documents?select=id&limit=0`, { headers: { apikey: key } }],
             ["Auth browser CORS preflight", `${base}/auth/v1/token?grant_type=password`, {
               method: "OPTIONS",
               headers: {
@@ -94,14 +100,18 @@ jobs:
               const response = await fetch(url, init);
               const allowOrigin = response.headers.get("access-control-allow-origin");
               const allowMethods = response.headers.get("access-control-allow-methods");
+              const responseBody = await response.clone().json().catch(() => ({}));
               console.log(JSON.stringify({
                 check: label,
                 host: targetHost,
                 status: response.status,
                 reachable: response.status >= 200 && response.status < 500,
+                errorCode: response.status >= 400 ? (responseBody.code ?? responseBody.error_code ?? responseBody.error ?? null) : undefined,
+                errorMessage: response.status >= 400 ? (responseBody.message ?? responseBody.msg ?? null) : undefined,
                 corsOriginMatches: label.includes("CORS") ? allowOrigin === origin || allowOrigin === "*" : undefined,
                 corsMethods: label.includes("CORS") ? allowMethods : undefined,
               }));
+              if (label === "REST table access" && !response.ok) throw new Error("Supabase rejected the public key for Vault REST access.");
               if (!response.ok && response.status >= 500) throw new Error(`${label} returned server error`);
               if (label.includes("CORS") && !(allowOrigin === origin || allowOrigin === "*")) {
                 throw new Error("Supabase Auth CORS does not allow the deployed Nodus origin.");
