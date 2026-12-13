@@ -334,7 +334,7 @@ async function stageEmbed(env, job) {
       embedding: `[${embedding.vector.join(",")}]`,
     };
   });
-  await renewJobLease(env, job, `embed:batch-write:${offset}`, { offset: offset + batch.length });
+  await renewJobLease(env, job, `embed:batch-write:${offset}`, { offset: offset + batch.length, pipeline_key: String(job.checkpoint?.pipeline_key ?? "v2") });
   await fencedJobRpc(env, job, "write_embeddings_for_job", { p_rows: embeddingRows });
   if (batch.length === EMBED_BATCH) {
     const next = offset + batch.length;
