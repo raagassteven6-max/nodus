@@ -19,8 +19,9 @@ describe("withStorageUploadTimeout", () => {
       { method: "POST" },
     );
 
+    const rejection = expect(pending).rejects.toThrow("Storage upload timed out after 1 seconds.");
     await vi.advanceTimersByTimeAsync(1_000);
-    await expect(pending).rejects.toThrow("Storage upload timed out after 1 seconds.");
+    await rejection;
     expect(baseFetch).toHaveBeenCalledOnce();
   });
 
