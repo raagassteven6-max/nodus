@@ -51,7 +51,8 @@ export async function uploadDocument(file:File,onStage?:(stage:UploadStage)=>voi
   onStage?.("uploading");
   const {error:uploadError}=await client.storage.from("vault").upload(key,file,{contentType:mime[ext],upsert:false});
   if(uploadError) {
-    const timedOut=/abort|timeout/i.test(uploadError.message);\n    const detail=(timedOut?"Storage upload timed out after 120 seconds. Check your connection and try again.":uploadError.message).slice(0,500);
+    const timedOut=/abort|timeout/i.test(uploadError.message);
+    const detail=(timedOut?"Storage upload timed out after 120 seconds. Check your connection and try again.":uploadError.message).slice(0,500);
     const {error:statusError}=await client.from("documents").update({status:"failed",status_detail:detail}).eq("id",id).eq("owner_id",session.user.id).eq("status","uploading");
     if(statusError) throw new Error("Storage upload failed: "+detail+". The document status could not be updated: "+statusError.message);
     throw new Error("Storage upload failed: "+detail);
