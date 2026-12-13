@@ -2,6 +2,10 @@
 
 React 19 + TypeScript + Vite application. Tailwind CSS 4 is enabled through the Vite plugin. UI primitives follow the shadcn/ui composition pattern (Radix Slot, CVA, clsx and tailwind-merge); product-specific layouts are kept local.
 
+## Project direction
+
+The product vision, approved architecture decisions, phased roadmap, and development operating rules are maintained in [docs/NODUS_MASTER_PLAN.md](docs/NODUS_MASTER_PLAN.md). Read it before planning or implementing product changes.
+
 ## Local setup
 
 1. Copy `.env.example` to `.env.local`.
