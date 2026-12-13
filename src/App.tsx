@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import { Activity, ArrowLeft, ArrowUpRight, Brain, Check, ChevronDown, CircleHelp, Command, FileText, FolderKanban, Home, Layers3, LoaderCircle, LogOut, Menu, MessageSquare, Plus, Search, Send, Settings as SettingsIcon, ShieldCheck, Sparkles, Upload, X } from "lucide-react";
+import { Activity, ArrowLeft, ArrowUpRight, Brain, Check, ChevronDown, CircleHelp, FileText, FolderKanban, Home, Layers3, LoaderCircle, LogOut, Menu, MessageSquare, Plus, Search, Send, Settings as SettingsIcon, ShieldCheck, Sparkles, Upload, X } from "lucide-react";
 import { backend, configured, getMessages, listConversations, listDocuments, listWorkspaces, requireClient, supabase, uploadDocument, type Conversation, type DocumentRecord, type Message, type Workspace } from "./lib/backend";
 
 const nav=[{to:"/home",label:"Home",icon:Home},{to:"/conversations/new",label:"Conversations",icon:MessageSquare},{to:"/vault",label:"Vault",icon:Layers3},{to:"/workspaces/default",label:"Workspaces",icon:FolderKanban},{to:"/second-brain",label:"Second Brain",icon:Brain},{to:"/settings",label:"Settings",icon:SettingsIcon}];

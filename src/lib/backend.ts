@@ -46,8 +46,6 @@ export async function uploadDocument(file:File) {
   const {error:insertError}=await client.from("documents").insert({id,owner_id:session.user.id,title:file.name.replace(/\.[^.]+$/,"").slice(0,300)||file.name,original_filename:file.name,mime_type:mime[ext],file_size:file.size,storage_object_key:key,sha256:hash,status:"uploading"});
   if(insertError) throw insertError;
   const {error:uploadError}=await client.storage.from("vault").upload(key,file,{contentType:mime[ext],upsert:false});
-  if(uploadError) { await client.from("documents").delete().eq("id",id); throw uploadError; }
-  const {error:statusError}=await client.from("documents").update({status:"uploaded"}).eq("id",id);
-  if(statusError) throw statusError;
+  if(uploadError) throw uploadError;
   return backend.ingest(id);
 }
