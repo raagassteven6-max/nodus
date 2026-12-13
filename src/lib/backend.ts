@@ -3,7 +3,8 @@ import { withStorageUploadTimeout } from "./storage-fetch";
 
 const url = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const anon = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
-const api = (import.meta.env.VITE_NODUS_API_URL as string | undefined)?.replace(/\/$/, "") ?? "";
+// Keep the deployed API reachable even when Cloudflare Builds omits this optional build-time variable.
+const api = ((import.meta.env.VITE_NODUS_API_URL as string | undefined)?.trim() || "https://nodus-ai-api.stevenedwardraagas.workers.dev").replace(/\/$/, "");
 export const configured = Boolean(url && anon && api);
 export const supabase: SupabaseClient | null = url && anon ? createClient(url, anon, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }, global: { fetch: withStorageUploadTimeout(globalThis.fetch.bind(globalThis)) } }) : null;
 
