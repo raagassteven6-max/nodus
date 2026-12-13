@@ -473,7 +473,7 @@ async function handleUpload(request, env, user) {
   const ext = filename.split(".").pop()?.toLowerCase();
   const declaredMime = file.type || MIME_BY_EXT[ext];
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const valid = await validateUpload({ bytes, filename, declaredMime });
+  let valid;\n  try { valid = await validateUpload({ bytes, filename, declaredMime }); }\n  catch (error) { throw new HttpError(400, error?.code ?? "invalid_file"); }
   const id = crypto.randomUUID();
   const key = `${user.id}/original/${id}.${valid.extension}`;
   const hash = await sha256(bytes);
