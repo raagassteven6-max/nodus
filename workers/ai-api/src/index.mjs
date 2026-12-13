@@ -514,6 +514,7 @@ async function handleUpload(request, env, user) {
     throw new HttpError(502, "storage_upload_failed");
   }
 
+  await patchDocument(env, id, user.id, { status: "uploaded", status_detail: null }).catch(() => {});
   return json({ documentId: id, status: "uploaded" }, 201);
 }
 
