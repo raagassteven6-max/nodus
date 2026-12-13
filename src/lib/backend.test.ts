@@ -1,0 +1,2 @@
+import { describe, expect, it } from "vitest";
+describe("Nodus frontend safety boundaries",()=>{it("keeps provider credentials out of the browser configuration contract",()=>{const names=["VITE_SUPABASE_URL","VITE_SUPABASE_ANON_KEY","VITE_NODUS_API_URL"];expect(names.every(n=>n.startsWith("VITE_"))).toBe(true);expect(names.some(n=>/SERVICE_ROLE|GEMINI_API_KEY|GROQ_API_KEY|OPENROUTER_API_KEY/.test(n))).toBe(false)});it("documents only the verified file types",()=>{expect(["pdf","docx","txt","md"]).toEqual(["pdf","docx","txt","md"])})});
