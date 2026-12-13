@@ -476,3 +476,65 @@ test("processes 32 document chunks with one Google batch request and one atomic 
     assert.equal(calls.filter((c) => c.path.endsWith("/rpc/complete_job")).length, 1);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("uploads a validated private Vault file through the authenticated API Worker", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const documentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ path: parsed.pathname, method: init.method ?? "GET", headers: init.headers, body: init.body });
+    if (parsed.pathname.endsWith("/auth/v1/user")) return Response.json({ id: userId });
+    if (parsed.pathname.endsWith("/rest/v1/documents") && init.method === "POST") {
+      const row = JSON.parse(init.body);
+      assert.equal(row.owner_id, userId);
+      assert.equal(row.original_filename, "private-test.pdf");
+      assert.equal(row.status, "uploading");
+      return Response.json([{ id: documentId }], { status: 201 });
+    }
+    if (parsed.pathname.endsWith("/storage/v1/object/vault/" + userId + "/original/" + documentId + ".pdf")) {
+      assert.equal(init.method, "POST");
+      assert.equal(new Headers(init.headers).get("apikey"), "sb_secret_test_key");
+      assert.equal(new Headers(init.headers).get("x-upsert"), "false");
+      assert.ok(init.body instanceof Uint8Array);
+      return Response.json({ Key: parsed.pathname });
+    }
+    throw new Error("unexpected_mock_route_" + parsed.pathname);
+  };
+  try {
+    const form = new FormData();
+    form.append("file", new Blob(["%PDF-1.7\nvalidated test"], { type: "application/pdf" }), "private-test.pdf");
+    const response = await worker.fetch(new Request("https://api.example.test/v1/documents/upload", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", origin: "https://app.example.test" },
+      body: form,
+    }), env);
+    assert.equal(response.status, 201);
+    assert.equal(response.headers.get("access-control-allow-origin"), "https://app.example.test");
+    assert.deepEqual(await response.json(), { documentId, status: "uploaded" });
+    assert.equal(calls.filter((call) => call.path.endsWith("/storage/v1/object/vault/" + userId + "/original/" + documentId + ".pdf")).length, 1);
+  } finally { globalThis.fetch = original; }
+});
+
+test("rejects invalid Vault file contents before creating a document or writing Storage", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path.endsWith("/auth/v1/user")) return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    throw new Error("invalid_file_must_not_reach_database_or_storage");
+  };
+  try {
+    const form = new FormData();
+    form.append("file", new Blob(["not a PDF"], { type: "application/pdf" }), "bad.pdf");
+    const response = await worker.fetch(new Request("https://api.example.test/v1/documents/upload", {
+      method: "POST", headers: { authorization: "Bearer user-jwt" }, body: form,
+    }), env);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_pdf_signature" });
+    assert.equal(calls.length, 1);
+  } finally { globalThis.fetch = original; }
+});
