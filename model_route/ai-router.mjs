@@ -268,6 +268,11 @@ export async function embedBatch(env, texts, options = {}) {
 }
 
 export const routerModels = Object.freeze({
+  chat: Object.freeze({
+    google: Object.freeze(MODEL_REGISTRY.filter((item) => item.provider === "google").map((item) => item.id)),
+    groq: Object.freeze(MODEL_REGISTRY.filter((item) => item.provider === "groq").map((item) => item.id)),
+    paid: MODEL_REGISTRY.find((item) => item.paid)?.id,
+  }),
   tasks: Object.freeze(["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"]),
   registry: MODEL_REGISTRY,
   embeddings: EMBEDDING_MODELS,
