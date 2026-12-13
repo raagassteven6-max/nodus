@@ -130,8 +130,13 @@ function uuid(value) {
   return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 function safeKey(key, owner, doc, folder = "original") {
-  return typeof key === "string" && key.startsWith(`${owner}/${folder}/${doc}.`) &&
-    /^[a-z0-9]{1,8}$/.test(key.split(".").pop() ?? "") && !key.includes("..");
+  if (typeof key !== "string" || key.includes("..")) return false;
+  if (folder === "extracted") {
+    const prefix = `${owner}/extracted/${doc}/`;
+    return key.startsWith(prefix) && /^[0-9a-f]{64}[.]txt$/.test(key.slice(prefix.length));
+  }
+  const prefix = `${owner}/${folder}/${doc}.`;
+  return key.startsWith(prefix) && /^[a-z0-9]{1,8}$/.test(key.slice(prefix.length));
 }
 function rows(value) { return Array.isArray(value) ? value : value ? [value] : []; }
 async function getDocument(env, id, owner) {
