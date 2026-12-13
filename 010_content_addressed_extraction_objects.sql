@@ -1,5 +1,17 @@
 -- 010: use content-addressed extraction objects so stale workers cannot overwrite active output.
 begin;
+
+-- Keep the table constraint aligned with the content-addressed extraction path.
+-- The optional hash segment preserves compatibility with existing flat extraction keys.
+alter table public.document_contents
+  drop constraint if exists document_contents_key_shape;
+alter table public.document_contents
+  add constraint document_contents_key_shape check (
+    text_object_key is null or text_object_key ~ (
+      '^' || owner_id::text || '/extracted/' || document_id::text ||
+      '(/[0-9a-f]{64})?[.]txt$'
+    )
+  );
 create or replace function public.write_document_contents_for_job(
   p_job uuid, p_token uuid, p_row jsonb
 ) returns boolean
