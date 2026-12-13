@@ -59,11 +59,13 @@ jobs:
           if (!raw || !anon) throw new Error("Missing public Supabase configuration.");
           const parsed = new URL(raw);
           if (parsed.hostname.endsWith(".supabase.com")) {
-            parsed.hostname = parsed.hostname.replace(/\\.supabase\\.com$/, ".supabase.co");
+            parsed.hostname = parsed.hostname.slice(0, -".supabase.com".length) + ".supabase.co";
           }
           if (parsed.protocol !== "https:") throw new Error("Supabase URL must use HTTPS.");
-          const normalized = parsed.toString().replace(/\\/$/, "");
-          appendFileSync(process.env.GITHUB_ENV, `VITE_SUPABASE_URL=${normalized}\\nVITE_SUPABASE_ANON_KEY=${anon}\\n`);
+          let normalized = parsed.toString();
+          while (normalized.endsWith("/")) normalized = normalized.slice(0, -1);
+          const newline = String.fromCharCode(10);
+          appendFileSync(process.env.GITHUB_ENV, "VITE_SUPABASE_URL=" + normalized + newline + "VITE_SUPABASE_ANON_KEY=" + anon + newline);
           console.log(JSON.stringify({ check: "Supabase URL normalization", host: parsed.host, correctedLegacyDomain: raw !== normalized }));
           NODE
       - name: Diagnose Supabase Auth, REST and browser CORS
