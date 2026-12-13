@@ -494,7 +494,7 @@ test("uploads a validated private Vault file through the authenticated API Worke
       assert.equal(row.owner_id, userId);
       assert.equal(row.original_filename, "private-test.pdf");
       assert.equal(row.status, "uploading");
-      return Response.json([{ id: documentId }], { status: 201 });
+      return Response.json([{ id: createdId }], { status: 201 });
     }
     if (parsed.pathname.endsWith("/storage/v1/object/vault/" + userId + "/original/" + createdId + ".pdf")) {
       assert.equal(init.method, "POST");
