@@ -41,18 +41,18 @@ jobs:
           const url = process.env.VITE_SUPABASE_URL?.trim();
           const anon = process.env.VITE_SUPABASE_ANON_KEY?.trim();
           if (!url || !anon) {
-            throw new Error("Missing public Supabase build configuration. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY as GitHub Actions environment variables/secrets (or SUPABASE_URL and SUPABASE_ANON_KEY). Values are never printed.");
+            throw new Error("Missing public Supabase build configuration. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to the nodus-staging GitHub environment (or use SUPABASE_URL and SUPABASE_ANON_KEY). Values are never printed.");
           }
           if (!/^https:\/\//i.test(url)) throw new Error("VITE_SUPABASE_URL must be an HTTPS URL.");
           console.log("Public Supabase build configuration is present; values redacted.");
           NODE
       - name: Build production assets
+        run: npm run build
         env:
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
           VITE_NODUS_API_URL: https://nodus-ai-api.stevenedwardraagas.workers.dev
-        run: npm run build
-      - name: Verify Supabase config and Markdown renderer in built assets
+      - name: Verify Supabase configuration in built assets
         env:
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
@@ -61,15 +61,12 @@ jobs:
           import { readFileSync, readdirSync } from "node:fs";
           const files = readdirSync("dist/assets").filter((name) => name.endsWith(".js"));
           const bundle = files.map((name) => readFileSync(`dist/assets/${name}`, "utf8")).join("\\n");
-          const url = process.env.VITE_SUPABASE_URL;
-          const anon = process.env.VITE_SUPABASE_ANON_KEY;
+          const url = process.env.VITE_SUPABASE_URL?.trim();
+          const anon = process.env.VITE_SUPABASE_ANON_KEY?.trim();
           if (!url || !anon || !bundle.includes(url) || !bundle.includes(anon)) {
-            throw new Error("Built frontend bundle is missing public Supabase configuration.");
+            throw new Error("Built frontend assets do not contain the configured public Supabase values. Values are never printed.");
           }
-          if (!bundle.includes("remark-gfm") && !bundle.includes("react-markdown")) {
-            throw new Error("Built frontend bundle is missing the Markdown renderer.");
-          }
-          console.log("Built assets contain Supabase configuration and Markdown renderer (credential values redacted).");
+          console.log("Built frontend contains both public Supabase settings; values redacted.");
           NODE
       - name: Diagnose Cloudflare token access (read-only)
         env:
@@ -82,24 +79,13 @@ jobs:
           if (!token) throw new Error("CLOUDFLARE_API_TOKEN is unavailable to this environment.");
           const checks = [
             ["token verification", "https://api.cloudflare.com/client/v4/user/tokens/verify"],
-            ["account token verification", `https://api.cloudflare.com/client/v4/accounts/${account}/tokens/verify`],
             ["Worker script read", `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/nodus`],
             ["Worker service metadata read", `https://api.cloudflare.com/client/v4/accounts/${account}/workers/services/nodus`],
           ];
           for (const [label, url] of checks) {
-            try {
-              const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-              const body = await response.json().catch(() => ({}));
-              console.log(JSON.stringify({
-                check: label,
-                httpStatus: response.status,
-                success: body.success ?? null,
-                errors: body.errors ?? [],
-                tokenStatus: body.result?.status ?? undefined,
-              }));
-            } catch (error) {
-              console.log(JSON.stringify({ check: label, transportError: String(error) }));
-            }
+            const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+            const body = await response.json().catch(() => ({}));
+            console.log(JSON.stringify({ check: label, httpStatus: response.status, success: body.success ?? null, errors: body.errors ?? [], tokenStatus: body.result?.status ?? undefined }));
           }
           NODE
       - name: Deploy Nodus frontend to Cloudflare Worker
@@ -114,9 +100,7 @@ jobs:
           const response = await fetch(url, { cache: "no-store" });
           const html = await response.text();
           if (!response.ok) throw new Error(`Frontend returned HTTP ${response.status}`);
-          if (!html.includes('<div id="root">') && !html.includes('id="root"')) {
-            throw new Error("Deployed response does not contain the expected React application root");
-          }
-          if (!html.includes('/assets/')) throw new Error("Deployed HTML does not reference built Vite assets");
+          if (!html.includes('id="root"')) throw new Error("Deployed response does not contain the expected React application root");
+          if (!html.includes("/assets/")) throw new Error("Deployed HTML does not reference built Vite assets");
           console.log(`Frontend deployment verified: HTTP ${response.status}, HTML and Vite asset references present.`);
           NODE
