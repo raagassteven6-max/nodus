@@ -38,30 +38,27 @@ export async function listConversations() { const {client}=await requireClient()
 export async function getMessages(id:string) { const {client}=await requireClient(); const {data,error}=await client.from("messages").select("id,role,content,status,created_at,provider,model").eq("conversation_id",id).order("created_at"); if(error) throw error; return (data??[]) as Message[]; }
 export type UploadStage = "preparing" | "uploading" | "indexing";
 export async function uploadDocument(file:File,onStage?:(stage:UploadStage)=>void) {
-  const {client,session}=await requireClient();
+  const {session}=await requireClient();
   const ext=file.name.split(".").pop()?.toLowerCase()??"";
   const mime:Record<string,string>={pdf:"application/pdf",docx:"application/vnd.openxmlformats-officedocument.wordprocessingml.document",txt:"text/plain",md:"text/markdown"};
   if(!mime[ext]) throw new Error("Supported formats: PDF, DOCX, TXT and Markdown.");
   if(file.size<=0||file.size>25*1024*1024) throw new Error("File must be between 1 byte and 25 MiB.");
   onStage?.("preparing");
-  const bytes=await file.arrayBuffer(); const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))).map(x=>x.toString(16).padStart(2,"0")).join("");
-  const id=crypto.randomUUID(); const key=session.user.id+"/original/"+id+"."+ext;
-  const {error:insertError}=await client.from("documents").insert({id,owner_id:session.user.id,title:file.name.replace(/\.[^.]+$/,"").slice(0,300)||file.name,original_filename:file.name,mime_type:mime[ext],file_size:file.size,storage_object_key:key,sha256:hash,status:"uploading"});
-  if(insertError) throw insertError;
+  const form=new FormData();
+  form.append("file",file,file.name);
   onStage?.("uploading");
-  const {error:uploadError}=await client.storage.from("vault").upload(key,file,{contentType:mime[ext],upsert:false});
-  if(uploadError) {
-    const timedOut=/abort|timeout/i.test(uploadError.message);
-    const detail=(timedOut?"Storage upload timed out after 120 seconds. Check your connection and try again.":uploadError.message).slice(0,500);
-    const {error:statusError}=await client.from("documents").update({status:"failed",status_detail:detail}).eq("id",id).eq("owner_id",session.user.id).eq("status","uploading");
-    if(statusError) throw new Error("Storage upload failed: "+detail+". The document status could not be updated: "+statusError.message);
-    throw new Error("Storage upload failed: "+detail);
-  }
+  const response=await fetch(`${api}/v1/documents/upload`,{
+    method:"POST",
+    headers:{authorization:`Bearer ${session.access_token}`},
+    body:form,
+  });
+  const payload=await response.json().catch(()=>({})) as {documentId?:string;status?:string;error?:string};
+  if(!response.ok||!payload.documentId) throw new Error(payload.error??`Upload failed (${response.status})`);
   onStage?.("indexing");
-  try { return await backend.ingest(id); }
+  try { return await backend.ingest(payload.documentId); }
   catch(error) {
     const detail=error instanceof Error?error.message.slice(0,500):"Could not start document indexing.";
-    await client.from("documents").update({status_detail:"Original file uploaded; indexing could not be started: "+detail}).eq("id",id).eq("owner_id",session.user.id).eq("status","uploading");
+    await supabase?.from("documents").update({status_detail:"Original file uploaded; indexing could not be started: "+detail}).eq("id",payload.documentId).eq("owner_id",session.user.id).eq("status","uploading");
     throw new Error("File uploaded, but indexing could not be started: "+detail);
   }
 }
