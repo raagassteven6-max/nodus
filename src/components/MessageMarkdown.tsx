@@ -15,10 +15,10 @@ function rehypeCitationMarks() {
       const next: typeof node.children = [];
       for (const child of node.children) {
         if (child.type === "text" && !codeContext) {
-          const parts = child.value.split(/(\\[\\d+(?:\\s*,\\s*\\d+)*\\])/g);
+          const parts = child.value.split(/(\[\d+(?:\s*,\s*\d+)*\])/g);
           for (const part of parts) {
             if (!part) continue;
-            if (/^\\[\\d+(?:\\s*,\\s*\\d+)*\\]$/.test(part)) {
+            if (/^\[\d+(?:\s*,\s*\d+)*\]$/.test(part)) {
               next.push({ type: "element", tagName: "sup", properties: { className: ["citation-mark"] }, children: [{ type: "text", value: part }] } as Element);
             } else {
               next.push({ type: "text", value: part });
