@@ -343,3 +343,76 @@ No critical advisor finding was returned.
 Claude was intentionally skipped at the user's direction; no Claude comparison is claimed. Independent review covered the lease-fenced SQL functions, review-removal descendant propagation, Worker task continuation, retry classification, storage path validation, and owner-scoped review functions. The adversarial staging tests above exercised the highest-risk paths.
 
 **Decision: READY FOR USER REVIEW.** The previously open Worker failure/retry, lease recovery, real Auth JWT isolation, and 100/101 task-boundary gates are now closed with observed evidence. PR #1 remains draft, open, and unmerged until the user explicitly approves merge and shipping. No production deployment occurred. Primary Supabase Nodus and Postloom remain untouched.
+
+
+## Post-merge verification — 2026-12-13
+
+### GitHub merge and CI — PASS
+
+- PR #1 is merged and closed: https://github.com/raagassteven6-max/nodus/pull/1
+- Merge commit: `21b0200f5e06dd876f61786297687efebd641eca`; GitHub reports a verified signature.
+- `main` points to that exact merge commit. Its parents are the prior main commit `c515961a3066c261b1f600a5a2106ff7088633a4` and PR head `0cbdc3832c0f6b7c3e1871f4d367bb6c579097de`.
+- Post-merge push workflow #49008354867 completed successfully on the merge SHA: Worker entrypoint bundle and Worker unit tests both passed. Job conclusion: success.
+- GitHub combined commit-status endpoint returned no legacy status contexts; the Actions workflow run above is the actual CI evidence. Main branch protection and required status checks are not enabled, so this repository currently does not enforce CI as a merge gate.
+
+### Nodus-Staging schema — PASS
+
+- Read-only migration history confirms all five expected migrations: 001_core_schema, 002_message_context, 003_forget_worker_leases, 004_foreign_key_indexes, and 005_worker_batch_continuation.
+- Database reports PostgreSQL 17.12 and 15 public tables (including migration bookkeeping); all 14 application tables inspected have RLS enabled.
+- Read-only residue check: 0 documents, 0 processing jobs, 0 redaction tasks, and 0 workspaces. No disposable fixtures remain in those tables.
+- The two synthetic Auth users from the prior JWT isolation test were explicitly deleted after user approval; the associated session count was verified at zero. This supersedes the earlier statement in this report that two synthetic users remained.
+- No fresh destructive Forget E2E or Auth-JWT fixture was created during this post-merge check. The previously recorded adversarial staging tests remain the integration evidence; this run verifies deployed schema/history and clean state.
+
+### Cloudflare Worker — deployment verified; scheduled trigger not active
+
+- The deployed `nodus-forget-worker` remains at 100% on version `bb6af2f3-e5d0-44e9-bbee-7cef5ed9f476` (deployment `cd02916b-f2e0-4a96-94ec-7f667c0ba4c5`).
+- workers.dev remains disabled.
+- Cloudflare API currently returns an empty Cron schedule list. The repository configuration specifies the intended every-minute trigger, but it is not active on the deployed staging Worker. Therefore automated background Forget processing is **not yet operationally enabled** in staging.
+- Cloudflare architecture discovery completed. Persisted Worker logs are enabled; traces are disabled. This check did not retrieve a bounded event-log window, so it makes no new claim about absence of runtime errors.
+
+### Post-merge readiness decision
+
+**Merge integrity and CI: PASS. Staging schema integrity: PASS. Prior Forget/Auth adversarial integration evidence: PASS. Current scheduled processing activation: NOT ENABLED.** Do not call the system production-ready.
+
+Recommended next sequence:
+1. Resolve staging operational activation deliberately: verify the intended Cron configuration and enable it on Nodus-Staging only, then observe a scheduled no-op and a disposable queued job end-to-end before treating the Worker as operational.
+2. Freeze and document the backend API contract: Auth/session assumptions, document upload/ingestion status, workspace/document operations, conversation/context operations, review actions, Forget lifecycle, error envelopes, and job polling/realtime behavior.
+3. Build the frontend against those contracts, starting with auth shell, workspace/document library, upload/ingestion progress, conversation/retrieval display with citations, review controls, and Forget confirmation/status.
+4. Add browser-to-backend E2E tests and CI coverage for SQL migrations, Auth/RLS, Storage, and Worker integration; configure required status checks before future merges.
+5. Before production: enable leaked-password protection, verify backups/restore and retention behavior, secrets and deployment separation, monitoring/alerting, and a production migration/deployment checklist.
+
+No primary Supabase Nodus or Postloom project was accessed or modified. No production deployment, production data change, secret rotation, or application code change was made during this post-merge check.
+
+
+## Follow-up verification — 2026-12-13 04:25 PHT
+
+### Deployed Cron trigger — PASS
+
+A fresh Cloudflare architecture/configuration read at 04:25:28 PHT confirms the every-minute schedule remains attached to `nodus-forget-worker`:
+
+- Account: `245fb1239ad7d1a9de17280766745649`
+- Cron: `* * * * *`
+- Active deployment: `cd02916b-f2e0-4a96-94ec-7f667c0ba4c5`
+- Active version: `bb6af2f3-e5d0-44e9-bbee-7cef5ed9f476` (100% traffic)
+- workers.dev remains disabled; logs enabled, traces disabled.
+
+No code, deployment, bindings, or secrets were changed during this verification.
+
+### Fresh scheduled invocations — PASS (execution observed; empty-queue semantics not proven)
+
+Cloudflare Workers Observability queries completed successfully for 2026-12-13 04:10:00–04:25:44 PHT (2026-12-12 20:10:00–20:25:44 UTC), filtered to this Worker. Six fresh scheduled events were returned, at approximately 04:20:18, 04:21:18, 04:22:18, 04:23:18, 04:24:18, and 04:25:18 PHT. Each event reports:
+
+- `eventType: scheduled`, `origin: scheduled`, and trigger `* * * * *`;
+- the active version ID above;
+- `outcome: ok`;
+- wall time between 330 ms and 1,655 ms; CPU time 0–1 ms.
+
+A separate error-event query for the same Worker and time window returned **0 events**. The invocation/event query returned six records. However, the returned event payloads contain only the platform scheduled-event record (message is the Cron expression); there are no application-level log lines or queue counters in the available telemetry. Thus these records prove the scheduled handler ran and completed without a reported platform exception, but they do **not** prove the queue was empty or that the handler performed no database writes.
+
+The last read-only Nodus-Staging residue check documented earlier in this report found zero documents, jobs, redaction tasks, and workspaces, but that check was not repeated as part of this Cloudflare-only verification. No Supabase project was accessed in this run. The prior successful scheduled no-job/no-op test remains separate historical evidence; it is not upgraded by these new events.
+
+**Gate result:** Cron configuration **PASS**; fresh scheduled execution **PASS**; no telemetry-reported errors **PASS**; fresh empty-queue/no-unintended-write proof **NOT VERIFIED**. Do not claim the last item is closed.
+
+### Scope and next step
+
+This was read-only verification after the earlier Cron activation. No Worker code, deployment, bindings, secrets, unrelated Worker, Supabase schema/data, primary project, or production resource was changed. The next backend step remains the Backend Readiness & API Contract milestone, but first close the observability gap for empty-queue proof using an approved staging-only test with explicit before/after queue-state evidence and application-level outcome evidence. Do not infer no writes solely from `outcome: ok`.
