@@ -45,7 +45,7 @@ test("does not route private Vault data to Groq unless ZDR is explicitly confirm
     GROQ_API_KEY: "groq-key",
     GROQ_ZDR_CONFIRMED: "false",
   }, {
-    messages: [{ role: "user", content: "Reason through this architecture and its trade-offs." }],
+    messages: [{ role: "user", content: "Hello there." }],
   }, {
     logger: null,
     fetch: async (url) => {
@@ -58,7 +58,7 @@ test("does not route private Vault data to Groq unless ZDR is explicitly confirm
   assert.ok(result.skipped.some((item) => item.reason === "groq_zdr_not_confirmed"));
 });
 
-test("uses Groq only after all model-ranked Google candidates have failed and ZDR is confirmed", async () => {
+test("routes by model rank, then uses the eligible provider adapter", async () => {
   const calls = [];
   const result = await chat({
     GEMINI_API_KEY: "google-key",
@@ -76,7 +76,7 @@ test("uses Groq only after all model-ranked Google candidates have failed and ZD
     },
   });
   assert.equal(result.provider, "groq");
-  assert.equal(result.model, "openai/gpt-oss-120b");
+  assert.equal(result.model, "openai/gpt-oss-20b");
   assert.equal(result.text, "groq fallback");
   const firstGroq = calls.findIndex((url) => url.includes("groq.com"));
   assert.equal(firstGroq, 2);
