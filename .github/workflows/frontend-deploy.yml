@@ -47,6 +47,49 @@ jobs:
           if (!/^https:\/\//i.test(url)) throw new Error("VITE_SUPABASE_URL must be an HTTPS URL.");
           console.log("Public Supabase build configuration is present; values redacted.");
           NODE
+      - name: Diagnose Supabase Auth, REST and browser CORS
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || secrets.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          const base = process.env.VITE_SUPABASE_URL?.trim()?.replace(/\\/$/, "");
+          const key = process.env.VITE_SUPABASE_ANON_KEY?.trim();
+          const origin = "https://nodus.stevenedwardraagas.workers.dev";
+          if (!base || !key) throw new Error("Supabase public configuration missing; values redacted.");
+          for (const [label, url, init] of [
+            ["Auth settings", `${base}/auth/v1/settings`, { headers: { apikey: key } }],
+            ["REST discovery", `${base}/rest/v1/`, { headers: { apikey: key, authorization: `Bearer ${key}` } }],
+            ["Auth browser CORS preflight", `${base}/auth/v1/token?grant_type=password`, {
+              method: "OPTIONS",
+              headers: {
+                origin,
+                "access-control-request-method": "POST",
+                "access-control-request-headers": "apikey,authorization,content-type,x-client-info",
+              },
+            }],
+          ]) {
+            try {
+              const response = await fetch(url, init);
+              const allowOrigin = response.headers.get("access-control-allow-origin");
+              const allowMethods = response.headers.get("access-control-allow-methods");
+              console.log(JSON.stringify({
+                check: label,
+                status: response.status,
+                reachable: response.status >= 200 && response.status < 500,
+                corsOriginMatches: label.includes("CORS") ? allowOrigin === origin || allowOrigin === "*" : undefined,
+                corsMethods: label.includes("CORS") ? allowMethods : undefined,
+              }));
+              if (!response.ok && response.status >= 500) throw new Error(`${label} returned server error`);
+              if (label.includes("CORS") && !(allowOrigin === origin || allowOrigin === "*")) {
+                throw new Error("Supabase Auth CORS does not allow the deployed Nodus origin.");
+              }
+            } catch (error) {
+              console.error(JSON.stringify({ check: label, failed: true, reason: error instanceof Error ? error.message : "network_error" }));
+              process.exitCode = 1;
+            }
+          }
+          NODE
       - name: Build production assets
         run: npm run build
         env:
