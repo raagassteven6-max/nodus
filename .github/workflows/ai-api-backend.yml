@@ -9,6 +9,7 @@ on:
       - "008_ai_api_job_fenced_writes.sql"
       - "009_ai_api_embedding_batch_write.sql"
       - "010_content_addressed_extraction_objects.sql"
+      - "011_keyword_search_or_fallback.sql"
       - ".github/workflows/ai-api-backend.yml"
       - ".github/workflows/ai-api-validation-tests.yml"
   push:
@@ -22,6 +23,7 @@ on:
       - "008_ai_api_job_fenced_writes.sql"
       - "009_ai_api_embedding_batch_write.sql"
       - "010_content_addressed_extraction_objects.sql"
+      - "011_keyword_search_or_fallback.sql"
       - ".github/workflows/ai-api-backend.yml"
   workflow_dispatch:
 
@@ -119,7 +121,8 @@ jobs:
         run: node scripts/staging-ingestion-smoke.mjs
       - name: Confirm Gemini chat and embeddings via actual DOCX test
         if: ${{ success() }}
-        run: echo "Passed in the actual DOCX end-to-end test: Gemini generated a source-grounded answer and all 24 chunks received 768-dimensional Google embeddings."
+        run: |
+          echo "Passed in the actual DOCX end-to-end test: Gemini generated a source-grounded answer and all 24 chunks received 768-dimensional Google embeddings."
       - name: Report missing deployment credentials (presence only; never print values)
         if: ${{ env.CF_API_TOKEN == '' || env.SUPABASE_SERVICE_ROLE_KEY_SECRET == '' || env.GEMINI_API_KEY_SECRET == '' }}
         run: |
