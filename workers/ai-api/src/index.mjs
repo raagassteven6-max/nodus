@@ -637,7 +637,7 @@ async function handleChat(request, env, user) {
     });
   }
   const contextIds = history.map((m) => m.id);
-  await rpc(env, "record_message_context", { p_message: answer.id, p_context: contextIds }, user.token);
+  await rpc(env, "record_message_context", { p_message: answer.id, p_context: contextIds });
   const completedAnswer = rows(await rest(env, `/rest/v1/messages?id=eq.${answer.id}&owner_id=eq.${user.id}&status=eq.processing`, {
     method: "PATCH", prefer: "return=representation", body: { status: "completed", error: null },
   }))[0];
