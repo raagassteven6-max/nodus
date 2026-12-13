@@ -482,19 +482,21 @@ test("uploads a validated private Vault file through the authenticated API Worke
   const original = globalThis.fetch;
   const calls = [];
   const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  const documentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  let createdId;
   globalThis.fetch = async (url, init = {}) => {
     const parsed = new URL(String(url));
     calls.push({ path: parsed.pathname, method: init.method ?? "GET", headers: init.headers, body: init.body });
     if (parsed.pathname.endsWith("/auth/v1/user")) return Response.json({ id: userId });
     if (parsed.pathname.endsWith("/rest/v1/documents") && init.method === "POST") {
       const row = JSON.parse(init.body);
+      createdId = row.id;
+      assert.match(createdId, /^[0-9a-f-]{36}$/);
       assert.equal(row.owner_id, userId);
       assert.equal(row.original_filename, "private-test.pdf");
       assert.equal(row.status, "uploading");
       return Response.json([{ id: documentId }], { status: 201 });
     }
-    if (parsed.pathname.endsWith("/storage/v1/object/vault/" + userId + "/original/" + documentId + ".pdf")) {
+    if (parsed.pathname.endsWith("/storage/v1/object/vault/" + userId + "/original/" + createdId + ".pdf")) {
       assert.equal(init.method, "POST");
       assert.equal(new Headers(init.headers).get("apikey"), "sb_secret_test_key");
       assert.equal(new Headers(init.headers).get("x-upsert"), "false");
@@ -513,8 +515,8 @@ test("uploads a validated private Vault file through the authenticated API Worke
     }), env);
     assert.equal(response.status, 201);
     assert.equal(response.headers.get("access-control-allow-origin"), "https://app.example.test");
-    assert.deepEqual(await response.json(), { documentId, status: "uploaded" });
-    assert.equal(calls.filter((call) => call.path.endsWith("/storage/v1/object/vault/" + userId + "/original/" + documentId + ".pdf")).length, 1);
+    assert.deepEqual(await response.json(), { documentId: createdId, status: "uploaded" });
+    assert.equal(calls.filter((call) => call.path.endsWith("/storage/v1/object/vault/" + userId + "/original/" + createdId + ".pdf")).length, 1);
   } finally { globalThis.fetch = original; }
 });
 
