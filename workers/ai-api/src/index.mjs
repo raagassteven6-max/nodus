@@ -700,7 +700,7 @@ async function handleChat(request, env, user) {
         ...history.slice(-12).map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content })),
         { role: "user", content: prompt },
       ],
-    }, { timeoutMs: 15000, dataClass: "private" });
+    }, { timeoutMs: 15000, dataClass: "private", ...(sources.length ? { task: "document_analysis" } : {}) });
   } catch {
     await rest(env, `/rest/v1/messages?id=eq.${userMessage.id}&owner_id=eq.${user.id}`, {
       method: "PATCH", prefer: "return=minimal", body: { status: "failed", error: "provider_unavailable" },

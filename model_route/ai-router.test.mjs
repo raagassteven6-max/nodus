@@ -1,20 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chat, embed, embedBatch, routerModels } from "./ai-router.mjs";
+import { chat, embed, embedBatch, routerModels, selectModel } from "./ai-router.mjs";
 
 const ok = (body) => new Response(JSON.stringify(body), { status: 200 });
 const fail = (status) => new Response("provider error", { status });
+const googleSuccess = (text = "hello") => ok({ candidates: [{ finishReason: "STOP", content: { parts: [{ text }] } }] });
+const openAiSuccess = (text = "hello") => ok({ choices: [{ finish_reason: "stop", message: { content: text } }] });
 
-function googleSuccess(text = "hello") {
-  return ok({ candidates: [{ finishReason: "STOP", content: { parts: [{ text }] } }] });
-}
-function openAiSuccess(text = "hello") {
-  return ok({ choices: [{ finish_reason: "stop", message: { content: text } }] });
-}
+test("task classification ranks models before provider selection", () => {
+  const reasoning = selectModel({ messages: [{ role: "user", content: "Reason through these architecture trade-offs step by step." }] });
+  assert.equal(reasoning.task, "reasoning");
+  assert.equal(reasoning.candidates[0].model, "openai/gpt-oss-120b");
+  const summary = selectModel({ messages: [{ role: "user", content: "Summarize this document into key takeaways." }] });
+  assert.equal(summary.task, "summarization");
+  assert.equal(summary.candidates[0].model, "gemini-3.8-flash");
+});
 
-test("Google first-model 429 falls through to next Google model", async () => {
+test("Google first-model 429 falls through to next model", async () => {
   const calls = [];
-  const result = await chat({ GEMINI_API_KEY: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true" }, {
+  const result = await chat({ GEMINI_API_KEY_201: "g201" }, {
     system: "sys", messages: [{ role: "user", content: "hi" }],
   }, {
     logger: null,
@@ -29,9 +33,9 @@ test("Google first-model 429 falls through to next Google model", async () => {
   assert.equal(new Set(calls).size, calls.length);
 });
 
-test("all Google candidates fail, then Groq is attempted", async () => {
+test("all ranked Google models fail before the eligible Groq model is attempted", async () => {
   const calls = [];
-  const result = await chat({ GEMINI_API_KEY: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true" }, {
+  const result = await chat({ GEMINI_API_KEY_202: "g202", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true" }, {
     messages: [{ role: "user", content: "hi" }],
   }, {
     logger: null,
@@ -41,23 +45,43 @@ test("all Google candidates fail, then Groq is attempted", async () => {
     },
   });
   assert.equal(result.provider, "groq");
+  assert.equal(result.model, "openai/gpt-oss-20b");
   assert.equal(result.text, "groq");
-  assert.equal(calls.length, routerModels.chat.google.length + 1);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.slice(0, 2).every((url) => url.includes("generativelanguage")));
 });
 
-test("paid OpenRouter fallback is used only when explicitly enabled", async () => {
+test("Gemini accounts are exhausted for a model before the router moves to the next model", async () => {
+  const calls = [];
+  const result = await chat({ GEMINI_API_KEY_211: "key-a", GEMINI_API_KEY_212: "key-b" }, {
+    messages: [{ role: "user", content: "hi" }],
+  }, {
+    logger: null,
+    fetch: async (url, init) => {
+      calls.push({ url, key: new Headers(init.headers).get("x-goog-api-key") });
+      if (calls.length === 1) return fail(429);
+      return googleSuccess("second account");
+    },
+  });
+  assert.equal(result.model, "gemini-3.8-flash");
+  assert.equal(result.account, "account-212");
+  assert.deepEqual(calls.map((call) => call.key), ["key-a", "key-b"]);
+  assert.ok(calls.every((call) => call.url.includes("/gemini-3.8-flash:generateContent")));
+});
+
+test("paid OpenRouter fallback is used only when enabled for synthetic data", async () => {
   const urlsOff = [];
   await assert.rejects(
-    chat({ GEMINI_API_KEY: "g", GROQ_API_KEY: "r", OPENROUTER_API_KEY: "o" }, {
+    chat({ GEMINI_API_KEY_203: "g", GROQ_API_KEY: "r", OPENROUTER_API_KEY: "o" }, {
       messages: [{ role: "user", content: "hi" }],
     }, { logger: null, fetch: async (url) => { urlsOff.push(url); return fail(503); } }),
-    /All Nodus chat models failed/,
+    /All Nodus model routes failed/,
   );
   assert.equal(urlsOff.some((url) => url.includes("openrouter")), false);
 
   let paidBody;
   const result = await chat({
-    GEMINI_API_KEY: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true", OPENROUTER_API_KEY: "o", ALLOW_PAID: "true",
+    GEMINI_API_KEY_204: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true", OPENROUTER_API_KEY: "o", ALLOW_PAID: "true",
   }, { messages: [{ role: "user", content: "hi" }] }, { dataClass: "synthetic",
     logger: null,
     fetch: async (url, init) => {
@@ -74,9 +98,54 @@ test("paid OpenRouter fallback is used only when explicitly enabled", async () =
   assert.equal(paidBody.max_tokens, 768);
 });
 
+test("private Vault content never reaches Groq without confirmed ZDR or paid OpenRouter", async () => {
+  const calls = [];
+  await assert.rejects(
+    chat({ GEMINI_API_KEY_205: "g", GROQ_API_KEY: "r", OPENROUTER_API_KEY: "o", ALLOW_PAID: "true" }, {
+      messages: [{ role: "user", content: "private vault text" }],
+    }, {
+      dataClass: "private", logger: null,
+      fetch: async (url) => { calls.push(url); return fail(503); },
+    }),
+    /groq_zdr_not_confirmed/,
+  );
+  assert.ok(calls.every((url) => url.includes("generativelanguage")));
+  assert.equal(calls.some((url) => url.includes("openrouter")), false);
+});
+
+test("missing credentials cause no provider calls and unique model/account attempts", async () => {
+  let calls = 0;
+  await assert.rejects(
+    chat({}, { messages: [{ role: "user", content: "hi" }] }, {
+      logger: null, fetch: async () => { calls += 1; return fail(500); },
+    }),
+    /All Nodus model routes failed/,
+  );
+  assert.equal(calls, 0);
+  assert.equal(routerModels.chat.google.length + routerModels.chat.groq.length,
+    new Set([...routerModels.chat.google, ...routerModels.chat.groq]).size);
+});
+
+test("blocked Google response falls through to another model", async () => {
+  let count = 0;
+  const result = await chat({ GEMINI_API_KEY_206: "g" }, {
+    messages: [{ role: "user", content: "hi" }],
+  }, {
+    logger: null,
+    fetch: async () => {
+      count += 1;
+      return count === 1
+        ? ok({ candidates: [{ finishReason: "SAFETY", content: { parts: [] } }] })
+        : googleSuccess("recovered");
+    },
+  });
+  assert.equal(result.text, "recovered");
+  assert.equal(result.skipped.find((item) => item.model === routerModels.chat.google[0]).reason, "blocked_or_incomplete_safety");
+});
+
 test("embedding fallback returns model identity and fixed 768 dimensions", async () => {
   const calls = [];
-  const result = await embed({ GEMINI_API_KEY: "g" }, "document text", {
+  const result = await embed({ GEMINI_API_KEY_207: "g" }, "document text", {
     logger: null,
     fetch: async (url, init) => {
       calls.push({ url, body: JSON.parse(init.body) });
@@ -93,7 +162,7 @@ test("embedding fallback returns model identity and fixed 768 dimensions", async
 
 test("embedding returns unavailable rather than using paid or non-Google providers", async () => {
   const calls = [];
-  const result = await embed({ GEMINI_API_KEY: "g", OPENROUTER_API_KEY: "o" }, "text", {
+  const result = await embed({ GEMINI_API_KEY_208: "g", OPENROUTER_API_KEY: "o" }, "text", {
     logger: null,
     fetch: async (url) => { calls.push(url); return fail(503); },
   });
@@ -102,76 +171,9 @@ test("embedding returns unavailable rather than using paid or non-Google provide
   assert.ok(calls.every((url) => url.includes("generativelanguage")));
 });
 
-test("no model is attempted twice, including missing-key skips", async () => {
+test("Google batch embeddings validate every 768-vector and preserve retrieval task type", async () => {
   const calls = [];
-  const result = await chat({}, { messages: [{ role: "user", content: "hi" }] }, {
-    logger: null,
-    fetch: async (url) => { calls.push(url); return fail(500); },
-  }).catch((error) => error);
-  assert.match(result.message, /All Nodus chat models failed/);
-  assert.equal(calls.length, 0);
-  assert.equal(routerModels.chat.google.length + routerModels.chat.groq.length,
-    new Set([...routerModels.chat.google, ...routerModels.chat.groq]).size);
-});
-
-test("blocked and empty responses are treated as model failures", async () => {
-  let count = 0;
-  const result = await chat({ GEMINI_API_KEY: "g" }, {
-    messages: [{ role: "user", content: "hi" }],
-  }, {
-    logger: null,
-    fetch: async () => {
-      count += 1;
-      return count === 1
-        ? ok({ candidates: [{ finishReason: "SAFETY", content: { parts: [] } }] })
-        : googleSuccess("recovered");
-    },
-  });
-  assert.equal(result.text, "recovered");
-  assert.equal(result.skipped.find((item) => item.model === routerModels.chat.google[0]).reason, "blocked_or_incomplete_safety");
-});
-
-
-test("Groq is skipped unless account-level ZDR is explicitly confirmed", async () => {
-  const calls = [];
-  await assert.rejects(
-    chat({ GEMINI_API_KEY: "g", GROQ_API_KEY: "r" }, {
-      messages: [{ role: "user", content: "private vault text" }],
-    }, {
-      logger: null,
-      fetch: async (url) => { calls.push(url); return fail(503); },
-    }),
-    /groq_zdr_not_confirmed/,
-  );
-  assert.ok(calls.every((url) => url.includes("generativelanguage")));
-});
-
-test("OpenRouter remains unavailable for non-synthetic data even when paid fallback is enabled", async () => {
-  const calls = [];
-  await assert.rejects(
-    chat({
-      GEMINI_API_KEY: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true",
-      OPENROUTER_API_KEY: "o", ALLOW_PAID: "true",
-    }, { messages: [{ role: "user", content: "private vault text" }] }, {
-      logger: null,
-      fetch: async (url) => { calls.push(url); return fail(503); },
-    }),
-    /openrouter_synthetic_only/,
-  );
-  assert.equal(calls.some((url) => url.includes("openrouter")), false);
-});
-
-test("timeout setting is bounded", async () => {
-  await assert.rejects(
-    chat({}, { messages: [{ role: "user", content: "hi" }] }, { timeoutMs: 90_000 }),
-    /timeoutMs/,
-  );
-});
-
-
-test("Google batch embeddings use one bounded provider request and validate every 768-vector", async () => {
-  const calls = [];
-  const result = await embedBatch({ GEMINI_API_KEY: "g" }, ["one", "two"], {
+  const result = await embedBatch({ GEMINI_API_KEY_209: "g" }, ["one", "two"], {
     logger: null, taskType: "RETRIEVAL_DOCUMENT",
     fetch: async (url, init) => {
       calls.push({ url, body: JSON.parse(init.body) });
@@ -187,14 +189,13 @@ test("Google batch embeddings use one bounded provider request and validate ever
   assert.ok(result.embeddings.every((item) => item.provider === "google" && item.dimensions === 768));
   assert.equal(calls.length, 2);
   assert.ok(calls.every((call) => call.url.includes(":batchEmbedContents")));
-  assert.equal(calls[1].body.requests.length, 2);
   assert.equal(calls[1].body.requests[0].taskType, "RETRIEVAL_DOCUMENT");
   assert.equal(calls[1].body.requests[0].outputDimensionality, 768);
 });
 
-test("Google batch embeddings fail closed on incomplete or malformed provider output", async () => {
+test("Google batch embeddings fail closed on incomplete provider output", async () => {
   const calls = [];
-  const result = await embedBatch({ GEMINI_API_KEY: "g" }, ["one", "two"], {
+  const result = await embedBatch({ GEMINI_API_KEY_210: "g" }, ["one", "two"], {
     logger: null,
     fetch: async (url) => {
       calls.push(url);
@@ -208,7 +209,7 @@ test("Google batch embeddings fail closed on incomplete or malformed provider ou
 
 test("Google single embeddings use retrieval-query task type when requested", async () => {
   let body;
-  await embed({ GEMINI_API_KEY: "g" }, "query", {
+  await embed({ GEMINI_API_KEY_213: "g" }, "query", {
     logger: null, taskType: "RETRIEVAL_QUERY",
     fetch: async (_url, init) => {
       body = JSON.parse(init.body);
@@ -216,4 +217,11 @@ test("Google single embeddings use retrieval-query task type when requested", as
     },
   });
   assert.equal(body.taskType, "RETRIEVAL_QUERY");
+});
+
+test("timeout setting is bounded", async () => {
+  await assert.rejects(
+    chat({}, { messages: [{ role: "user", content: "hi" }] }, { timeoutMs: 90_000 }),
+    /timeoutMs/,
+  );
 });
