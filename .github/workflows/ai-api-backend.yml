@@ -43,6 +43,8 @@ jobs:
           node-version: 22
       - run: npm install --ignore-scripts
       - run: npm test
+      - name: Validate staging upload smoke script syntax
+        run: node --check scripts/staging-ingestion-smoke.mjs
       - name: Validate Worker bundle
         run: npx wrangler deploy --dry-run --outdir .wrangler-dist
         env:
