@@ -769,7 +769,9 @@ export default {
       const status = error instanceof HttpError ? error.status : error instanceof RetryableError ? 503 : 500;
       const code = error instanceof HttpError ? error.code : error instanceof RetryableError ? "temporary_backend_failure" : "internal_error";
       try { console.error("nodus_ai_api_error", { code, status, path: new URL(request.url).pathname }); } catch {}
-      return json({ error: code }, status);
+      let corsHeaders = {};
+      try { corsHeaders = originHeaders(request, env); } catch { /* do not reflect unapproved origins */ }
+      return json({ error: code }, status, corsHeaders);
     }
   },
   async scheduled(_controller, env, ctx) {
