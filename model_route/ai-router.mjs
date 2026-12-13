@@ -114,12 +114,12 @@ function taskFor(input, options) {
 }
 function rankedModels(task, options) {
   return MODEL_REGISTRY.filter((model) => model.tasks.includes(task))
-    .filter((model) => !model.paid || (options.allowPaid === true && options.dataClass === "synthetic"))
+    .filter((model) => !model.paid || options.dataClass === "synthetic")
     .sort((a, b) => (a.rank[task] ?? 99) - (b.rank[task] ?? 99));
 }
 function providerEligible(env, model, options) {
   if (model.provider === "groq" && env.GROQ_ZDR_CONFIRMED !== "true") return false;
-  if (model.provider === "openrouter" && !(env.ALLOW_PAID === "true" && options.dataClass === "synthetic" && options.allowPaid === true)) return false;
+  if (model.provider === "openrouter" && !(env.ALLOW_PAID === "true" && options.dataClass === "synthetic")) return false;
   return true;
 }
 function cooldownKey(provider, model, account) { return `${provider}:${model}:${account}`; }
