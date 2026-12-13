@@ -1,10 +1,11 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { withStorageUploadTimeout } from "./storage-fetch";
 
 const url = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const anon = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
 const api = (import.meta.env.VITE_NODUS_API_URL as string | undefined)?.replace(/\/$/, "") ?? "";
 export const configured = Boolean(url && anon && api);
-export const supabase: SupabaseClient | null = url && anon ? createClient(url, anon, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } }) : null;
+export const supabase: SupabaseClient | null = url && anon ? createClient(url, anon, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }, global: { fetch: withStorageUploadTimeout(globalThis.fetch.bind(globalThis)) } }) : null;
 
 export type Workspace = { id: string; name: string; description?: string | null; created_at?: string };
 export type DocumentRecord = { id: string; title: string; original_filename: string; file_size: number; status: string; status_detail?: string | null; created_at: string; mime_type?: string | null };
@@ -50,7 +51,8 @@ export async function uploadDocument(file:File,onStage?:(stage:UploadStage)=>voi
   onStage?.("uploading");
   const {error:uploadError}=await client.storage.from("vault").upload(key,file,{contentType:mime[ext],upsert:false});
   if(uploadError) {
-    const detail=uploadError.message.slice(0,500);
+    const timedOut=/abort|timeout/i.test(uploadError.message);
+    const detail=(timedOut?"Storage upload timed out after 120 seconds. Check your connection and try again.":uploadError.message).slice(0,500);
     const {error:statusError}=await client.from("documents").update({status:"failed",status_detail:detail}).eq("id",id).eq("owner_id",session.user.id).eq("status","uploading");
     if(statusError) throw new Error("Storage upload failed: "+detail+". The document status could not be updated: "+statusError.message);
     throw new Error("Storage upload failed: "+detail);
