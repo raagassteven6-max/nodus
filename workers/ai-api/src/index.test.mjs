@@ -496,6 +496,10 @@ test("uploads a validated private Vault file through the authenticated API Worke
       assert.equal(row.status, "uploading");
       return Response.json([{ id: createdId }], { status: 201 });
     }
+    if (parsed.pathname.endsWith("/rest/v1/documents") && init.method === "PATCH") {
+      assert.equal(JSON.parse(init.body).status, "uploaded");
+      return Response.json([{ id: createdId, status: "uploaded" }]);
+    }
     if (parsed.pathname.endsWith("/storage/v1/object/vault/" + userId + "/original/" + createdId + ".pdf")) {
       assert.equal(init.method, "POST");
       assert.equal(new Headers(init.headers).get("apikey"), "sb_secret_test_key");
