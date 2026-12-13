@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 const base = process.env.SUPABASE_URL;
 const anon = process.env.SUPABASE_ANON_KEY;
@@ -12,7 +12,7 @@ const publicHeaders = { apikey: anon, "content-type": "application/json" };
 const tag = randomUUID();
 const email = `nodus-staging-real-doc-${process.env.GITHUB_RUN_ID ?? Date.now()}-${tag.slice(0, 8)}@example.com`;
 const password = `Nodus-Staging-${randomUUID()}-Aa9!`;
-const documentId = randomUUID();
+let documentId = null;
 const filename = "slayer_arts_worldbuilding_chat.docx";
 const sourceKey = filename; // User-uploaded private Vault object; never delete or modify this source.
 const mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -48,14 +48,6 @@ async function storageGet(key) {
     headers: { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }) },
   }, [200]);
 }
-async function storageUpload(key, bytes) {
-  const path = key.split("/").map(encodeURIComponent).join("/");
-  return request(`${base}/storage/v1/object/vault/${path}`, {
-    method: "POST",
-    headers: { apikey: service, ...(service.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${service}` }), "content-type": mimeType, "x-upsert": "true" },
-    body: bytes,
-  }, [200]);
-}
 async function storageDelete(key) {
   return request(`${base}/storage/v1/object/vault`, {
     method: "DELETE",
@@ -67,8 +59,6 @@ try {
   const source = await storageGet(sourceKey);
   const bytes = source.bytes;
   if (bytes.byteLength < 1000 || bytes.byteLength > 25 * 1024 * 1024) throw new Error("source_docx_size_invalid");
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-
   const created = await request(`${base}/auth/v1/admin/users`, {
     method: "POST", headers: adminHeaders,
     body: JSON.stringify({ email, password, email_confirm: true, user_metadata: { nodus_staging_test: true, source: "user_uploaded_docx" } }),
@@ -83,17 +73,21 @@ try {
   accessToken = signed.body?.access_token;
   if (!accessToken) throw new Error("auth_password_signin_missing_access_token");
 
-  uploadedKey = `${userId}/original/${documentId}.docx`;
-  await storageUpload(uploadedKey, bytes);
-
-  await rest("documents", {
-    method: "POST", headers: { Prefer: "return=representation" },
-    body: JSON.stringify({
-      id: documentId, owner_id: userId, title: "Slayer Arts & Character Development",
-      original_filename: filename, mime_type: mimeType, file_size: bytes.byteLength,
-      storage_object_key: uploadedKey, sha256, status: "uploaded",
-    }),
+  const uploadForm = new FormData();
+  uploadForm.append("file", new Blob([bytes], { type: mimeType }), filename);
+  const uploaded = await request(`${worker}/v1/documents/upload`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${accessToken}` },
+    body: uploadForm,
   }, [201]);
+  documentId = uploaded.body?.documentId ?? null;
+  if (!documentId || uploaded.body?.status !== "uploaded") throw new Error("api_worker_upload_not_confirmed");
+  const documentQ = new URLSearchParams({
+    select: "storage_object_key", id: `eq.${documentId}`, owner_id: `eq.${userId}`, limit: "1",
+  });
+  const documentRow = await rest(`documents?${documentQ}`);
+  uploadedKey = documentRow.body?.[0]?.storage_object_key ?? null;
+  if (!uploadedKey) throw new Error("api_worker_upload_storage_key_missing");
 
   const ingest = await request(`${worker}/v1/documents/ingest`, {
     method: "POST",
