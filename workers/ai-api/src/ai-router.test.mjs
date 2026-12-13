@@ -65,7 +65,7 @@ test("routes by model rank, then uses the eligible provider adapter", async () =
     GROQ_API_KEY: "groq-key",
     GROQ_ZDR_CONFIRMED: "true",
   }, {
-    messages: [{ role: "user", content: "Reason through this architecture and its trade-offs." }],
+    messages: [{ role: "user", content: "Hello there." }],
   }, {
     logger: null,
     fetch: async (url, init) => {
