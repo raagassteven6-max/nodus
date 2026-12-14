@@ -1,0 +1,10 @@
+set search_path=public,extensions;
+select 'exact (index disabled): '||count(*) from (select 1 from public.chunk_embeddings e where e.model_id='gemini-embedding-2' and e.document_id='10000000-0000-4000-8000-000000000042' order by e.embedding <=> (select v from qv) limit 8 offset 0) s where false;
+set enable_indexscan=off; set enable_bitmapscan=on;
+select 'default ef_search=40, 1-doc filter, rows returned: '||count(*) from (select e.chunk_id from public.chunk_embeddings e where e.model_id='gemini-embedding-2' and e.document_id='10000000-0000-4000-8000-000000000042' order by e.embedding <=> (select v from qv) limit 8) s;
+reset enable_indexscan; reset enable_bitmapscan;
+select 'hnsw default 1-doc filter rows: '||count(*) from (select e.chunk_id from public.chunk_embeddings e where e.model_id='gemini-embedding-2' and e.document_id='10000000-0000-4000-8000-000000000042' order by e.embedding <=> (select v from qv) limit 8) s;
+set hnsw.iterative_scan = relaxed_order;
+select 'hnsw + iterative_scan relaxed_order, 1-doc filter rows: '||count(*) from (select e.chunk_id from public.chunk_embeddings e where e.model_id='gemini-embedding-2' and e.document_id='10000000-0000-4000-8000-000000000042' order by e.embedding <=> (select v from qv) limit 8) s;
+set hnsw.max_scan_tuples = 20000;
+select 'same, max_scan_tuples=20000: '||count(*) from (select e.chunk_id from public.chunk_embeddings e where e.model_id='gemini-embedding-2' and e.document_id='10000000-0000-4000-8000-000000000042' order by e.embedding <=> (select v from qv) limit 8) s;
