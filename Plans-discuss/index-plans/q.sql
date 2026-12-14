@@ -1,0 +1,2 @@
+set search_path=public,extensions;
+explain (analyze, summary on) select c.id, (1-(e.embedding <=> (select v from qv)))::real from public.chunk_embeddings e join public.chunks c on c.id=e.chunk_id and c.document_id=e.document_id and c.owner_id=e.owner_id join public.documents d on d.id=c.document_id and d.owner_id=c.owner_id where e.owner_id='00000000-0000-4000-8000-0000000000a1' and e.model_id='gemini-embedding-2' and d.deleted_at is null and d.status in ('ready','ready_keyword_only') order by e.embedding <=> (select v from qv) limit 8;
