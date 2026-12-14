@@ -6,7 +6,7 @@
 **Branch reviewed:** `main`  
 **Repository HEAD at preparation:** `809835092afa5eb7f7bbd759069b799128c316dc0`  
 **Date:** 15 December 2026  
-**Status:** Proposed technical design — requires owner review before implementation  
+**Status:** Owner-approved technical direction — implementation not yet authorized  
 **Predecessor:** [Nodusiam — Consolidated RIL Architecture](./Nodusiam.md)
 
 **Authored: Steven R.**  
@@ -760,16 +760,17 @@ Do not introduce a paid queue, graph service, or new storage product to meet the
 
 ---
 
-## 12. Open decisions requiring owner approval
+## 12. Owner decisions — approved
 
-The architecture is approved, but these implementation details must be explicitly reviewed before coding:
-1. Whether RIL extraction is first launched per selected document, per Workspace, or both. Recommendation: both, with a bounded document selection and Workspace option.
-2. Whether a Vault-wide entity/claim record may use evidence from any owned Vault document, or whether all initial extraction should be anchored to selected documents. Recommendation: selected documents for extraction; Vault-wide scope only when explicitly requested.
-3. Whether the first release allows user-confirmed facts to be entered directly in the review UI. Recommendation: yes, but store them as user-confirmed evidence distinct from document evidence.
-4. Whether Research reports should be persisted in v1. Recommendation: no; copy/export first.
-5. Whether Chat receives approved RIL context in the first RIL release or only after Research Mode proves the context format. Recommendation: Research first, then optional Chat integration after regression tests.
+**Owner approval recorded: 15 December 2026.** The owner explicitly agreed with all five proposed decisions below. These are now settled product/technical decisions for the implementation plan; they do not authorize implementation by themselves.
 
-No implementation should begin until the owner has reviewed these choices and approved the technical specification.
+1. **Extraction scope — approved:** Support both selected-document extraction and an explicitly requested Workspace-level extraction. Keep each operation bounded and make its scope visible.
+2. **Vault-wide knowledge — approved:** Initial extraction is anchored to selected documents. Vault-wide scope is used only when explicitly requested; do not silently sweep the entire Vault.
+3. **User-confirmed facts — approved:** Allow explicit user-confirmed facts in the review UI. Store them as user-confirmation evidence, distinct from document-backed evidence.
+4. **Research persistence — approved:** Do not persist Research reports as durable artifacts in v1. Provide copy/export first. A future persistence feature requires a separate product decision.
+5. **Chat integration — approved:** Research Mode comes first. Integrate approved RIL context into Chat only after Research Mode validates the shared context format and regression tests pass. Chat and Research remain separate experiences and both call shared RIL services directly.
+
+These decisions close the five open product questions from the original draft. Remaining implementation details, repository/live-environment verification, migration review, and release authorization are still required before coding or deployment.
 
 ---
 
