@@ -81,7 +81,7 @@ function DocumentPage(){
     setForgetBusy(true);setForgetMsg("");
     try{
       const result=await backend.forgetDocument(documentId);
-      setForgetStatus({documentId:result.documentId,jobId:result.jobId,status:"queued",stage:"tombstoned",createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),storagePurged:false});
+      setForgetStatus(result);
       setConfirmForget(false);
       await data.refresh();
     }catch(e){setForgetMsg(e instanceof Error?e.message:"Could not start Forget.")}
