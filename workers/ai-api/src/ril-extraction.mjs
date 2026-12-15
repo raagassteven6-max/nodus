@@ -192,3 +192,22 @@ export function validateRilReviewDecisions(value) {
     return { kind: decision.kind, id: decision.id, action: decision.action };
   });
 }
+
+const RIL_BATCH_MAX_CHUNKS=30,RIL_BATCH_MAX_CHARS=48000,RIL_GLOBAL_MAX_BATCHES=12,RIL_GLOBAL_MAX_CHUNKS=360,RIL_GLOBAL_MAX_CHARS=576000;
+function batchFail(code){const e=new Error(code);e.code=code;throw e;}
+export function planRilExtractionBatches(chunks){if(!Array.isArray(chunks)||chunks.length<1||chunks.length>RIL_GLOBAL_MAX_CHUNKS)batchFail("ril_global_chunk_budget_exceeded");const seen=new Set();let total=0,batches=[],current=[],chars=0;for(const c of chunks){if(!c||typeof c.id!=="string"||typeof c.document_id!=="string"||typeof c.content!=="string"||!c.content.length||seen.has(c.id))batchFail("ril_source_manifest_invalid");seen.add(c.id);const n=c.content.length;total+=n;if(n>RIL_BATCH_MAX_CHARS)batchFail("ril_single_chunk_exceeds_provider_limit");if(current.length&&(current.length>=RIL_BATCH_MAX_CHUNKS||chars+n>RIL_BATCH_MAX_CHARS)){batches.push(current);current=[];chars=0;}current.push(c);chars+=n;}if(current.length)batches.push(current);if(total>RIL_GLOBAL_MAX_CHARS)batchFail("ril_global_source_character_budget_exceeded");if(batches.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");return batches;}
+export function mergeRilExtractionBatches(results){if(!Array.isArray(results)||results.length<1||results.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");const out={entities:[],claims:[],relationships:[],unresolved:[]},keys=new Set(),identities=new Set();let evidence=0;for(const r of results){if(!r||typeof r!=="object")batchFail("ril_batch_result_invalid");for(const k of ["entities","claims","relationships","unresolved"]){if(!Array.isArray(r[k]))batchFail("ril_batch_result_invalid");out[k].push(...r[k]);}for(const k of ["entities","claims","relationships"])for(const x of r[k]){const key=k+":"+x.key;if(keys.has(key))batchFail("ril_duplicate_candidate_key");keys.add(key);evidence+=x.evidence?.length??0;if(k==="entities"){const name=String(x.name??"").normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim().replace(/\s+/g," ");if(name&&identities.has(name))batchFail("ril_cross_batch_identity_collision");if(name)identities.add(name);}}}if(out.entities.length>20)batchFail("ril_global_entity_budget_exceeded");if(out.claims.length>30)batchFail("ril_global_claim_budget_exceeded");if(out.relationships.length>20)batchFail("ril_global_relationship_budget_exceeded");if(out.unresolved.length>20)batchFail("ril_global_unresolved_budget_exceeded");if(evidence>150)batchFail("ril_global_evidence_budget_exceeded");return out;}
+
+export async function runRilExtractionBatches({batches,renewLease,generate}) {
+  if(!Array.isArray(batches)||!batches.length||batches.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");
+  const results=[],providerRuns=[];let outputChars=0;
+  for(let i=0;i<batches.length;i++){
+    if(i>0){const renewed=await renewLease();if(renewed!==true)batchFail("ril_extraction_lease_lost");}
+    const generated=await generate(batches[i]);
+    if(!generated||typeof generated.text!=="string")batchFail("ril_provider_output_invalid");
+    outputChars+=generated.text.length;if(outputChars>360000)batchFail("ril_global_output_budget_exceeded");
+    results.push(validateRilExtractionText(generated.text,batches[i]));
+    providerRuns.push({provider:generated.provider,model:generated.model});
+  }
+  return {extracted:mergeRilExtractionBatches(results),providerRuns,aggregateOutputChars:outputChars};
+}
