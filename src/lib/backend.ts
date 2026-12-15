@@ -12,7 +12,7 @@ export type Workspace = { id: string; name: string; description?: string | null;
 export type DocumentRecord = { id: string; title: string; original_filename: string; file_size: number; status: string; status_detail?: string | null; created_at: string; mime_type?: string | null; deleted_at?: string | null };
 export type ForgetStatus = { documentId: string; jobId: string; status: "queued" | "processing" | "retryable_failure" | "permanent_failure" | "completed" | "cancelled" | "needs_user_action"; stage: string | null; createdAt: string; updatedAt: string; storagePurged: boolean };
 export type ForgetReview = { id: string; message_id: string; action: string; origin: "retrieved" | "derived"; status: "awaiting_review"; created_at: string; content: string };
-export type Conversation = { id: string; title: string | null; workspace_id: string | null; created_at: string; last_activity_at?: string };
+export type Conversation = { id: string; title: string | null; workspace_id: string | null; created_at: string; last_activity_at?: string; former_workspace_name?: string | null; workspace_deleted_at?: string | null };
 export type Message = { id: string; role: "user" | "assistant"; content: string; status: string; created_at: string; provider?: string | null; model?: string | null; citations?: Citation[] };
 export type Citation = { citation: number; documentId: string; chunkId: string; pageStart: number | null; pageEnd: number | null; headingPath: string | null; documentTitle?: string; originalFilename?: string };
 
@@ -57,7 +57,49 @@ export async function resolveForgetReview(taskId:string,decision:"keep"|"remove"
 }
 
 export async function listWorkspaces() { const {client}=await requireClient(); const {data,error}=await client.from("workspaces").select("id,name,description,created_at").order("created_at",{ascending:false}); if(error) throw error; return (data??[]) as Workspace[]; }
-export async function listConversations() { const {client}=await requireClient(); const {data,error}=await client.from("conversations").select("id,title,workspace_id,created_at,last_activity_at").order("last_activity_at",{ascending:false,nullsFirst:false}).limit(50); if(error) throw error; return (data??[]) as Conversation[]; }
+export async function createWorkspace(name:string,description:string) {
+  const {client}=await requireClient();
+  const {data,error}=await client.from("workspaces").insert({name:name.trim(),description:description.trim()||null}).select("id,name,description,created_at").single();
+  if(error) throw error;
+  return data as Workspace;
+}
+export async function updateWorkspace(id:string,name:string,description:string) {
+  const {client}=await requireClient();
+  const {data,error}=await client.from("workspaces").update({name:name.trim(),description:description.trim()||null}).eq("id",id).select("id,name,description,created_at").maybeSingle();
+  if(error) throw error;
+  if(!data) throw new Error("Workspace not found or access denied.");
+  return data as Workspace;
+}
+export async function deleteWorkspace(id:string) {
+  const {client}=await requireClient();
+  const {data,error}=await client.from("workspaces").delete().eq("id",id).select("id").maybeSingle();
+  if(error) throw error;
+  if(!data) throw new Error("Workspace not found or access denied.");
+}
+export async function listWorkspaceDocumentIds(workspaceId:string) {
+  const {client}=await requireClient();
+  const {data,error}=await client.from("workspace_documents").select("document_id").eq("workspace_id",workspaceId).order("linked_at",{ascending:false});
+  if(error) throw error;
+  return (data??[]).map(row=>row.document_id as string);
+}
+export async function addWorkspaceDocument(workspaceId:string,documentId:string) {
+  const {client}=await requireClient();
+  const {error}=await client.from("workspace_documents").insert({workspace_id:workspaceId,document_id:documentId});
+  if(error) throw error;
+}
+export async function removeWorkspaceDocument(workspaceId:string,documentId:string) {
+  const {client}=await requireClient();
+  const {error}=await client.from("workspace_documents").delete().eq("workspace_id",workspaceId).eq("document_id",documentId);
+  if(error) throw error;
+}
+export async function listWorkspaceConversations(workspaceId:string) {
+  const {client}=await requireClient();
+  const {data,error}=await client.from("conversations").select("id,title,workspace_id,created_at,last_activity_at,former_workspace_name,workspace_deleted_at").eq("workspace_id",workspaceId).order("last_activity_at",{ascending:false}).limit(100);
+  if(error) throw error;
+  return (data??[]) as Conversation[];
+}
+
+export async function listConversations() { const {client}=await requireClient(); const {data,error}=await client.from("conversations").select("id,title,workspace_id,created_at,last_activity_at,former_workspace_name,workspace_deleted_at").order("last_activity_at",{ascending:false,nullsFirst:false}).limit(50); if(error) throw error; return (data??[]) as Conversation[]; }
 export async function getMessages(id:string) {
   const {client}=await requireClient();
   const {data,error}=await client.from("messages").select("id,role,content,status,created_at,provider,model").eq("conversation_id",id).order("created_at");
