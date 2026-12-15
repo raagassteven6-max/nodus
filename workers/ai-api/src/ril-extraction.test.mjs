@@ -5,7 +5,7 @@ import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewD
 const chunkA = {
   id: "a1000000-0000-4000-8000-000000000001",
   document_id: "b1000000-0000-4000-8000-000000000001",
-  content: "Hedeki was the first hunter. The guild later organized the hunter industry.",
+  content: "Hedeki was the first hunter. The first hunter founded the guild. The guild later organized the hunter industry.",
   page_start: 1, page_end: 1, heading_path: "Origins",
 };
 const chunkB = {
