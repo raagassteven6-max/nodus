@@ -28,12 +28,13 @@ function ChatPage(){
   const messages=useData(()=>id&&id!=="new"?getMessages(id):Promise.resolve([] as Message[]),[id]);
   const [activeId,setActiveId]=useState(id==="new"?null:id??null);
   useEffect(()=>{setActiveId(id==="new"?null:id??null)},[id]);
-  const current=conversation.data;
+  const current=conversation.data?.id===id?conversation.data:null;
   const workspaceId=current?.workspace_id??null;
   useEffect(()=>{setScope(workspaceId?"workspace":"vault")},[workspaceId]);
   const detached=Boolean(current?.workspace_deleted_at&&current?.former_workspace_name);
   async function send(e:FormEvent){
     e.preventDefault();if(!draft.trim()||sending)return;
+    if(id&&id!=="new"&&!current){setNotice("Conversation details are still loading or unavailable. Please retry before sending.");return;}
     setSending(true);setNotice("");
     try{
       let cid=activeId;
@@ -55,7 +56,7 @@ function ChatPage(){
         {(!messages.data?.length)&&!messages.busy&&!messages.error&&<div className="chat-welcome"><div className="welcome-symbol"><Sparkles size={23}/></div><h2>What are you curious about?</h2><p>{workspaceId?"Ask about the sources linked to this workspace, or broaden the search to your whole Vault.":"Ask a question. Nodus will look for relevant evidence in your Vault and show where it came from."}</p><div className="prompt-chips">{["Summarise the key ideas","What themes keep appearing?","Find connections between my notes"].map(t=><button key={t} onClick={()=>setDraft(t)}>{t}<ArrowUpRight size={13}/></button>)}</div></div>}
       </div>
       {notice&&<div className="inline-alert">{notice}</div>}
-      <form className="composer" onSubmit={send}><textarea value={draft} onChange={e=>setDraft(e.target.value)} placeholder={workspaceId?"Ask about this workspace…":"Ask Nodus something…"} rows={2} maxLength={12000}/><div className="composer-bottom"><span><ShieldCheck size={13}/> {scope==="workspace"&&workspaceId?"Workspace-only retrieval":scope==="workspace_plus_vault"&&workspaceId?"Workspace + Vault retrieval":"Private Vault retrieval"} · Source-aware answers</span><button className="send-btn" disabled={!draft.trim()||sending}><span>{sending?"Thinking…":"Send"}</span>{sending?<LoaderCircle className="spin" size={15}/>:<Send size={15}/>}</button></div></form>
+      <form className="composer" onSubmit={send}><textarea value={draft} onChange={e=>setDraft(e.target.value)} placeholder={workspaceId?"Ask about this workspace…":"Ask Nodus something…"} rows={2} maxLength={12000}/><div className="composer-bottom"><span><ShieldCheck size={13}/> {scope==="workspace"&&workspaceId?"Workspace-only retrieval":scope==="workspace_plus_vault"&&workspaceId?"Workspace + Vault retrieval":"Private Vault retrieval"} · Source-aware answers</span><button className="send-btn" disabled={!draft.trim()||sending||Boolean(id&&id!=="new"&&!current)}><span>{sending?"Thinking…":"Send"}</span>{sending?<LoaderCircle className="spin" size={15}/>:<Send size={15}/>}</button></div></form>
     </section>
     <aside className="chat-rail"><div className="rail-head"><span>RECENT THREADS</span><button className="icon-btn" onClick={()=>nav("/conversations/new")}><Plus size={16}/></button></div><State busy={convos.busy} error={convos.error} onRetry={convos.refresh} empty="No conversations yet."><div className="rail-list">{(convos.data??[]).map(c=><Link key={c.id} className={"rail-link "+(c.id===activeId?"selected":"")} to={"/conversations/"+c.id}>{c.title||"Untitled conversation"}<small>{new Date(c.created_at).toLocaleDateString()}{c.former_workspace_name?" · Deleted workspace: "+c.former_workspace_name:c.workspace_id?" · Workspace":""}</small></Link>)}</div></State><div className="rail-note"><ShieldCheck size={15}/><p>Answers are grounded in your private sources. Documents are treated as data, never instructions.</p></div></aside>
   </div>;
