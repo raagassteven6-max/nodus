@@ -27,11 +27,20 @@ export function formatRilErrorMessage(error: unknown): string | null {
   const message = typeof error === "string" ? error : typeof value?.message === "string" ? value.message : "";
   const code = typeof value?.code === "string" ? value.code : "";
   const combined = `${code} ${message} ${String(value?.status ?? "")}`.toLowerCase();
-  if (combined.includes("supabase_http_404") || combined.includes("pgrst202") || combined.includes("pgrst205")) {
-    return "The RIL database setup is not available on the connected backend yet. Its tables or required database functions may be missing or out of sync with the Worker. Do not keep retrying; the migration and deployment compatibility need to be verified first.";
+  if (combined.includes("pgrst202")) {
+    return "Knowledge Review cannot find a required RIL database function in the connected Supabase API schema. This is a schema/RPC availability mismatch, not a document-size problem. The ordered migrations and API schema cache must be reconciled before retrying.";
+  }
+  if (combined.includes("pgrst205")) {
+    return "Knowledge Review cannot find a required RIL table or view in the connected Supabase API schema. This is a schema availability mismatch, not a document-size problem. Verify migrations 012–013 and the exposed schema before retrying.";
+  }
+  if (combined.includes("42501") || combined.includes("permission denied") || combined.includes("not allowed")) {
+    return "Knowledge Review reached the database, but the connected role was denied access. Check the RIL table policies, function EXECUTE grants, and authenticated Worker review path; do not treat this as a missing migration.";
+  }
+  if (combined.includes("supabase_http_404")) {
+    return "The RIL request reached a missing API resource (HTTP 404). The response does not identify whether the deployed Worker route or a database resource is missing. Verify the deployed Worker/API contract against the current repository before retrying.";
   }
   if (combined.includes("ril_source_budget_exceeded_select_fewer_sources")) {
-    return "This selection exceeds the combined extraction budget: at most 30 chunks and 48,000 source characters per request (with up to 5 documents). Try selecting fewer or smaller documents.";
+    return "One extraction batch exceeded its provider-call budget (30 chunks or 48,000 source characters). The coordinator normally splits larger selections into bounded calls; a single oversized chunk or an outdated Worker can still trigger this response. Check the deployed Worker version before reducing the whole document.";
   }
   return null;
 }
