@@ -363,11 +363,44 @@ begin
     v_job,v_token,
     '10000000-0000-4000-8000-000000000001',
     'vault',null,
-    '[]'::jsonb,'[]'::jsonb,'[]'::jsonb,'[]'::jsonb,
-    '{"candidateCounts":{"entities":0,"claims":0,"relationships":0}}'::jsonb
+    jsonb_build_array(jsonb_build_object(
+      'id','e5000000-0000-4000-8000-000000000005',
+      'canonical_name','Extracted Entity','entity_type','person',
+      'description',null,'aliases',jsonb_build_array('Test Alias'),'confidence_class','direct'
+    )),
+    jsonb_build_array(jsonb_build_object(
+      'id','f5000000-0000-4000-8000-000000000005',
+      'subject_entity_id','e5000000-0000-4000-8000-000000000005',
+      'claim_text','The first hunter founded the guild.','claim_type','historical_fact',
+      'temporal_expression',null,'confidence_class','direct'
+    )),
+    '[]'::jsonb,
+    jsonb_build_array(
+      jsonb_build_object('id','a8000000-0000-4000-8000-000000000008',
+        'target_kind','entity','entity_id','e5000000-0000-4000-8000-000000000005',
+        'evidence_kind','mention','document_id','a1000000-0000-4000-8000-000000000001',
+        'chunk_id','c1000000-0000-4000-8000-000000000001','excerpt','The first hunter'),
+      jsonb_build_object('id','a9000000-0000-4000-8000-000000000009',
+        'target_kind','claim','claim_id','f5000000-0000-4000-8000-000000000005',
+        'evidence_kind','supports','document_id','a1000000-0000-4000-8000-000000000001',
+        'chunk_id','c1000000-0000-4000-8000-000000000001',
+        'excerpt','The first hunter founded the guild')
+    ),
+    '{"candidateCounts":{"entities":1,"claims":1,"relationships":0}}'::jsonb
   );
   if v_completed->'candidateCounts' is null then
     raise exception 'atomic extraction completion did not return its result';
+  end if;
+  if (select status from public.ril_entities where id='e5000000-0000-4000-8000-000000000005') <> 'proposed' then
+    raise exception 'extracted entity did not remain proposed';
+  end if;
+  if (select status from public.ril_claims where id='f5000000-0000-4000-8000-000000000005') <> 'proposed' then
+    raise exception 'extracted claim did not remain proposed';
+  end if;
+  if (select count(*) from public.ril_evidence where id in (
+    'a8000000-0000-4000-8000-000000000008','a9000000-0000-4000-8000-000000000009'
+  )) <> 2 then
+    raise exception 'extraction did not persist its exact source evidence';
   end if;
 
   v_again := public.begin_ril_extraction(
