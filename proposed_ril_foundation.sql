@@ -586,8 +586,8 @@ begin
     into v_entity_ids, v_claim_direct_ids, v_relationship_direct_ids
     from public.ril_evidence e join tainted t on t.id = e.id;
 
-  if cardinality(v_entity_ids) = 0 and cardinality(v_claim_ids) = 0
-     and cardinality(v_relationship_ids) = 0 then
+  if cardinality(v_entity_ids) = 0 and cardinality(v_claim_direct_ids) = 0
+     and cardinality(v_relationship_direct_ids) = 0 then
     return;
   end if;
 
