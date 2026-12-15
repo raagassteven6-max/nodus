@@ -1,4 +1,4 @@
-name: Nodus AI API validation and staging deploy
+name: Nodus AI API validation
 
 on:
   pull_request:
@@ -10,6 +10,7 @@ on:
       - "009_ai_api_embedding_batch_write.sql"
       - "010_content_addressed_extraction_objects.sql"
       - "011_keyword_search_or_fallback.sql"
+      - "proposed_ril_foundation.sql"
       - ".github/workflows/ai-api-backend.yml"
       - ".github/workflows/ai-api-validation-tests.yml"
   push:
@@ -24,6 +25,7 @@ on:
       - "009_ai_api_embedding_batch_write.sql"
       - "010_content_addressed_extraction_objects.sql"
       - "011_keyword_search_or_fallback.sql"
+      - "proposed_ril_foundation.sql"
       - ".github/workflows/ai-api-backend.yml"
   workflow_dispatch:
 
@@ -45,112 +47,10 @@ jobs:
       - run: npm test
       - name: Validate staging upload smoke script syntax
         run: node --check scripts/staging-ingestion-smoke.mjs
-      - name: Validate Worker bundle
+      - name: Validate Worker bundle without deploying
         run: npx wrangler deploy --dry-run --outdir .wrangler-dist
         env:
           SUPABASE_URL: https://staging-placeholder.invalid
           SUPABASE_ANON_KEY: build-only-placeholder
           SUPABASE_SERVICE_ROLE_KEY: build-only-placeholder
           GEMINI_API_KEY: build-only-placeholder
-
-  deploy-staging:
-    if: github.event_name != 'pull_request'
-    needs: test-and-build
-    runs-on: ubuntu-latest
-    environment: nodus-staging
-    defaults:
-      run:
-        working-directory: workers/ai-api
-    env:
-      CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CF_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
-      SUPABASE_URL_SECRET: "https://yhutkxwjcorhdoeuibof.supabase.co"
-      SUPABASE_ANON_KEY_SECRET: "sb_publishable_NyESOaxGSeSC9TqIOtETFw_TcFx8ieo"
-      SUPABASE_SERVICE_ROLE_KEY_SECRET: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-      GEMINI_API_KEY_SECRET: ${{ secrets.GEMINI_API_KEY }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm install --ignore-scripts
-      - name: Deploy only when the staging deploy token and runtime credentials are configured
-        if: ${{ env.CF_API_TOKEN != '' && env.SUPABASE_ANON_KEY_SECRET != '' && env.SUPABASE_SERVICE_ROLE_KEY_SECRET != '' && env.GEMINI_API_KEY_SECRET != '' }}
-        run: |
-          npx wrangler deploy
-          put_secret() {
-            name="$1"
-            value="$2"
-            if [ -n "$value" ]; then printf '%s' "$value" | npx wrangler secret put "$name"; fi
-          }
-          put_secret SUPABASE_URL "$SUPABASE_URL_SECRET"
-          put_secret SUPABASE_ANON_KEY "$SUPABASE_ANON_KEY_SECRET"
-          put_secret SUPABASE_SERVICE_ROLE_KEY "$SUPABASE_SERVICE_ROLE_KEY_SECRET"
-          put_secret GEMINI_API_KEY "$GEMINI_API_KEY_SECRET"
-      - name: Smoke-test deployed staging Worker
-        if: ${{ success() && env.CF_API_TOKEN != '' && env.SUPABASE_SERVICE_ROLE_KEY_SECRET != '' && env.GEMINI_API_KEY_SECRET != '' }}
-        env:
-          WORKER_URL: "https://nodus-ai-api.stevenedwardraagas.workers.dev"
-        run: |
-          node --input-type=module <<'NODE'
-          const base = process.env.WORKER_URL;
-          const health = await fetch(`${base}/health`);
-          const healthBody = await health.json();
-          if (health.status !== 200 || healthBody.ok !== true || healthBody.database !== "reachable") {
-            throw new Error(`Health check failed: HTTP ${health.status} ${JSON.stringify(healthBody)}`);
-          }
-          const options = await fetch(`${base}/health`, { method: "OPTIONS" });
-          if (options.status !== 204) throw new Error(`OPTIONS expected 204, got ${options.status}`);
-          const frontendOrigin = "https://nodus.stevenedwardraagas.workers.dev";
-          const uploadOptions = await fetch(`${base}/v1/documents/upload`, {
-            method: "OPTIONS",
-            headers: {
-              Origin: frontendOrigin,
-              "Access-Control-Request-Method": "POST",
-              "Access-Control-Request-Headers": "authorization,content-type",
-            },
-          });
-          if (uploadOptions.status !== 204) throw new Error(`Upload preflight expected 204, got ${uploadOptions.status}`);
-          if (uploadOptions.headers.get("access-control-allow-origin") !== frontendOrigin) {
-            throw new Error("Upload preflight did not allow the deployed frontend origin");
-          }
-          const allowedHeaders = (uploadOptions.headers.get("access-control-allow-headers") ?? "").toLowerCase();
-          if (!allowedHeaders.includes("authorization") || !allowedHeaders.includes("content-type")) {
-            throw new Error("Upload preflight did not allow authorization and content-type headers");
-          }
-          const wrongMethod = await fetch(`${base}/v1/chat`);
-          if (wrongMethod.status !== 405) throw new Error(`GET /v1/chat expected 405, got ${wrongMethod.status}`);
-          const unauthenticated = await fetch(`${base}/v1/chat`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: "{}",
-          });
-          if (unauthenticated.status !== 401) throw new Error(`Unauthenticated POST expected 401, got ${unauthenticated.status}`);
-          console.log("Smoke checks passed: database health, Vault upload CORS preflight, method guard and unauthenticated API guard.");
-          NODE
-      - name: Live synthetic document ingestion, indexing and retrieval test
-        if: ${{ success() && env.CF_API_TOKEN != '' && env.SUPABASE_ANON_KEY_SECRET != '' && env.SUPABASE_SERVICE_ROLE_KEY_SECRET != '' && env.GEMINI_API_KEY_SECRET != '' }}
-        env:
-          SUPABASE_URL: "https://yhutkxwjcorhdoeuibof.supabase.co"
-          SUPABASE_ANON_KEY: "sb_publishable_NyESOaxGSeSC9TqIOtETFw_TcFx8ieo"
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          WORKER_URL: "https://nodus-ai-api.stevenedwardraagas.workers.dev"
-        run: node scripts/staging-ingestion-smoke.mjs
-      - name: Confirm Gemini chat and embeddings via actual DOCX test
-        if: ${{ success() }}
-        run: |
-          echo "Passed in the actual DOCX end-to-end test: Gemini generated a source-grounded answer and all 24 chunks received 768-dimensional Google embeddings."
-      - name: Report missing deployment credentials (presence only; never print values)
-        if: ${{ env.CF_API_TOKEN == '' || env.SUPABASE_SERVICE_ROLE_KEY_SECRET == '' || env.GEMINI_API_KEY_SECRET == '' }}
-        run: |
-          report_presence() {
-            name="$1"
-            value="$2"
-            if [ -n "$value" ]; then echo "$name=present"; else echo "$name=MISSING"; fi
-          }
-          report_presence CLOUDFLARE_API_TOKEN "$CF_API_TOKEN"
-          report_presence SUPABASE_SERVICE_ROLE_KEY "$SUPABASE_SERVICE_ROLE_KEY_SECRET"
-          report_presence GEMINI_API_KEY "$GEMINI_API_KEY_SECRET"
-          echo "Staging deploy skipped. Configure only the missing values in the nodus-staging GitHub environment. The Supabase URL and project publishable key are pinned in this workflow; secret values are never printed."
