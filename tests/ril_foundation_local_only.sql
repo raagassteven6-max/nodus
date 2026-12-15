@@ -50,7 +50,7 @@ grant all on all tables in schema storage to service_role;
 \ir ../009_ai_api_embedding_batch_write.sql
 \ir ../010_content_addressed_extraction_objects.sql
 \ir ../011_keyword_search_or_fallback.sql
-\ir ../012_ril_foundation.sql
+\ir ../proposed_ril_foundation.sql
 
 -- Stable fixtures: two owners, two Workspaces, and two ready Vault documents.
 insert into auth.users(id,email) values
@@ -258,6 +258,9 @@ begin
   end if;
   if exists (select 1 from public.ril_evidence where id='a8000000-0000-4000-8000-000000000008') then
     raise exception 'Workspace unlink left detached source evidence';
+  end if;
+  if (select status from public.ril_entities where id='e3000000-0000-4000-8000-000000000003') <> 'invalidated' then
+    raise exception 'Workspace entity linked to an invalidated claim was not invalidated';
   end if;
   if (select status from public.ril_claims where id='f3000000-0000-4000-8000-000000000003') <> 'invalidated' then
     raise exception 'Workspace-only claim should be invalidated after its only evidence is detached';
