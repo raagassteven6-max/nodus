@@ -223,7 +223,7 @@ $$;
 
 -- Service-role callers cannot bypass the review RPC or invoke lifecycle invalidation directly.
 set role service_role;
-do $
+do $servicetest$
 begin
   begin
     insert into public.ril_reviews(owner_id,scope_type,target_kind,target_id,action)
@@ -245,7 +245,7 @@ begin
     null;
   end;
 end
-$;
+$servicetest$;
 reset role;
 
 -- Browser can review through the owner-checked RPC, but cannot write tables.
