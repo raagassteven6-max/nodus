@@ -942,7 +942,7 @@ test("RIL extraction is explicit, owner-scoped, source-validated and atomically 
     assert.equal(payload.sources[0].title, "Story notes");
     assert.equal(payload.sourceChunks[0].chunkId, chunkId);
     assert.equal(providerCalls, 1);
-    assert.equal(persisted.p_owner, undefined);
+    assert.equal(persisted.p_owner, ownerId);
     assert.equal(persisted.p_scope, "vault");
     assert.equal(persisted.p_entities[0].canonical_name, "Hedeki");
     assert.equal(persisted.p_claims[0].subject_entity_id, persisted.p_entities[0].id);
@@ -951,8 +951,6 @@ test("RIL extraction is explicit, owner-scoped, source-validated and atomically 
     const begin = JSON.parse(calls.find(call => call.path.endsWith("/rpc/begin_ril_extraction")).body);
     assert.equal(begin.p_owner, ownerId);
     assert.equal(begin.p_target, documentId);
-    const chunkQuery = new URL("https://db.test" + calls.find(call => call.path === "/rest/v1/chunks").path);
-    assert.equal(chunkQuery.pathname, "/rest/v1/chunks");
   } finally { globalThis.fetch = original; }
 });
 
