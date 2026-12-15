@@ -100,6 +100,7 @@ export async function listWorkspaceConversations(workspaceId:string) {
 }
 
 export async function listConversations() { const {client}=await requireClient(); const {data,error}=await client.from("conversations").select("id,title,workspace_id,created_at,last_activity_at,former_workspace_name,workspace_deleted_at").order("last_activity_at",{ascending:false,nullsFirst:false}).limit(50); if(error) throw error; return (data??[]) as Conversation[]; }
+export async function getConversation(id:string) { const {client}=await requireClient(); const {data,error}=await client.from("conversations").select("id,title,workspace_id,created_at,last_activity_at,former_workspace_name,workspace_deleted_at").eq("id",id).maybeSingle(); if(error) throw error; return (data??null) as Conversation|null; }
 export async function getMessages(id:string) {
   const {client}=await requireClient();
   const {data,error}=await client.from("messages").select("id,role,content,status,created_at,provider,model").eq("conversation_id",id).order("created_at");
