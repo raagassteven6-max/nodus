@@ -1,5 +1,5 @@
 -- =====================================================================
--- Nodus RIL Foundation (proposed migration 012)
+-- Nodus RIL Foundation (proposed SQL; migration number unassigned)
 -- STATUS: PROPOSED. Do not apply to a live database until the live
 -- migration ledger and release prerequisites are independently verified.
 --
