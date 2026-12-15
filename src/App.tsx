@@ -24,6 +24,7 @@ function VaultPage(){
   const [uploadStage,setUploadStage]=useState<UploadStage|null>(null);
   const [msg,setMsg]=useState("");
   const [reviewingTask,setReviewingTask]=useState<string|null>(null);
+  const [confirmRemoveTask,setConfirmRemoveTask]=useState<string|null>(null);
   const [reviewError,setReviewError]=useState("");
   const nav=useNavigate();
   async function upload(file?:File){
@@ -35,7 +36,7 @@ function VaultPage(){
   }
   async function decideReview(review:ForgetReview,decision:"keep"|"remove"){
     setReviewingTask(review.id);setReviewError("");
-    try{await resolveForgetReview(review.id,decision);await reviews.refresh()}
+    try{await resolveForgetReview(review.id,decision);setConfirmRemoveTask(null);await reviews.refresh()}
     catch(e){setReviewError(e instanceof Error?e.message:"Could not save the review decision.")}
     finally{setReviewingTask(null)}
   }
@@ -50,7 +51,7 @@ function VaultPage(){
       {(reviews.data??[]).map(review=><article className="detail-panel" key={review.id}>
         <div className="doc-status"><i className="pending"/>{review.origin==="derived"?"Follow-up answer":"Vault-grounded answer"}</div>
         <div><MessageMarkdown content={review.content}/></div>
-        <div className="detail-row"><button className="quiet-btn" disabled={reviewingTask!==null} onClick={()=>void decideReview(review,"keep")}>{reviewingTask===review.id?"Saving…":"Keep answer"}</button><button className="primary-btn" disabled={reviewingTask!==null} onClick={()=>void decideReview(review,"remove")}>{reviewingTask===review.id?"Saving…":"Remove answer"}</button></div>
+        {confirmRemoveTask===review.id?<div className="inline-alert" role="alert"><p>This permanently replaces the answer with a removal notice. It cannot be undone.</p><div className="detail-row"><button className="quiet-btn" disabled={reviewingTask!==null} onClick={()=>setConfirmRemoveTask(null)}>Cancel</button><button className="primary-btn" disabled={reviewingTask!==null} onClick={()=>void decideReview(review,"remove")}>{reviewingTask===review.id?"Removing…":"Confirm removal"}</button></div></div>:<div className="detail-row"><button className="quiet-btn" disabled={reviewingTask!==null} onClick={()=>void decideReview(review,"keep")}>{reviewingTask===review.id?"Saving…":"Keep answer"}</button><button className="primary-btn" disabled={reviewingTask!==null} onClick={()=>setConfirmRemoveTask(review.id)}>Remove answer</button></div>}
       </article>)}
     </section>}
     <div className="vault-toolbar"><div className="vault-search"><Search size={16}/><input id="global-search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search your documents"/></div><span>PDF · DOCX · TXT · MD <i/> 25 MiB max</span></div>
