@@ -97,7 +97,7 @@ values
 
 -- Vault-scoped records and a separate Workspace-scoped record.
 insert into public.ril_entities(
- id,owner_id,scope_type,canonical_name,entity_type,status
+ id,owner_id,scope_type,workspace_id,canonical_name,entity_type,status
 ) values
  ('e1000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000001',
   'vault','First Hunter','person','proposed'),
@@ -106,12 +106,8 @@ insert into public.ril_entities(
  ('e3000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001',
   'workspace','Trade Network','organization','proposed');
 
-update public.ril_entities
-   set workspace_id='d1000000-0000-4000-8000-000000000001'
- where id='e3000000-0000-4000-8000-000000000003';
-
 insert into public.ril_claims(
- id,owner_id,scope_type,claim_text,claim_type,status
+ id,owner_id,scope_type,workspace_id,claim_text,claim_type,status
 ) values
  ('f1000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000001',
   'vault','The first hunter founded the guild.','historical_fact','proposed'),
@@ -134,16 +130,24 @@ insert into public.ril_relationships(
 
 insert into public.ril_evidence(
  id,owner_id,scope_type,target_kind,claim_id,evidence_kind,origin,document_id,chunk_id,excerpt
-) values
- ('a3000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001',
+) values (
+ 'a3000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001',
   'vault','claim','f1000000-0000-4000-8000-000000000001','supports','document_source',
   'a1000000-0000-4000-8000-000000000001','c1000000-0000-4000-8000-000000000001',
-  'The first hunter founded the guild'),
- ('a4000000-0000-4000-8000-000000000004','10000000-0000-4000-8000-000000000001',
+  'The first hunter founded the guild');
+
+insert into public.ril_evidence(
+ id,owner_id,scope_type,target_kind,entity_id,evidence_kind,origin,document_id,chunk_id,excerpt
+) values (
+ 'a4000000-0000-4000-8000-000000000004','10000000-0000-4000-8000-000000000001',
   'vault','entity','e1000000-0000-4000-8000-000000000001','mention','document_source',
   'a1000000-0000-4000-8000-000000000001','c1000000-0000-4000-8000-000000000001',
-  'The first hunter'),
- ('a5000000-0000-4000-8000-000000000005','10000000-0000-4000-8000-000000000001',
+  'The first hunter');
+
+insert into public.ril_evidence(
+ id,owner_id,scope_type,target_kind,relationship_id,evidence_kind,origin,document_id,chunk_id,excerpt
+) values (
+ 'a5000000-0000-4000-8000-000000000005','10000000-0000-4000-8000-000000000001',
   'vault','relationship','91000000-0000-4000-8000-000000000001','supports','document_source',
   'a1000000-0000-4000-8000-000000000001','c1000000-0000-4000-8000-000000000001',
   'founded the guild');
