@@ -194,7 +194,7 @@ $provenancetest$;
 insert into public.ril_evidence(
  id,owner_id,scope_type,workspace_id,target_kind,claim_id,evidence_kind,origin,document_id,chunk_id,excerpt
 ) values
- ('a8000000-0000-4000-8000-000000000008','10000000-0000-4000-8000-000000000001',
+ ('aa800000-0000-4000-8000-000000000008','10000000-0000-4000-8000-000000000001',
   'workspace','d1000000-0000-4000-8000-000000000001','claim',
   'f3000000-0000-4000-8000-000000000003','supports','document_source',
   'a2000000-0000-4000-8000-000000000002','c2000000-0000-4000-8000-000000000002',
@@ -203,7 +203,7 @@ insert into public.ril_evidence(
 insert into public.ril_evidence(
  id,owner_id,scope_type,workspace_id,target_kind,claim_id,evidence_kind,origin,document_id,chunk_id,excerpt
 ) values
- ('a9000000-0000-4000-8000-000000000009','10000000-0000-4000-8000-000000000001',
+ ('aa900000-0000-4000-8000-000000000009','10000000-0000-4000-8000-000000000001',
   'workspace','d2000000-0000-4000-8000-000000000002','claim',
   'f4000000-0000-4000-8000-000000000004','supports','document_source',
   'a2000000-0000-4000-8000-000000000002','c2000000-0000-4000-8000-000000000002',
@@ -376,11 +376,11 @@ begin
     )),
     '[]'::jsonb,
     jsonb_build_array(
-      jsonb_build_object('id','a8000000-0000-4000-8000-000000000008',
+      jsonb_build_object('id','aa800000-0000-4000-8000-000000000008',
         'target_kind','entity','entity_id','e5000000-0000-4000-8000-000000000005',
         'evidence_kind','mention','document_id','a1000000-0000-4000-8000-000000000001',
         'chunk_id','c1000000-0000-4000-8000-000000000001','excerpt','The first hunter'),
-      jsonb_build_object('id','a9000000-0000-4000-8000-000000000009',
+      jsonb_build_object('id','aa900000-0000-4000-8000-000000000009',
         'target_kind','claim','claim_id','f5000000-0000-4000-8000-000000000005',
         'evidence_kind','supports','document_id','a1000000-0000-4000-8000-000000000001',
         'chunk_id','c1000000-0000-4000-8000-000000000001',
@@ -398,7 +398,7 @@ begin
     raise exception 'extracted claim did not remain proposed';
   end if;
   if (select count(*) from public.ril_evidence where id in (
-    'a8000000-0000-4000-8000-000000000008','a9000000-0000-4000-8000-000000000009'
+    'aa800000-0000-4000-8000-000000000008','aa900000-0000-4000-8000-000000000009'
   )) <> 2 then
     raise exception 'extraction did not persist its exact source evidence';
   end if;
@@ -520,7 +520,7 @@ begin
   else
     raise exception 'Workspace unlink must not delete the Vault document';
   end if;
-  if exists (select 1 from public.ril_evidence where id='a8000000-0000-4000-8000-000000000008') then
+  if exists (select 1 from public.ril_evidence where id='aa800000-0000-4000-8000-000000000008') then
     raise exception 'Workspace unlink left detached source evidence';
   end if;
   if not exists (
@@ -530,7 +530,7 @@ begin
   ) then
     raise exception 'unlinking one Workspace removed the document from another Workspace';
   end if;
-  if not exists (select 1 from public.ril_evidence where id='a9000000-0000-4000-8000-000000000009') then
+  if not exists (select 1 from public.ril_evidence where id='aa900000-0000-4000-8000-000000000009') then
     raise exception 'unlinking one Workspace removed evidence belonging to another Workspace';
   end if;
   if (select status from public.ril_claims where id='f4000000-0000-4000-8000-000000000004') <> 'proposed' then
