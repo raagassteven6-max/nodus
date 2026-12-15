@@ -84,7 +84,7 @@ No SQL migration or API route change was needed: the existing repository schema,
 
 ## 5. Validation
 
-All CI workflows for the application-code head `e9d87a4074ab9740c9843d1062952d9b27123f1f` passed:
+All CI workflows for the final application-code head `a02b15a3a3f7660c2742e4b0f1f7c2a17fa56a81` passed:
 
 - AI API tests: **42 passed, 0 failed**.
 - Frontend TypeScript typecheck: **PASS**.
@@ -95,7 +95,7 @@ All CI workflows for the application-code head `e9d87a4074ab9740c9843d1062952d9b
 - Wrangler Worker bundle dry-run: **PASS**.
 - Staging deployment job: **SKIPPED**; no deployment occurred.
 
-The implementation report is a documentation-only commit after the validated application-code head.
+The implementation report is maintained as a documentation-only commit after the validated application-code head. The final UI-only change also labels detached conversations in the global Conversations index; it passed the same full CI suite.
 
 ## 6. Safety and release boundary
 
