@@ -261,6 +261,12 @@ begin
   exception when sqlstate '55000' then
     null;
   end;
+  begin
+    execute 'truncate public.ril_reviews';
+    raise exception 'expected review truncate to be rejected';
+  exception when sqlstate '55000' then
+    null;
+  end;
 end
 $reviewtest$;
 
