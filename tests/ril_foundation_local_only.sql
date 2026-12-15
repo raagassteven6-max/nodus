@@ -244,6 +244,12 @@ begin
   exception when insufficient_privilege then
     null;
   end;
+  begin
+    execute 'truncate public.ril_entities';
+    raise exception 'service role unexpectedly received TRUNCATE on knowledge tables';
+  exception when insufficient_privilege then
+    null;
+  end;
 end
 $servicetest$;
 reset role;
