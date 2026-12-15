@@ -872,6 +872,7 @@ revoke all on function public.ril_workspace_document_unlink() from public, anon,
 revoke all on function public.invalidate_ril_document_evidence(uuid,uuid,uuid,text) from public, anon, authenticated, service_role;
 revoke all on function public.review_ril_record(text,uuid,text) from public, anon, authenticated, service_role;
 grant execute on function public.review_ril_record(text,uuid,text) to authenticated;
-grant execute on function public.invalidate_ril_document_evidence(uuid,uuid,uuid,text) to service_role;
+-- The invalidation helper is internal to finish_forget() and the Workspace unlink trigger;
+-- do not expose it as a direct service-role RPC.
 
 commit;
