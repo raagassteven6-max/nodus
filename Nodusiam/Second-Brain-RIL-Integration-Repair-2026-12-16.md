@@ -34,3 +34,28 @@ No database was queried or changed, no migration was applied, no Worker was depl
 Frontend GitHub Actions run **49649021965** completed successfully: `npm install --no-audit --no-fund`, `npm run typecheck`, `npm test` (3 test files, 13 tests passed), and `npm run build`. The production build succeeded; Vite emitted its existing advisory that the main JS chunk is slightly above 500 kB. Job log: https://github.com/raagassteven6-max/nodus/actions/runs/49649021965/jobs/152916358505
 
 The multi-batch coordinator regressions remain covered by the merged PR #32 AI API validation run **49641504656** (67 tests passed) and the isolated PostgreSQL 16 + pgvector migration/lease suite **49641504739** (migrations 001–013 and lease-fencing assertions passed). These are inherited verified results, not new runs caused by PR #33. PR #33 changes no Worker or SQL code.
+
+
+## Live read-only verification update — 16 December 2026
+
+The user authorized read-only inspection of the connected Nodus-Staging project only. Supabase returned project yhutkxwjcorhdoeuibof (region ap-northeast-1, ACTIVE_HEALTHY, PostgreSQL 17.12). A read-only list_tables inspection of the public schema returned the existing core tables (documents, chunks, workspaces, etc.) but none of the five required RIL tables: ril_entities, ril_claims, ril_relationships, ril_evidence, or ril_reviews. This is direct staging evidence of a missing RIL foundation schema, not merely a frontend cache symptom. No rows were read or changed.
+
+The ordered repository migration 012_ril_foundation.sql creates those five tables and the RIL RPC contract; 013_ril_extraction_lease_renewal.sql adds renew_ril_extraction_lease. Both files explicitly state they are repository artifacts and not applied to live databases. Migration 012 grants authenticated SELECT on the five RIL tables (with owner RLS policies) and authenticated EXECUTE on review_ril_records(jsonb); extraction lifecycle RPCs are service-role-only. The Worker source has both POST /v1/ril/extract and POST /v1/ril/review routes. The extraction route first calls begin_ril_extraction, so a missing foundation migration causes a Supabase REST/RPC 404 even when the Worker route itself exists.
+
+The screenshot's extraction 404 is therefore consistent with the staging project's absent migration 012 (the first RIL RPC call cannot resolve); the Knowledge Review PGRST205 state is directly consistent with the five absent tables. The actual HTTP response body and deployed Worker bundle were not read from the user's browser/runtime, so this does not prove which exact remote URL produced the screenshot's 404 or certify the deployed Worker version. It does establish the connected staging schema gap.
+
+### Diagnostic hardening in this follow-up PR
+
+- Worker RIL RPC calls now translate a 404 for the known RIL lifecycle RPCs into ril_rpc_missing, distinct from route_not_found (the latter means the deployed Worker itself does not implement the requested path).
+- Frontend messages now distinguish a missing RIL database RPC, a missing Worker route, and a generic Supabase REST 404.
+- Added regression coverage for the Worker route reaching an absent begin_ril_extraction RPC and returning the explicit database-contract error, plus frontend classification tests.
+
+### Verified staging release prerequisites (owner-controlled)
+
+1. Review migration 012 and 013 against the connected staging migration ledger; do not blindly replay or apply them based only on table absence.
+2. If the ledger confirms they are unapplied, the owner must authorize applying 012 then 013 to Nodus-Staging only. This automation did not apply either migration.
+3. Refresh/reload the PostgREST schema cache after the migration, and verify the five RIL tables and review_ril_records(jsonb) are exposed with the intended authenticated grants/RLS.
+4. Deploy the repository-matched AI API Worker only after separate owner authorization; the current repository route contract includes both RIL endpoints. This automation did not deploy or probe the deployed Worker.
+5. Re-test Knowledge Review loading and one short extraction; then test a selection exceeding 30 chunks / 48,000 source characters. No document reprocessing was initiated.
+
+Production was not accessed. Staging was inspected read-only only. No secrets/configuration, database rows, migrations, Worker deployments, Forget jobs, OCR/PDF.js code or Neon databases were changed.
