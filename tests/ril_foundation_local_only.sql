@@ -234,6 +234,18 @@ begin
     raise exception 'review event was not recorded';
   end if;
   begin
+    perform public.review_ril_record('entity','e3000000-0000-4000-8000-000000000003','approve');
+    raise exception 'entity without evidence was unexpectedly approved';
+  exception when sqlstate '55000' then
+    null;
+  end;
+  begin
+    perform public.review_ril_record('claim','f3000000-0000-4000-8000-000000000003','approve');
+    raise exception 'claim with an unapproved subject entity was unexpectedly approved';
+  exception when sqlstate '55000' then
+    null;
+  end;
+  begin
     insert into public.ril_entities(owner_id,scope_type,canonical_name,entity_type)
     values (auth.uid(),'vault','browser write','test');
     raise exception 'authenticated browser unexpectedly inserted an entity';
