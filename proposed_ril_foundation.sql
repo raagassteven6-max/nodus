@@ -628,8 +628,19 @@ begin
     select id, owner_id, scope_type, workspace_id, status
       from public.ril_entities where id = any(v_entity_ids) and owner_id = p_owner
   loop
-    select exists(select 1 from public.ril_evidence e where e.entity_id = v_row.id)
-      into v_has_evidence;
+    select (
+      exists(select 1 from public.ril_evidence e where e.entity_id = v_row.id)
+      or exists(
+        select 1 from public.ril_claims c
+        join public.ril_evidence e on e.claim_id = c.id
+        where c.subject_entity_id = v_row.id
+      )
+      or exists(
+        select 1 from public.ril_relationships r
+        join public.ril_evidence e on e.relationship_id = r.id
+        where r.source_entity_id = v_row.id or r.target_entity_id = v_row.id
+      )
+    ) into v_has_evidence;
     v_new_status := case when v_has_evidence then 'needs_review' else 'invalidated' end;
     update public.ril_entities
        set canonical_name = '[requires review]',
