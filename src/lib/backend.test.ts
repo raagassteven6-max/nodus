@@ -9,9 +9,16 @@ describe("RIL error guidance", () => {
   it("does not mislabel permission failures as missing migrations", () => {
     expect(formatRilErrorMessage({code:"42501",message:"permission denied"})).toMatch(/role was denied access/i);
   });
-  it("does not infer a missing database object from an opaque 404", () => {
-    expect(formatRilErrorMessage("supabase_http_404")).toMatch(/missing API resource/i);
-    expect(formatRilErrorMessage("supabase_http_404")).not.toMatch(/cannot find a required RIL table/i);
+  it("distinguishes a missing database RPC from an unavailable Worker route", () => {
+    expect(formatRilErrorMessage("ril_rpc_missing")).toMatch(/Worker route is present/i);
+    expect(formatRilErrorMessage("ril_rpc_missing")).toMatch(/migration \(012\)/i);
+    expect(formatRilErrorMessage("route_not_found")).toMatch(/Worker does not recognize this RIL route/i);
+    expect(formatRilErrorMessage("route_not_found")).toMatch(/older than the repository contract/i);
+  });
+  it("classifies a Supabase REST 404 as a database/API resource mismatch", () => {
+    expect(formatRilErrorMessage("supabase_http_404")).toMatch(/RIL Worker route was reached/i);
+    expect(formatRilErrorMessage("supabase_http_404")).toMatch(/migrations 012–013/i);
+    expect(formatRilErrorMessage("supabase_http_404")).not.toMatch(/deployed Worker route is missing/i);
   });
   it("describes the per-call and global multi-batch ceilings separately", () => {
     const message = formatRilErrorMessage("ril_source_budget_exceeded_select_fewer_sources");
