@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { Activity, ArrowLeft, ArrowUpRight, Brain, Check, ChevronDown, CircleHelp, FileText, FolderKanban, Home, Layers3, LoaderCircle, LogOut, Menu, MessageSquare, Plus, Search, Send, Settings as SettingsIcon, ShieldCheck, Sparkles, Upload, X } from "lucide-react";
-import { addWorkspaceDocument, backend, configured, createWorkspace, deleteWorkspace, getDocumentById, getMessages, listConversations, listDocuments, listForgetReviews, listWorkspaceConversations, listWorkspaceDocumentIds, listWorkspaces, removeWorkspaceDocument, resolveForgetReview, supabase, updateWorkspace, uploadDocument, type DocumentRecord, type ForgetReview, type ForgetStatus, type Message, type UploadStage } from "./lib/backend";
+import { addWorkspaceDocument, backend, configured, createWorkspace, deleteWorkspace, getConversation, getDocumentById, getMessages, listConversations, listDocuments, listForgetReviews, listWorkspaceConversations, listWorkspaceDocumentIds, listWorkspaces, removeWorkspaceDocument, resolveForgetReview, supabase, updateWorkspace, uploadDocument, type DocumentRecord, type ForgetReview, type ForgetStatus, type Message, type UploadStage } from "./lib/backend";
 import { MessageMarkdown } from "./components/MessageMarkdown";
 
 const nav=[{to:"/home",label:"Home",icon:Home},{to:"/conversations",label:"Conversations",icon:MessageSquare},{to:"/vault",label:"Vault",icon:Layers3},{to:"/workspaces/default",label:"Workspaces",icon:FolderKanban},{to:"/second-brain",label:"Second Brain",icon:Brain},{to:"/settings",label:"Settings",icon:SettingsIcon}];
@@ -24,10 +24,11 @@ function ChatPage(){
   const [notice,setNotice]=useState("");
   const [showMobileThreads,setShowMobileThreads]=useState(false);
   const convos=useData(listConversations);
+  const conversation=useData(()=>id&&id!=="new"?getConversation(id):Promise.resolve(null),[id]);
   const messages=useData(()=>id&&id!=="new"?getMessages(id):Promise.resolve([] as Message[]),[id]);
   const [activeId,setActiveId]=useState(id==="new"?null:id??null);
   useEffect(()=>{setActiveId(id==="new"?null:id??null)},[id]);
-  const current=convos.data?.find(c=>c.id===activeId);
+  const current=conversation.data;
   const workspaceId=current?.workspace_id??null;
   useEffect(()=>{setScope(workspaceId?"workspace":"vault")},[workspaceId]);
   const detached=Boolean(current?.workspace_deleted_at&&current?.former_workspace_name);
