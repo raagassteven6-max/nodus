@@ -1,7 +1,7 @@
 import { chat, embed, embedBatch } from "../../../model_route/ai-router.mjs";
 import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
-import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions } from "./ril-extraction.mjs";
+import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches } from "./ril-extraction.mjs";
 
 const MAX_BODY = 64 * 1024;
 const MAX_CHUNKS = 1200;
