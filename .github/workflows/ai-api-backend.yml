@@ -10,6 +10,8 @@ on:
       - "009_ai_api_embedding_batch_write.sql"
       - "010_content_addressed_extraction_objects.sql"
       - "011_keyword_search_or_fallback.sql"
+      - "012_ril_foundation.sql"
+      - "013_ril_extraction_lease_renewal.sql"
       - "proposed_ril_foundation.sql"
       - ".github/workflows/ai-api-backend.yml"
       - ".github/workflows/ai-api-validation-tests.yml"
