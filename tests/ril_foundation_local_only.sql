@@ -245,7 +245,7 @@ $$;
 reset role;
 
 -- Review events cannot be edited or manually deleted, including by privileged app code.
-do $
+do $reviewtest$
 begin
   begin
     update public.ril_reviews set action='rejected'
@@ -262,7 +262,7 @@ begin
     null;
   end;
 end
-$;
+$reviewtest$;
 
 -- Removing one Workspace membership invalidates only that Workspace's evidence;
 -- the Vault document and its chunks remain available.
