@@ -96,3 +96,33 @@ test("rejects paraphrased claim text in the direct extraction pass", () => {
   data.claims[0].text = "He established the guild and changed the industry.";
   assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_claim_text_not_in_evidence/);
 });
+
+test("accepts a relationship only when its endpoints and predicate are source-grounded", () => {
+  const data = candidate();
+  data.entities.push({
+    key: "guild", name: "guild", type: "organization", description: null, aliases: [],
+    confidenceClass: "direct",
+    evidence: [{ chunkId: chunkA.id, kind: "mention", excerpt: "The guild later organized the hunter industry." }],
+  });
+  data.relationships.push({
+    key: "founded", sourceEntityKey: "hed", targetEntityKey: "guild", type: "founded",
+    description: "founded the guild", temporalExpression: null, confidenceClass: "direct",
+    evidence: [{ chunkId: chunkA.id, kind: "supports", excerpt: "The first hunter founded the guild" }],
+  });
+  const result = validateRilExtractionText(JSON.stringify(data), [chunkA]);
+  assert.equal(result.relationships[0].type, "founded");
+});
+test("rejects a relationship predicate absent from its cited source", () => {
+  const data = candidate();
+  data.entities.push({
+    key: "guild", name: "guild", type: "organization", description: null, aliases: [],
+    confidenceClass: "direct",
+    evidence: [{ chunkId: chunkA.id, kind: "mention", excerpt: "The guild later organized the hunter industry." }],
+  });
+  data.relationships.push({
+    key: "r1", sourceEntityKey: "hed", targetEntityKey: "guild", type: "controlled",
+    description: null, temporalExpression: null, confidenceClass: "direct",
+    evidence: [{ chunkId: chunkA.id, kind: "supports", excerpt: "The first hunter founded the guild" }],
+  });
+  assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_relationship_type_not_in_evidence/);
+});
