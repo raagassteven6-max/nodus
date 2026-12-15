@@ -79,3 +79,39 @@
  .workspace-source-row .text-btn{padding:6px 3px}
  .workspace-create{padding:14px}
 }
+
+
+/* RIL candidate extraction and review */
+.ril-extraction-panel{padding:18px 20px;margin-bottom:30px}
+.ril-scope-row{justify-content:flex-start;align-items:flex-start;gap:14px;margin:14px 0 20px}
+.ril-scope-row .workspace-field{width:min(260px,100%);margin:0}
+.ril-source-list{display:grid;gap:6px;margin:10px 0 14px}
+.ril-source-option{display:flex;align-items:center;gap:11px;padding:11px 12px;border:1px solid #26364a;background:#111c29;border-radius:7px;min-width:0;cursor:pointer}
+.ril-source-option:has(input:checked){border-color:#42658d;background:#14253a}
+.ril-source-option input{accent-color:var(--blue);flex:0 0 auto;width:15px;height:15px}
+.ril-source-option .row-main{min-width:0}
+.ril-source-option .row-main b,.ril-source-option .row-main small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ril-extraction-panel>.workspace-actions{justify-content:flex-start}
+.ril-candidate-list{display:grid;gap:12px}
+.ril-candidate{padding:17px 19px;min-width:0}
+.ril-candidate .section-head{align-items:flex-start;gap:12px}
+.ril-candidate .section-head h3{font-size:14px;line-height:1.5;margin:7px 0;overflow-wrap:anywhere}
+.ril-candidate .section-head p{font-size:10px;color:var(--muted);margin:0}
+.ril-candidate>p{font-size:11px;color:#aab9cb;line-height:1.65;overflow-wrap:anywhere}
+.ril-evidence-list{margin-top:15px;padding-top:13px;border-top:1px solid #223044;display:grid;gap:8px}
+.ril-evidence-list>b,.ril-review-history>b{font-size:10px;color:#9eb1c8;text-transform:uppercase;letter-spacing:.7px}
+.ril-evidence-list blockquote{margin:0;padding:10px 12px;border-left:2px solid #4775a8;background:#0d1723;border-radius:0 6px 6px 0;color:#cbd8e8;font-size:11px;line-height:1.65;overflow-wrap:anywhere}
+.ril-evidence-list blockquote small{display:block;color:#71859e;font-size:9px;margin-top:6px}
+.ril-review-history{display:grid;gap:6px;margin-top:13px;padding-top:12px;border-top:1px solid #223044}
+.ril-review-history small{font-size:9px;color:#8193a9}
+.ril-review-actions{justify-content:flex-start;flex-wrap:wrap}
+.ril-review-actions .primary-btn,.ril-review-actions .quiet-btn{padding:8px 11px;font-size:10px}
+@media(max-width:760px){
+ .ril-extraction-panel{padding:14px}
+ .ril-scope-row{flex-direction:column}
+ .ril-scope-row .workspace-field{width:100%}
+ .ril-source-option{padding:10px}
+ .ril-candidate{padding:14px}
+ .ril-candidate .section-head{flex-direction:column}
+ .ril-review-actions>*{flex:1}
+}
