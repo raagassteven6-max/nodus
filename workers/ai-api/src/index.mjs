@@ -1,7 +1,7 @@
 import { chat, embed, embedBatch } from "../../../model_route/ai-router.mjs";
 import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
-import { buildRilExtractionPrompt, validateRilExtractionText } from "./ril-extraction.mjs";
+import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions } from "./ril-extraction.mjs";
 
 const MAX_BODY = 64 * 1024;
 const MAX_CHUNKS = 1200;
@@ -956,7 +956,7 @@ async function handleRilExtract(request, env, user) {
   }
   const targetId = scope === "workspace" ? workspaceId : orderedDocumentIds[0];
   const requestFingerprint = await sha256Text(JSON.stringify({
-    scope, workspaceId, documentIds: orderedDocumentIds.slice().sort(),
+    scope, workspaceId, mode, documentIds: orderedDocumentIds.slice().sort(),
     promptVersion: RIL_EXTRACTION_PROMPT_VERSION,
   }));
 
@@ -1080,6 +1080,7 @@ async function handleRilExtract(request, env, user) {
     };
     const warnings = [];
     if (extracted.unresolved.length) warnings.push("unresolved_points_present");
+    if (evidenceRows.length > 150) throw new HttpError(422, "ril_evidence_limit_exceeded");
     const result = {
       candidateIds, candidateCounts, warnings,
       unresolvedCount: extracted.unresolved.length,
@@ -1116,6 +1117,25 @@ async function handleRilExtract(request, env, user) {
   }
 }
 
+async function handleRilReview(request, env, user) {
+  const body = await readJson(request);
+  let decisions;
+  try {
+    decisions = validateRilReviewDecisions(body.decisions);
+  } catch (error) {
+    throw new HttpError(400, error?.code ?? "ril_review_decisions_invalid");
+  }
+  let results;
+  try {
+    results = await rpc(env, "review_ril_records", { p_decisions: decisions }, user.token);
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 404) throw new HttpError(404, "ril_candidate_not_found");
+    if (error instanceof HttpError && error.status === 400) throw new HttpError(409, "ril_review_transition_rejected");
+    throw error;
+  }
+  return json({ status: "completed", results });
+}
+
 async function handle(request, env) {
   const headers = originHeaders(request, env);
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
@@ -1137,6 +1157,7 @@ async function handle(request, env) {
   if (url.pathname === "/v1/conversations") return handleConversation(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/chat") return handleChat(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/ril/extract") return handleRilExtract(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/ril/review") return handleRilReview(request, env, user).then((r) => addHeaders(r, headers));
   throw new HttpError(404, "route_not_found");
 }
 function addHeaders(response, headers) {
