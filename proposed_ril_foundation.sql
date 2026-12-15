@@ -589,9 +589,10 @@ begin
   if auth.uid() is null then
     raise exception 'authenticated owner required' using errcode = '42501';
   end if;
-  if jsonb_typeof(p_decisions) <> 'array'
-     or jsonb_array_length(p_decisions) < 1
-     or jsonb_array_length(p_decisions) > 25 then
+  if p_decisions is null or jsonb_typeof(p_decisions) is distinct from 'array' then
+    raise exception 'review decisions must be an array' using errcode = '22023';
+  end if;
+  if jsonb_array_length(p_decisions) < 1 or jsonb_array_length(p_decisions) > 25 then
     raise exception 'review batch must contain 1 to 25 decisions' using errcode = '22023';
   end if;
 
@@ -1047,18 +1048,20 @@ begin
   if not found then
     raise exception 'RIL extraction lease lost' using errcode = '55000';
   end if;
-  if p_scope not in ('vault','workspace')
+  if p_scope is null or p_scope not in ('vault','workspace')
      or (p_scope = 'vault' and p_workspace is not null)
      or (p_scope = 'workspace' and p_workspace is null)
      or p_entities is null or jsonb_typeof(p_entities) is distinct from 'array'
      or p_claims is null or jsonb_typeof(p_claims) is distinct from 'array'
      or p_relationships is null or jsonb_typeof(p_relationships) is distinct from 'array'
-     or p_evidence is null or jsonb_typeof(p_evidence) is distinct from 'array'
-     or jsonb_array_length(p_entities) > 20
+     or p_evidence is null or jsonb_typeof(p_evidence) is distinct from 'array' then
+    raise exception 'invalid RIL extraction payload' using errcode = '22023';
+  end if;
+  if jsonb_array_length(p_entities) > 20
      or jsonb_array_length(p_claims) > 30
      or jsonb_array_length(p_relationships) > 20
      or jsonb_array_length(p_evidence) > 150 then
-    raise exception 'invalid RIL extraction payload' using errcode = '22023';
+    raise exception 'RIL extraction payload exceeds candidate limits' using errcode = '22023';
   end if;
 
   insert into public.ril_entities(
