@@ -1,7 +1,8 @@
 -- =====================================================================
--- Nodus RIL Foundation (proposed SQL; migration number unassigned)
--- STATUS: PROPOSED. Do not apply to a live database until the live
--- migration ledger and release prerequisites are independently verified.
+-- Nodus RIL Foundation (migration 012; repository artifact)
+-- STATUS: ORDERED REPOSITORY MIGRATION. This file is not applied to any
+-- live database by this change. Verify the live migration ledger and release
+-- prerequisites separately before any production/staging migration operation.
 --
 -- Five relational primitives: entities, claims, relationships, evidence,
 -- and append-only review history. No graph database or vector index.
