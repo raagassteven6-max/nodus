@@ -589,6 +589,26 @@ begin
   )
   delete from public.ril_evidence e using tainted t where e.id = t.id;
 
+  -- A directly affected claim or relationship also puts its linked entities
+  -- into the impact set. This prevents an entity from remaining apparently
+  -- established after the only evidence for its defining relationship vanished.
+  select coalesce(array_agg(distinct e.id), '{}'::uuid[])
+    into v_entity_ids
+    from public.ril_entities e
+   where e.owner_id = p_owner
+     and (
+       e.id = any(v_entity_ids)
+       or exists (
+         select 1 from public.ril_claims c
+          where c.id = any(v_claim_direct_ids) and c.subject_entity_id = e.id
+       )
+       or exists (
+         select 1 from public.ril_relationships r
+          where r.id = any(v_relationship_direct_ids)
+            and (r.source_entity_id = e.id or r.target_entity_id = e.id)
+       )
+     );
+
   -- A claim or relationship that refers to an invalidated entity also needs
   -- review, even if its own evidence did not directly cite the forgotten file.
   select coalesce(array_agg(distinct c.id), '{}'::uuid[])
