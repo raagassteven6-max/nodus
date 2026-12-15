@@ -1,7 +1,7 @@
 # Nodus RIL Phase C — Extraction and Review Implementation
 
 **Date:** 2026-12-15  
-**Status:** Implemented in draft PR #23; awaiting owner review  
+**Status:** Implemented in PR #23; ready for owner review  
 **Branch:** `feat/ril-extraction-review-phase-c`  
 **Implementation head:** `5de239c2227eed6663a1df8bce777170ed73cb6d`  
 **PR:** https://github.com/raagassteven6-max/nodus/pull/23
@@ -115,7 +115,7 @@ The SQL integration harness includes actual candidate/evidence persistence, idem
 
 ## 9. Release boundary
 
-This PR is still a draft and is not merged. The pull-request workflow's staging deployment job was skipped. No Nodus Supabase project was accessed, no live migration was applied, no production or staging data was changed, and no deployment was performed.
+This PR is open for review and is not merged. The pull-request workflow's staging deployment job was skipped. No Nodus Supabase project was accessed, no live migration was applied, no production or staging data was changed, and no deployment was performed.
 
 A passing local PostgreSQL integration run validates the proposed SQL against the disposable CI database only. It does not establish that the live Nodus schema has been migrated.
 
