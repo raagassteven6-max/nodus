@@ -754,13 +754,18 @@ async function handleChat(request, env, user) {
       "Do not invent page numbers or document content.",
       sources.length ? `Retrieved source excerpts:\n${sourceText}` : "No document excerpts were retrieved. Do not pretend you searched or cite nonexistent sources.",
     ].join("\n\n");
-    const generated = await chat(env, {
-      system,
-      messages: [
-        ...history.slice(-12).map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content })),
-        { role: "user", content: prompt },
-      ],
-    }, { timeoutMs: 15000, dataClass: "private", ...(sources.length ? { task: "document_analysis" } : {}) });
+    let generated;
+    try {
+      generated = await chat(env, {
+        system,
+        messages: [
+          ...history.slice(-12).map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content })),
+          { role: "user", content: prompt },
+        ],
+      }, { timeoutMs: 15000, dataClass: "private", ...(sources.length ? { task: "document_analysis" } : {}) });
+    } catch {
+      throw new HttpError(503, "ai_provider_unavailable");
+    }
 
     if (sources.length) {
       const citedNumbers = new Set([...generated.text.matchAll(/\[(\d+(?:\s*,\s*\d+)*)\]/g)]
