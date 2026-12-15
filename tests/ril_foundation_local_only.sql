@@ -221,6 +221,33 @@ begin
 end
 $$;
 
+-- Service-role callers cannot bypass the review RPC or invoke lifecycle invalidation directly.
+set role service_role;
+do $
+begin
+  begin
+    insert into public.ril_reviews(owner_id,scope_type,target_kind,target_id,action)
+    values ('10000000-0000-4000-8000-000000000001','vault','claim',
+            'f1000000-0000-4000-8000-000000000001','approved');
+    raise exception 'service role unexpectedly wrote review history directly';
+  exception when insufficient_privilege then
+    null;
+  end;
+  begin
+    perform public.invalidate_ril_document_evidence(
+      'a1000000-0000-4000-8000-000000000001',
+      '10000000-0000-4000-8000-000000000001',
+      null,
+      'forget_invalidated'
+    );
+    raise exception 'service role unexpectedly invoked internal invalidation directly';
+  exception when insufficient_privilege then
+    null;
+  end;
+end
+$;
+reset role;
+
 -- Browser can review through the owner-checked RPC, but cannot write tables.
 set role authenticated;
 select set_config('request.jwt.claim.sub','10000000-0000-4000-8000-000000000001',false);
