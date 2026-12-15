@@ -883,7 +883,7 @@ async function sha256Text(value) {
 }
 function normalizeEntityName(value) {
   return String(value ?? "").normalize("NFKC").toLocaleLowerCase()
-    .replace(/[^\\p{L}\\p{N}]+/gu, " ").trim().replace(/\\s+/g, " ");
+    .replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
 }
 async function handleRilExtract(request, env, user) {
   const body = await readJson(request);
