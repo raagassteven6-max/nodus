@@ -153,3 +153,20 @@ export function validateRilExtractionText(text, sourceChunks) {
     unresolved: cleanUnresolved,
   };
 }
+
+export function validateRilReviewDecisions(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 25) fail("ril_review_batch_size_invalid");
+  const seen = new Set();
+  return value.map((decision) => {
+    if (!decision || typeof decision !== "object" ||
+        !["entity", "claim", "relationship"].includes(decision.kind) ||
+        !UUID.test(decision.id ?? "") ||
+        !["approve", "reject", "defer", "dispute"].includes(decision.action)) {
+      fail("ril_review_decision_invalid");
+    }
+    const key = decision.kind + ":" + decision.id;
+    if (seen.has(key)) fail("ril_review_duplicate_target");
+    seen.add(key);
+    return { kind: decision.kind, id: decision.id, action: decision.action };
+  });
+}
