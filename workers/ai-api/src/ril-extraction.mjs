@@ -42,9 +42,9 @@ function validateEvidence(items, chunks, allowedKinds, code) {
 }
 function mustAppearInEvidence(value, evidence, code) {
   if (value === null || value === undefined) return;
-  const needle = value.toLocaleLowerCase().replace(/\\s+/g, " ").trim();
+  const needle = value.toLocaleLowerCase().replace(/\s+/g, " ").trim();
   const supported = evidence.some((item) =>
-    item.excerpt.toLocaleLowerCase().replace(/\\s+/g, " ").includes(needle)
+    item.excerpt.toLocaleLowerCase().replace(/\s+/g, " ").includes(needle)
   );
   if (!supported) fail(code);
 }
@@ -73,6 +73,7 @@ export function buildRilExtractionPrompt(chunks) {
     "Do not infer that two names refer to the same person. Keep ambiguous identities separate.",
     "Do not produce model-inference candidates in this extraction pass. Put unsupported interpretations and ambiguities in unresolved[].",
     "Every entity, claim, and relationship must have at least one evidence item with an exact verbatim excerpt from one supplied chunk.",
+    "Entity names and aliases, claim text, temporal expressions, and any descriptions must be verbatim text contained in the cited excerpt. Do not paraphrase claim text; use null for optional descriptions when no exact wording is present.",
     "Each evidence item must use the exact chunkId provided. Never fabricate IDs or quotations.",
     "Use evidence kinds: entity mention/context; claim supports/challenges/context; relationship supports/context.",
     "Use confidenceClass only from direct, corroborated, tentative, unresolved. Corroborated requires evidence from at least two distinct documents.",
