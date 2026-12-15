@@ -93,7 +93,8 @@ values
 insert into public.workspace_documents(workspace_id,document_id,owner_id)
 values
  ('d1000000-0000-4000-8000-000000000001','a1000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000001'),
- ('d1000000-0000-4000-8000-000000000001','a2000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001');
+ ('d1000000-0000-4000-8000-000000000001','a2000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001'),
+ ('d2000000-0000-4000-8000-000000000002','a2000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001');
 
 -- Vault-scoped records and a separate Workspace-scoped record.
 insert into public.ril_entities(
@@ -104,7 +105,9 @@ insert into public.ril_entities(
  ('e2000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001',
   'vault',null,'Guild','organization','proposed'),
  ('e3000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001',
-  'workspace','d1000000-0000-4000-8000-000000000001','Trade Network','organization','proposed');
+  'workspace','d1000000-0000-4000-8000-000000000001','Trade Network','organization','proposed'),
+ ('e4000000-0000-4000-8000-000000000004','10000000-0000-4000-8000-000000000001',
+  'workspace','d2000000-0000-4000-8000-000000000002','Merchant Network','organization','proposed');
 
 insert into public.ril_claims(
  id,owner_id,scope_type,workspace_id,claim_text,claim_type,status
@@ -114,11 +117,17 @@ insert into public.ril_claims(
  ('f2000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001',
   'vault',null,'The founder influenced the trade network.','interpretation','proposed'),
  ('f3000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001',
-  'workspace','d1000000-0000-4000-8000-000000000001','The guild expanded into trade.','historical_fact','proposed');
+  'workspace','d1000000-0000-4000-8000-000000000001','The guild expanded into trade.','historical_fact','proposed'),
+ ('f4000000-0000-4000-8000-000000000004','10000000-0000-4000-8000-000000000001',
+  'workspace','d2000000-0000-4000-8000-000000000002','The trade network attracted merchants.','historical_fact','proposed');
 
 update public.ril_claims
    set subject_entity_id='e3000000-0000-4000-8000-000000000003'
  where id='f3000000-0000-4000-8000-000000000003';
+
+update public.ril_claims
+   set subject_entity_id='e4000000-0000-4000-8000-000000000004'
+ where id='f4000000-0000-4000-8000-000000000004';
 
 insert into public.ril_relationships(
  id,owner_id,scope_type,source_entity_id,target_entity_id,relationship_type,status
@@ -175,6 +184,15 @@ insert into public.ril_evidence(
  ('a8000000-0000-4000-8000-000000000008','10000000-0000-4000-8000-000000000001',
   'workspace','d1000000-0000-4000-8000-000000000001','claim',
   'f3000000-0000-4000-8000-000000000003','supports','document_source',
+  'a2000000-0000-4000-8000-000000000002','c2000000-0000-4000-8000-000000000002',
+  'Workspace-only source states that the guild expanded into trade');
+
+insert into public.ril_evidence(
+ id,owner_id,scope_type,workspace_id,target_kind,claim_id,evidence_kind,origin,document_id,chunk_id,excerpt
+) values
+ ('a9000000-0000-4000-8000-000000000009','10000000-0000-4000-8000-000000000001',
+  'workspace','d2000000-0000-4000-8000-000000000002','claim',
+  'f4000000-0000-4000-8000-000000000004','supports','document_source',
   'a2000000-0000-4000-8000-000000000002','c2000000-0000-4000-8000-000000000002',
   'Workspace-only source states that the guild expanded into trade');
 
@@ -260,7 +278,7 @@ select set_config('request.jwt.claim.sub','10000000-0000-4000-8000-000000000001'
 select public.review_ril_record('claim','f1000000-0000-4000-8000-000000000001','approve');
 do $$
 begin
-  if (select count(*) from public.ril_entities) <> 3 then
+  if (select count(*) from public.ril_entities) <> 4 then
     raise exception 'owner should see only their own three entities';
   end if;
   if (select count(*) from public.ril_reviews where target_id='f1000000-0000-4000-8000-000000000001') <> 1 then
@@ -329,6 +347,19 @@ begin
   end if;
   if exists (select 1 from public.ril_evidence where id='a8000000-0000-4000-8000-000000000008') then
     raise exception 'Workspace unlink left detached source evidence';
+  end if;
+  if not exists (
+    select 1 from public.workspace_documents
+     where workspace_id='d2000000-0000-4000-8000-000000000002'
+       and document_id='a2000000-0000-4000-8000-000000000002'
+  ) then
+    raise exception 'unlinking one Workspace removed the document from another Workspace';
+  end if;
+  if not exists (select 1 from public.ril_evidence where id='a9000000-0000-4000-8000-000000000009') then
+    raise exception 'unlinking one Workspace removed evidence belonging to another Workspace';
+  end if;
+  if (select status from public.ril_claims where id='f4000000-0000-4000-8000-000000000004') <> 'proposed' then
+    raise exception 'unlinking one Workspace changed another Workspace claim';
   end if;
   if (select status from public.ril_entities where id='e3000000-0000-4000-8000-000000000003') <> 'invalidated' then
     raise exception 'Workspace entity linked to an invalidated claim was not invalidated';
