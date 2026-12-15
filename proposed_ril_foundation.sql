@@ -514,6 +514,40 @@ begin
     v_event := 'disputed';
   end if;
 
+  if p_action = 'approve' then
+    if p_record_kind = 'entity' and not exists (
+      select 1 from public.ril_evidence e
+       where e.target_kind = 'entity' and e.entity_id = p_record_id and e.owner_id = v_owner
+    ) then
+      raise exception 'entity cannot be approved without traceable evidence' using errcode = '55000';
+    elsif p_record_kind = 'claim' and not exists (
+      select 1 from public.ril_evidence e
+       where e.target_kind = 'claim' and e.claim_id = p_record_id and e.owner_id = v_owner
+    ) then
+      raise exception 'claim cannot be approved without traceable evidence' using errcode = '55000';
+    elsif p_record_kind = 'relationship' and not exists (
+      select 1 from public.ril_evidence e
+       where e.target_kind = 'relationship' and e.relationship_id = p_record_id and e.owner_id = v_owner
+    ) then
+      raise exception 'relationship cannot be approved without traceable evidence' using errcode = '55000';
+    end if;
+
+    if p_record_kind = 'claim' and exists (
+      select 1 from public.ril_claims c
+      join public.ril_entities e on e.id = c.subject_entity_id
+       where c.id = p_record_id and c.subject_entity_id is not null and e.status <> 'approved'
+    ) then
+      raise exception 'claim subject entity must be approved first' using errcode = '55000';
+    end if;
+    if p_record_kind = 'relationship' and exists (
+      select 1 from public.ril_relationships r
+      join public.ril_entities e on e.id in (r.source_entity_id, r.target_entity_id)
+       where r.id = p_record_id and e.status <> 'approved'
+    ) then
+      raise exception 'relationship endpoint entities must be approved first' using errcode = '55000';
+    end if;
+  end if;
+
   if p_record_kind = 'entity' then
     update public.ril_entities set status = v_new_status where id = p_record_id;
   elsif p_record_kind = 'claim' then
