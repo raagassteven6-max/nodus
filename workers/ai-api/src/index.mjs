@@ -568,7 +568,24 @@ async function handleForget(request, env, user) {
     p_owner: user.id,
   });
   if (!uuid(jobId)) throw new RetryableError("begin_forget returned an unexpected job identifier");
-  return json({ documentId: body.documentId, jobId, status: "queued" }, 202);
+  const jobQuery = new URLSearchParams({
+    select: "id,status,stage,created_at,updated_at,storage_purged_at",
+    id: `eq.${jobId}`,
+    owner_id: `eq.${user.id}`,
+    job_type: "eq.forget",
+    limit: "1",
+  });
+  const job = rows(await rest(env, `/rest/v1/processing_jobs?${jobQuery}`))[0];
+  if (!job) throw new RetryableError("begin_forget created no readable owner-scoped job");
+  return json({
+    documentId: body.documentId,
+    jobId: job.id,
+    status: job.status,
+    stage: job.stage,
+    createdAt: job.created_at,
+    updatedAt: job.updated_at,
+    storagePurged: Boolean(job.storage_purged_at),
+  }, 202);
 }
 async function handleForgetStatus(request, env, user) {
   const body = await readJson(request);
