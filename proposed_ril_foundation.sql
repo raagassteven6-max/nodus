@@ -281,7 +281,7 @@ create index ril_reviews_target_history_idx
 -- Review history is immutable even to the backend role. Owner/account deletion
 -- may still cascade through the auth.users FK (nested FK trigger execution).
 create function public.ril_reviews_append_only()
-returns trigger language plpgsql set search_path = '' as $
+returns trigger language plpgsql set search_path = '' as $review$
 begin
   if tg_op = 'UPDATE' then
     raise exception 'RIL review history is append-only' using errcode = '55000';
@@ -291,7 +291,7 @@ begin
   end if;
   return old;
 end;
-$;
+$review$;
 create trigger ril_reviews_no_mutation before update or delete on public.ril_reviews
   for each row execute function public.ril_reviews_append_only();
 
