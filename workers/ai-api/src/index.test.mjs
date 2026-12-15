@@ -346,6 +346,7 @@ test("marks a user message failed when all private-data providers fail", async (
       return Response.json([{ id: body.role === "assistant" ? answerId : messageId, ...body }]);
     }
     if (parsed.pathname.endsWith("/rpc/select_history")) return Response.json([]);
+    if (parsed.pathname.endsWith("/rpc/record_message_context")) return Response.json(0);
     if (parsed.pathname.endsWith("/rpc/search_chunks_keyword")) return Response.json([]);
     if (parsed.pathname.endsWith("/rest/v1/messages") && init.method === "PATCH") return Response.json([]);
     throw new Error(`unexpected_route_${parsed.pathname}`);
