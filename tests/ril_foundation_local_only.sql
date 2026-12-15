@@ -224,13 +224,13 @@ $$;
 -- Browser can review through the owner-checked RPC, but cannot write tables.
 set role authenticated;
 select set_config('request.jwt.claim.sub','10000000-0000-4000-8000-000000000001',false);
-select public.review_ril_record('claim','f3000000-0000-4000-8000-000000000003','approve');
+select public.review_ril_record('claim','f1000000-0000-4000-8000-000000000001','approve');
 do $$
 begin
   if (select count(*) from public.ril_entities) <> 3 then
     raise exception 'owner should see only their own three entities';
   end if;
-  if (select count(*) from public.ril_reviews where target_id='f3000000-0000-4000-8000-000000000003') <> 1 then
+  if (select count(*) from public.ril_reviews where target_id='f1000000-0000-4000-8000-000000000001') <> 1 then
     raise exception 'review event was not recorded';
   end if;
   begin
@@ -249,14 +249,14 @@ do $
 begin
   begin
     update public.ril_reviews set action='rejected'
-     where target_id='f3000000-0000-4000-8000-000000000003';
+     where target_id='f1000000-0000-4000-8000-000000000001';
     raise exception 'expected review update to be rejected';
   exception when sqlstate '55000' then
     null;
   end;
   begin
     delete from public.ril_reviews
-     where target_id='f3000000-0000-4000-8000-000000000003';
+     where target_id='f1000000-0000-4000-8000-000000000001';
     raise exception 'expected review deletion to be rejected';
   exception when sqlstate '55000' then
     null;
