@@ -1,7 +1,7 @@
 -- Local-only RIL foundation integration tests.
 -- Run against a disposable PostgreSQL 16 + pgvector database:
 --   psql -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/ril_foundation_local_only.sql
--- This script builds a scratch Supabase-compatible stub and applies migrations 001–012.
+-- This script builds a scratch Supabase-compatible stub and applies migrations 001–011 plus the provisional RIL SQL.
 -- Never point it at a production database.
 
 \set ON_ERROR_STOP on
