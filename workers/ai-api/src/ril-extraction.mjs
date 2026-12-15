@@ -76,6 +76,7 @@ export function buildRilExtractionPrompt(chunks) {
     "Entity names and aliases, claim text, temporal expressions, and any descriptions must be verbatim text contained in the cited excerpt. Do not paraphrase claim text; use null for optional descriptions when no exact wording is present.",
     "Each evidence item must use the exact chunkId provided. Never fabricate IDs or quotations.",
     "Use evidence kinds: entity mention/context; claim supports/challenges/context; relationship supports/context.",
+    "Relationship type must be a verb or phrase present in its cited excerpt (underscores may replace spaces).",
     "Use confidenceClass only from direct, corroborated, tentative, unresolved. Corroborated requires evidence from at least two distinct documents.",
     "Return strict JSON only, with no Markdown fences or prose, using this exact shape:",
     JSON.stringify({
@@ -142,6 +143,8 @@ export function validateRilExtractionText(text, sourceChunks) {
     if (!entityKeys.has(item.sourceEntityKey) || !entityKeys.has(item.targetEntityKey) || item.sourceEntityKey === item.targetEntityKey) {
       fail("ril_relationship_endpoint_invalid");
     }
+    const relationshipType = boundedString(item.type, 100, "ril_relationship_type_invalid");
+    mustAppearInEvidence(relationshipType.replaceAll("_", " "), evidence, "ril_relationship_type_not_in_evidence");
     const description = boundedString(item.description, 3000, "ril_relationship_description_invalid", { optional: true });
     mustAppearInEvidence(description, evidence, "ril_relationship_description_not_in_evidence");
     const temporalExpression = boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true });
@@ -150,7 +153,7 @@ export function validateRilExtractionText(text, sourceChunks) {
       key: item.key,
       sourceEntityKey: item.sourceEntityKey,
       targetEntityKey: item.targetEntityKey,
-      type: boundedString(item.type, 100, "ril_relationship_type_invalid"),
+      type: relationshipType,
       description,
       temporalExpression,
       confidenceClass, evidence,
