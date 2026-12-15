@@ -82,7 +82,15 @@ The PR adds three backend tests covering:
 2. Owner/document/job-type filtering for status reads.
 3. Non-disclosure of another owner's Forget job.
 
-CI is running on the final PR head. Record the final workflow results in the PR before requesting merge.
+The final application-code commit (`1ca0a758fbff66dd6a0f66d2e869706d48021c84`) passed all CI gates:
+- Backend tests: **40 passed, 0 failed**.
+- Frontend typecheck, tests, and production build: **PASS**.
+- Parser validation: **PASS**.
+- Staging smoke-script syntax: **PASS**.
+- Wrangler Worker bundle dry-run: **PASS**.
+- Staging deployment job: **SKIPPED**.
+
+A documentation-only commit subsequently added this report; it did not change application code. No deployment was performed.
 
 **Live release gates remain mandatory:**
 
