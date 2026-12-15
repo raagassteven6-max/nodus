@@ -27,6 +27,8 @@ on:
       - "009_ai_api_embedding_batch_write.sql"
       - "010_content_addressed_extraction_objects.sql"
       - "011_keyword_search_or_fallback.sql"
+      - "012_ril_foundation.sql"
+      - "013_ril_extraction_lease_renewal.sql"
       - "proposed_ril_foundation.sql"
       - ".github/workflows/ai-api-backend.yml"
   workflow_dispatch:
@@ -56,3 +58,24 @@ jobs:
           SUPABASE_ANON_KEY: build-only-placeholder
           SUPABASE_SERVICE_ROLE_KEY: build-only-placeholder
           GEMINI_API_KEY: build-only-placeholder
+
+  deploy-staging:
+    name: Deploy AI API Worker to Nodus-Staging
+    needs: test-and-build
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    environment: nodus-staging
+    defaults:
+      run:
+        working-directory: workers/ai-api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --ignore-scripts
+      - name: Deploy repository-matched AI API Worker
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
