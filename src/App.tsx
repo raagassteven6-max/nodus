@@ -375,7 +375,7 @@ function BrainPage(){
         const title=candidate.kind==="entity"?candidate.canonical_name:candidate.kind==="claim"?candidate.claim_text:`${entityName(candidate.source_entity_id??"")} → ${entityName(candidate.target_entity_id??"")}`;
         const subtitle=candidate.kind==="entity"?candidate.entity_type:candidate.kind==="claim"?candidate.claim_type:candidate.relationship_type;
         return <article className="detail-panel ril-candidate" key={candidate.kind+candidate.id}>
-          <div className="section-head"><div><div className="eyebrow">{candidate.kind} · {candidate.scope_type==="workspace"?"Workspace scoped":"Vault scoped"}</div><h3>{title}</h3><p>{subtitle} · {candidate.status.replaceAll("_"," ")} · {new Date(candidate.created_at).toLocaleString()}</p></div><span className="selected-pill">{candidate.status}</span></div>
+          <div className="section-head"><div><div className="eyebrow">{candidate.kind} · {candidate.scope_type==="workspace"?"Workspace scoped":"Vault scoped"}</div><h3>{title}</h3><p>{subtitle} · Evidence confidence: {candidate.confidence_class??"unresolved"} · {candidate.status.replaceAll("_"," ")} · {new Date(candidate.created_at).toLocaleString()}</p></div><span className="selected-pill">{candidate.status}</span></div>
           {candidate.description&&<p>{candidate.description}</p>}
           {(candidate.aliases?.length??0)>0&&<p className="muted-note">Aliases: {candidate.aliases?.join(", ")}</p>}
           {candidate.temporal_expression&&<p className="muted-note">Time context: {candidate.temporal_expression}</p>}
