@@ -85,3 +85,14 @@ test("review batch validator rejects unsupported actions and duplicate targets",
     { kind: "entity", id: "a1000000-0000-4000-8000-000000000001", action: "reject" },
   ]), /ril_review_duplicate_target/);
 });
+
+test("rejects entity names not present in their evidence excerpt", () => {
+  const data = candidate();
+  data.entities[0].name = "The Unknown King";
+  assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_entity_name_not_in_evidence/);
+});
+test("rejects paraphrased claim text in the direct extraction pass", () => {
+  const data = candidate();
+  data.claims[0].text = "He established the guild and changed the industry.";
+  assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_claim_text_not_in_evidence/);
+});
