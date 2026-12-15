@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { Activity, ArrowLeft, ArrowUpRight, Brain, Check, ChevronDown, CircleHelp, FileText, FolderKanban, Home, Layers3, LoaderCircle, LogOut, Menu, MessageSquare, Plus, Search, Send, Settings as SettingsIcon, ShieldCheck, Sparkles, Upload, X } from "lucide-react";
-import { addWorkspaceDocument, backend, configured, createWorkspace, deleteWorkspace, getConversation, getDocumentById, getMessages, listConversations, listDocuments, listForgetReviews, listWorkspaceConversations, listWorkspaceDocumentIds, listWorkspaces, removeWorkspaceDocument, resolveForgetReview, supabase, updateWorkspace, uploadDocument, type DocumentRecord, type ForgetReview, type ForgetStatus, type Message, type UploadStage } from "./lib/backend";
+import { addWorkspaceDocument, backend, configured, createWorkspace, deleteWorkspace, getConversation, getDocumentById, getMessages, listConversations, listDocuments, listForgetReviews, listRilCandidates, listWorkspaceConversations, listWorkspaceDocumentIds, listWorkspaces, removeWorkspaceDocument, resolveForgetReview, supabase, updateWorkspace, uploadDocument, type DocumentRecord, type ForgetReview, type ForgetStatus, type Message, type RilCandidate, type RilReviewAction, type RilScope, type UploadStage } from "./lib/backend";
 import { MessageMarkdown } from "./components/MessageMarkdown";
 
 const nav=[{to:"/home",label:"Home",icon:Home},{to:"/conversations",label:"Conversations",icon:MessageSquare},{to:"/vault",label:"Vault",icon:Layers3},{to:"/workspaces/default",label:"Workspaces",icon:FolderKanban},{to:"/second-brain",label:"Second Brain",icon:Brain},{to:"/settings",label:"Settings",icon:SettingsIcon}];
@@ -289,6 +289,118 @@ function WorkspacePage(){
     </State>
   </>;
 }
-function BrainPage(){const [tab,setTab]=useState("overview");return <><Heading eyebrow="PERSONAL CONTEXT" title="Second Brain" sub="A considered layer of knowledge, not another inbox."/><div className="tabs">{["overview","saved","provenance"].map(t=><button className={tab===t?"active":""} onClick={()=>setTab(t)} key={t}>{t}</button>)}</div><div className="brain-panel"><div className="brain-art"><Brain size={28}/><div className="brain-ring ring1"/><div className="brain-ring ring2"/></div><div><div className="eyebrow">CURATED MEMORY</div><h2>{tab==="overview"?"Your knowledge, with its origins intact.":tab==="saved"?"Nothing saved yet.":"Trace every useful idea."}</h2><p>{tab==="overview"?"Second Brain is reserved for durable facts and decisions you choose to keep. Memories should carry their source and remain editable.":tab==="saved"?"The current backend does not expose a verified saved-memory read or write API. This screen stays intentionally empty rather than inventing memory records.":"Provenance views will appear when the memory and source-lineage contracts are available."}</p><span className="availability"><i/> Waiting for the memory service contract</span></div></div><div className="principle-grid"><div><Check size={16}/><b>Origin matters</b><p>Keep the source beside every saved idea.</p></div><div><Check size={16}/><b>You stay in control</b><p>Edit or remove a memory deliberately.</p></div><div><Check size={16}/><b>No silent invention</b><p>Unavailable memory stays visibly unavailable.</p></div></div></>}
+function BrainPage(){
+  const docs=useData(listDocuments);
+  const workspaces=useData(listWorkspaces);
+  const [scope,setScope]=useState<RilScope>("vault");
+  const [workspaceId,setWorkspaceId]=useState("");
+  const [selectedDocIds,setSelectedDocIds]=useState<string[]>([]);
+  const [tab,setTab]=useState<"review"|"approved"|"history">("review");
+  const [extracting,setExtracting]=useState(false);
+  const [reviewingId,setReviewingId]=useState("");
+  const [notice,setNotice]=useState("");
+  const [extractError,setExtractError]=useState("");
+  const [pendingExtractionKey,setPendingExtractionKey]=useState<string|null>(null);
+  const candidates=useData(
+    ()=>scope==="workspace"&&!workspaceId?Promise.resolve([] as RilCandidate[]):listRilCandidates(scope,scope==="workspace"?workspaceId:null),
+    [scope,workspaceId]
+  );
+  const membership=useData(
+    ()=>scope==="workspace"&&workspaceId?listWorkspaceDocumentIds(workspaceId):Promise.resolve([] as string[]),
+    [scope,workspaceId]
+  );
+  useEffect(()=>{setSelectedDocIds([]);setPendingExtractionKey(null);setNotice("");setExtractError("")},[scope,workspaceId]);
+  useEffect(()=>{setPendingExtractionKey(null)},[selectedDocIds.join(",")]);
+  const readyDocs=(docs.data??[]).filter(d=>d.status==="ready"||d.status==="ready_keyword_only");
+  const visibleDocs=scope==="workspace"?readyDocs.filter(d=>(membership.data??[]).includes(d.id)):readyDocs;
+  const pending=(candidates.data??[]).filter(c=>["proposed","disputed","needs_review"].includes(c.status));
+  const approved=(candidates.data??[]).filter(c=>c.status==="approved");
+  const history=(candidates.data??[]).filter(c=>["rejected","invalidated","superseded"].includes(c.status));
+  const visibleCandidates=tab==="review"?pending:tab==="approved"?approved:history;
+  const entityName=(id:string)=>candidates.data?.find(c=>c.kind==="entity"&&c.id===id)?.canonical_name??"Unresolved entity";
+  function toggleDocument(id:string,checked:boolean){
+    setSelectedDocIds(current=>checked?[...current,id]:current.filter(value=>value!==id));
+  }
+  async function extract(){
+    if(extracting||selectedDocIds.length<1||selectedDocIds.length>5)return;
+    setExtracting(true);setNotice("");setExtractError("");
+    try{
+      const key=pendingExtractionKey??crypto.randomUUID();
+      setPendingExtractionKey(key);
+      const result=await backend.extractRilCandidates({
+        scope,workspaceId:scope==="workspace"?workspaceId:null,mode:"selected",documentIds:selectedDocIds
+      },key);
+      setNotice(`Extraction complete: ${result.candidateCounts.entities} entities, ${result.candidateCounts.claims} claims, ${result.candidateCounts.relationships} relationships. All candidates remain proposed until reviewed.`);
+      const matchCount=result.possibleMatches?.length??0;if(matchCount)setNotice(current=>current+` ${matchCount} possible existing-entity match(es) need your attention.`);
+      setSelectedDocIds([]);
+      setPendingExtractionKey(null);
+      await candidates.refresh();
+    }catch(error){
+      setExtractError(error instanceof Error?error.message:"RIL extraction could not be completed.");
+    }finally{setExtracting(false)}
+  }
+  async function review(candidate:RilCandidate,action:RilReviewAction){
+    if(reviewingId)return;
+    setReviewingId(candidate.id);setNotice("");setExtractError("");
+    try{
+      await backend.reviewRilCandidates([{kind:candidate.kind,id:candidate.id,action}]);
+      setNotice(`${candidate.kind} ${action} recorded.`);
+      await candidates.refresh();
+    }catch(error){
+      setExtractError(error instanceof Error?error.message:"Review decision could not be recorded. Refresh before retrying.");
+    }finally{setReviewingId("")}
+  }
+  return <>
+    <Heading eyebrow="STRUCTURED KNOWLEDGE" title="Second Brain" sub="Review what Nodus can establish, preserve where it came from, and decide what becomes approved knowledge."/>
+    <section className="detail-panel ril-extraction-panel">
+      <div className="section-head"><div><h2>Extract knowledge from sources</h2><p>Extraction is always deliberate. Select the exact documents Nodus may inspect; no background Vault sweep occurs.</p></div><span className="availability"><i/> On demand</span></div>
+      <div className="workspace-actions ril-scope-row">
+        <label className="workspace-field"><span>Source scope</span><select value={scope} onChange={e=>setScope(e.target.value as RilScope)}><option value="vault">Vault documents</option><option value="workspace">One Workspace</option></select></label>
+        {scope==="workspace"&&<label className="workspace-field"><span>Workspace</span><select value={workspaceId} onChange={e=>setWorkspaceId(e.target.value)}><option value="">Choose a Workspace…</option>{(workspaces.data??[]).map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select></label>}
+      </div>
+      {scope==="workspace"&&!workspaceId?<div className="empty-state">Choose a Workspace to see only the documents linked to it.</div>:<>
+        <div className="section-head"><div><h3>Choose sources</h3><p>{scope==="workspace"?"Only documents linked to the selected Workspace are shown.":"Only the documents you check will be processed."}</p></div><span>{selectedDocIds.length}/5 selected</span></div>
+        <State busy={docs.busy||(scope==="workspace"&&membership.busy)} error={docs.error||membership.error} onRetry={()=>{void docs.refresh();void membership.refresh()}} isEmpty={!visibleDocs.length} empty="No ready documents are available in this scope.">
+          <div className="ril-source-list">{visibleDocs.map(doc=><label className="ril-source-option" key={doc.id}>
+            <input type="checkbox" checked={selectedDocIds.includes(doc.id)} disabled={!selectedDocIds.includes(doc.id)&&selectedDocIds.length>=5} onChange={e=>toggleDocument(doc.id,e.target.checked)}/>
+            <span className="row-icon"><FileText size={16}/></span>
+            <span className="row-main"><b>{doc.title}</b><small>{doc.original_filename} · {doc.status.replaceAll("_"," ")}</small></span>
+          </label>)}</div>
+        </State>
+        <div className="workspace-actions"><button className="primary-btn" disabled={extracting||selectedDocIds.length===0||selectedDocIds.length>5||(scope==="workspace"&&!workspaceId)} onClick={()=>void extract()}>{extracting?"Extracting…":`Extract from ${selectedDocIds.length} selected`}</button></div>
+      </>}
+      {notice&&<div className="inline-alert" role="status">{notice}</div>}
+      {extractError&&<div className="inline-alert" role="alert">{extractError}</div>}
+      <p className="muted-note">Each candidate begins as proposed. Source excerpts must match the selected chunks exactly. Inferences are not promoted in this extraction pass; ambiguous points are returned as unresolved.</p>
+    </section>
+    <div className="section-head"><div><h2>Knowledge review</h2><p>Review each candidate with its evidence and history. Approval never upgrades its evidence strength.</p></div><button className="quiet-btn" onClick={()=>void candidates.refresh()}>Refresh</button></div>
+    <div className="tabs">{([{id:"review",label:`Needs review · ${pending.length}`},{id:"approved",label:`Approved · ${approved.length}`},{id:"history",label:`History · ${history.length}`}] as const).map(item=><button className={tab===item.id?"active":""} onClick={()=>setTab(item.id)} key={item.id}>{item.label}</button>)}</div>
+    <State busy={candidates.busy} error={candidates.error} onRetry={candidates.refresh} isEmpty={!visibleCandidates.length} empty={tab==="review"?"No candidates need review. Run an extraction above to create a small, source-bound candidate set.":tab==="approved"?"No approved knowledge in this scope yet.":"No rejected or invalidated records in this scope."}>
+      <div className="ril-candidate-list">{visibleCandidates.map(candidate=>{
+        const title=candidate.kind==="entity"?candidate.canonical_name:candidate.kind==="claim"?candidate.claim_text:`${entityName(candidate.source_entity_id??"")} → ${entityName(candidate.target_entity_id??"")}`;
+        const subtitle=candidate.kind==="entity"?candidate.entity_type:candidate.kind==="claim"?candidate.claim_type:candidate.relationship_type;
+        return <article className="detail-panel ril-candidate" key={candidate.kind+candidate.id}>
+          <div className="section-head"><div><div className="eyebrow">{candidate.kind} · {candidate.scope_type==="workspace"?"Workspace scoped":"Vault scoped"}</div><h3>{title}</h3><p>{subtitle} · Evidence confidence: {candidate.confidence_class??"unresolved"} · {candidate.status.replaceAll("_"," ")} · {new Date(candidate.created_at).toLocaleString()}</p></div><span className="selected-pill">{candidate.status}</span></div>
+          {candidate.description&&<p>{candidate.description}</p>}
+          {(candidate.aliases?.length??0)>0&&<p className="muted-note">Aliases: {candidate.aliases?.join(", ")}</p>}
+          {candidate.temporal_expression&&<p className="muted-note">Time context: {candidate.temporal_expression}</p>}
+          {candidate.possibleMatches.length>0&&<div className="inline-alert"><b>Possible existing match — not merged.</b>{candidate.possibleMatches.map(match=><div key={match.id}>{match.canonical_name}</div>)}</div>}
+          <div className="ril-evidence-list"><b>Evidence</b>{candidate.evidence.length?candidate.evidence.map(ev=><blockquote key={ev.id}>
+            {ev.excerpt??ev.user_assertion??ev.inference_rationale??"Evidence text unavailable."}
+            <small>{ev.origin.replaceAll("_"," ")} · {ev.document_title??"User-provided"}{ev.page_start? ` · page ${ev.page_start}`: ""}{ev.heading_path? ` · ${ev.heading_path}`: ""}</small>
+          </blockquote>):<p className="muted-note">No evidence is currently available.</p>}</div>
+          {candidate.reviews.length>0&&<div className="ril-review-history"><b>Review history</b>{candidate.reviews.map((event,index)=><small key={candidate.id+event.created_at+index}>{event.action.replaceAll("_"," ")} · {event.previous_status??"—"} → {event.new_status??"—"} · {new Date(event.created_at).toLocaleString()}</small>)}</div>}
+          {tab==="review"&&<div className="workspace-actions ril-review-actions">
+            <button className="primary-btn" disabled={Boolean(reviewingId)} onClick={()=>void review(candidate,"approve")}>{reviewingId===candidate.id?"Saving…":"Approve"}</button>
+            <button className="quiet-btn" disabled={Boolean(reviewingId)} onClick={()=>void review(candidate,"defer")}>Defer</button>
+            <button className="quiet-btn" disabled={Boolean(reviewingId)} onClick={()=>void review(candidate,"dispute")}>Dispute</button>
+            <button className="quiet-btn" disabled={Boolean(reviewingId)} onClick={()=>void review(candidate,"reject")}>Reject</button>
+          </div>}
+        </article>;
+      })}</div>
+    </State>
+    <p className="muted-note">Correction, merge, direct user-confirmed facts, cross-Workspace suggestions, and Research Mode are separate follow-on capabilities. They are not silently simulated by these controls.</p>
+  </>;
+}
 function SettingsPage({user,authBusy}:{user:string|null;authBusy:boolean}){const [email,setEmail]=useState("");const [password,setPassword]=useState("");const [notice,setNotice]=useState("");const [busy,setBusy]=useState(false);const [health,setHealth]=useState("not checked");async function signIn(e:FormEvent){e.preventDefault();if(!supabase)return;setBusy(true);setNotice("");try{const {error}=await supabase.auth.signInWithPassword({email:email.trim(),password});if(error)throw error;setNotice("Signed in.");}catch(error){const message=error instanceof Error?error.message:"Unable to reach Supabase Auth.";setNotice(/failed to fetch|network|fetch/i.test(message)?"Could not reach Supabase Auth from this browser. Check the Auth endpoint and browser CORS/network access, then retry.":message);}finally{setBusy(false);}}async function check(){setHealth("checking");try{const r=await backend.health();setHealth(r.database==="reachable"?"healthy":"unavailable")}catch{setHealth("unavailable")}}return <><Heading eyebrow="PREFERENCES & CONNECTIONS" title="Settings" sub="Your account, privacy boundaries and service connections."/><div className="settings-grid"><section className="settings-card"><div className="settings-card-head"><div><h2>Account</h2><p>Authentication is handled by Supabase Auth.</p></div><div className="setting-icon"><ShieldCheck size={18}/></div></div>{user?<div className="account-state"><div className="profile-avatar large">{user[0].toUpperCase()}</div><div><b>{user}</b><small>Authenticated session</small></div><button className="quiet-btn" onClick={()=>supabase?.auth.signOut()}>Sign out</button></div>:<form className="auth-form" onSubmit={signIn}><label>Email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required autoComplete="email"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required autoComplete="current-password"/></label><button className="primary-btn" disabled={busy||authBusy||!supabase}>{busy?"Signing in…":"Sign in"}</button>{!supabase&&<small>Set the public Supabase URL and anon key in your local environment.</small>}{notice&&<div className="inline-alert">{notice}</div>}</form>}</section><section className="settings-card"><div className="settings-card-head"><div><h2>Service health</h2><p>Read-only check of the Nodus AI/API Worker.</p></div><Activity size={18}/></div><div className="service-row"><span>AI/API Worker</span><b className={health==="healthy"?"good":""}>{health}</b></div><button className="quiet-btn" onClick={check}>Check connection <ArrowUpRight size={14}/></button><small className="muted-note">No secret values are read or displayed in the browser.</small></section><section className="settings-card"><div className="settings-card-head"><div><h2>Privacy & retrieval</h2><p>Current product safeguards.</p></div><ShieldCheck size={18}/></div>{["Private Vault storage","Owner-scoped retrieval","Source citations and lineage","Gemini free-tier processing of private Vault data is owner-approved","Groq disabled until account-level ZDR is verified","Paid OpenRouter blocked for private Vault data"].map(s=><div className="check-row" key={s}><Check size={15}/>{s}</div>)}</section><section className="settings-card"><div className="settings-card-head"><div><h2>Appearance</h2><p>Visual preferences.</p></div><Sparkles size={18}/></div><div className="appearance-choice"><span className="theme-swatch"/><div><b>Midnight</b><small>Dark workspace · blue accent</small></div><span className="selected-pill">Active</span></div><small className="muted-note">Light theme and density controls are not enabled in this first implementation.</small></section></div></>}
 export default App;

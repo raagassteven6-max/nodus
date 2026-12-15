@@ -314,14 +314,141 @@ end
 $servicetest$;
 reset role;
 
--- Browser can review through the owner-checked RPC, but cannot write tables.
+-- Extraction idempotency uses the existing processing_jobs ledger.
+-- A retry with the same key/hash replays; a changed payload conflicts.
+set role service_role;
+do $extracttest$
+declare
+  v_started jsonb;
+  v_again jsonb;
+  v_completed jsonb;
+  v_job uuid;
+  v_token uuid;
+begin
+  v_started := public.begin_ril_extraction(
+    '10000000-0000-4000-8000-000000000001',
+    'a1000000-0000-4000-8000-000000000001',
+    'ril-test-key-0001',
+    repeat('a',64)
+  );
+  if v_started->>'state' <> 'started' then
+    raise exception 'first extraction reservation did not start';
+  end if;
+  v_job := (v_started->>'jobId')::uuid;
+  v_token := (v_started->>'claimToken')::uuid;
+
+  v_again := public.begin_ril_extraction(
+    '10000000-0000-4000-8000-000000000001',
+    'a1000000-0000-4000-8000-000000000001',
+    'ril-test-key-0001',
+    repeat('a',64)
+  );
+  if v_again->>'state' <> 'in_progress' then
+    raise exception 'duplicate extraction did not report in-progress';
+  end if;
+
+  begin
+    perform public.begin_ril_extraction(
+      '10000000-0000-4000-8000-000000000001',
+      'a1000000-0000-4000-8000-000000000001',
+      'ril-test-key-0001',
+      repeat('b',64)
+    );
+    raise exception 'reused extraction key with a different payload was accepted';
+  exception when unique_violation then
+    null;
+  end;
+
+  v_completed := public.persist_ril_extraction(
+    v_job,v_token,
+    '10000000-0000-4000-8000-000000000001',
+    'vault',null,
+    jsonb_build_array(jsonb_build_object(
+      'id','e5000000-0000-4000-8000-000000000005',
+      'canonical_name','Extracted Entity','entity_type','person',
+      'description',null,'aliases',jsonb_build_array('Test Alias'),'confidence_class','direct'
+    )),
+    jsonb_build_array(jsonb_build_object(
+      'id','f5000000-0000-4000-8000-000000000005',
+      'subject_entity_id','e5000000-0000-4000-8000-000000000005',
+      'claim_text','The first hunter founded the guild.','claim_type','historical_fact',
+      'temporal_expression',null,'confidence_class','direct'
+    )),
+    '[]'::jsonb,
+    jsonb_build_array(
+      jsonb_build_object('id','ab800000-0000-4000-8000-000000000008',
+        'target_kind','entity','entity_id','e5000000-0000-4000-8000-000000000005',
+        'evidence_kind','mention','document_id','a1000000-0000-4000-8000-000000000001',
+        'chunk_id','c1000000-0000-4000-8000-000000000001','excerpt','The first hunter'),
+      jsonb_build_object('id','ab900000-0000-4000-8000-000000000009',
+        'target_kind','claim','claim_id','f5000000-0000-4000-8000-000000000005',
+        'evidence_kind','supports','document_id','a1000000-0000-4000-8000-000000000001',
+        'chunk_id','c1000000-0000-4000-8000-000000000001',
+        'excerpt','The first hunter founded the guild')
+    ),
+    '{"candidateCounts":{"entities":1,"claims":1,"relationships":0}}'::jsonb
+  );
+  if v_completed->'candidateCounts' is null then
+    raise exception 'atomic extraction completion did not return its result';
+  end if;
+  if (select status from public.ril_entities where id='e5000000-0000-4000-8000-000000000005') <> 'proposed' then
+    raise exception 'extracted entity did not remain proposed';
+  end if;
+  if (select status from public.ril_claims where id='f5000000-0000-4000-8000-000000000005') <> 'proposed' then
+    raise exception 'extracted claim did not remain proposed';
+  end if;
+  if (select count(*) from public.ril_evidence where id in (
+    'ab800000-0000-4000-8000-000000000008','ab900000-0000-4000-8000-000000000009'
+  )) <> 2 then
+    raise exception 'extraction did not persist its exact source evidence';
+  end if;
+
+  v_again := public.begin_ril_extraction(
+    '10000000-0000-4000-8000-000000000001',
+    'a1000000-0000-4000-8000-000000000001',
+    'ril-test-key-0001',
+    repeat('a',64)
+  );
+  if v_again->>'state' <> 'completed' or v_again->'result'->'candidateCounts' is null then
+    raise exception 'completed extraction was not replayable';
+  end if;
+end
+$extracttest$;
+reset role;
+
+-- Browser review batches are atomic: a later invalid target rolls back earlier decisions.
 set role authenticated;
 select set_config('request.jwt.claim.sub','10000000-0000-4000-8000-000000000001',false);
-select public.review_ril_record('claim','f1000000-0000-4000-8000-000000000001','approve');
+do $reviewbatch$
+begin
+  begin
+    perform public.review_ril_records(jsonb_build_array(
+      jsonb_build_object('kind','claim','id','f1000000-0000-4000-8000-000000000001','action','approve'),
+      jsonb_build_object('kind','claim','id','f9999999-0000-4000-8000-000000000099','action','approve')
+    ));
+    raise exception 'invalid second decision should fail the entire review batch';
+  exception when no_data_found then
+    null;
+  end;
+  if (select status from public.ril_claims where id='f1000000-0000-4000-8000-000000000001') <> 'proposed' then
+    raise exception 'failed review batch partially approved its first target';
+  end if;
+  if exists (select 1 from public.ril_reviews where target_id='f1000000-0000-4000-8000-000000000001') then
+    raise exception 'failed review batch left an audit event behind';
+  end if;
+end
+$reviewbatch$;
+select public.review_ril_records(jsonb_build_array(
+  jsonb_build_object('kind','claim','id','f1000000-0000-4000-8000-000000000001','action','approve')
+));
+
+-- Browser can review through the owner-checked RPC, but cannot write tables.
+select set_config('request.jwt.claim.sub','10000000-0000-4000-8000-000000000001',false);
+-- The batch review above has already approved this evidenced claim.
 do $$
 begin
-  if (select count(*) from public.ril_entities) <> 4 then
-    raise exception 'owner should see only their own three entities';
+  if (select count(*) from public.ril_entities) <> 5 then
+    raise exception 'owner should see only their own five entities';
   end if;
   if (select count(*) from public.ril_reviews where target_id='f1000000-0000-4000-8000-000000000001') <> 1 then
     raise exception 'review event was not recorded';

@@ -35,6 +35,9 @@ export const backend = {
   ingest: (documentId: string) => apiPost<{documentId:string;status:string}>("/v1/documents/ingest", { documentId }),
   forgetDocument: (documentId: string) => apiPost<ForgetStatus>("/v1/documents/forget", { documentId }),
   forgetStatus: (documentId: string) => apiPost<ForgetStatus>("/v1/documents/forget-status", { documentId }),
+  extractRilCandidates: (request: RilExtractionRequest, key: string) => apiPost<RilExtractionResult>("/v1/ril/extract", request, key),
+  reviewRilCandidates: (decisions: Array<{kind:RilCandidate["kind"];id:string;action:RilReviewAction}>) =>
+    apiPost<{status:"completed";results:Array<{kind:string;id:string;action:string;status:string}>}>("/v1/ril/review", { decisions }),
   health: async () => { const r = await fetch(`${api}/health`); if (!r.ok) throw new Error("API unavailable"); return r.json(); }
 };
 export async function listDocuments() { const {client}=await requireClient(); const {data,error}=await client.from("documents").select("id,title,original_filename,file_size,status,status_detail,created_at,mime_type").is("deleted_at",null).order("created_at",{ascending:false}); if(error) throw error; return (data??[]) as DocumentRecord[]; }
@@ -127,6 +130,99 @@ export async function getMessages(id:string) {
     return {citation:source.citation_order??index+1,documentId:source.document_id,chunkId:source.chunk_id??source.document_id,pageStart:chunk?.page_start??null,pageEnd:chunk?.page_end??null,headingPath:chunk?.heading_path??null,documentTitle:doc?.title??"Source unavailable",originalFilename:doc?.original_filename??""};
   })}));
 }
+export type RilScope = "vault" | "workspace";
+export type RilReviewAction = "approve" | "reject" | "defer" | "dispute";
+export type RilCandidateEvidence = {
+  id: string; evidence_kind: string; origin: string; excerpt?: string | null;
+  user_assertion?: string | null; inference_rationale?: string | null;
+  document_id?: string | null; chunk_id?: string | null;
+  document_title?: string | null; page_start?: number | null; page_end?: number | null; heading_path?: string | null;
+};
+export type RilCandidate = {
+  id: string; kind: "entity" | "claim" | "relationship"; status: string;
+  scope_type: RilScope; workspace_id: string | null; created_at: string; confidence_class?: string;
+  canonical_name?: string; entity_type?: string; description?: string | null; aliases?: string[];
+  claim_text?: string; claim_type?: string; subject_entity_id?: string | null; temporal_expression?: string | null;
+  source_entity_id?: string; target_entity_id?: string; relationship_type?: string;
+  evidence: RilCandidateEvidence[];
+  reviews: Array<{action:string;previous_status:string|null;new_status:string|null;created_at:string}>;
+  possibleMatches: Array<{id:string;canonical_name:string}>;
+};
+export type RilExtractionRequest = {
+  scope: RilScope; workspaceId?: string | null; mode?: "selected" | "workspace_all";
+  documentIds?: string[];
+};
+export type RilExtractionResult = {
+  status: "completed"; candidateIds: {entities:string[];claims:string[];relationships:string[]};
+  candidateCounts: {entities:number;claims:number;relationships:number};
+  warnings: string[]; unresolvedCount: number; sourceCount: number; chunkCount: number;
+  model: string; provider: string; promptVersion: string; replay?: boolean;
+  sources?: Array<{documentId:string;title:string;status:string}>;
+  sourceChunks?: Array<{chunkId:string;documentId:string;pageStart:number|null;pageEnd:number|null;headingPath:string|null}>;
+  unresolved?: Array<{issue:string;chunkIds:string[]}>;
+  possibleMatches?: Array<{candidateKey:string;existingEntityId:string;existingName:string;matchType:string}>;
+};
+
+export async function listRilCandidates(scope: RilScope, workspaceId: string | null = null) {
+  if (scope === "workspace" && !workspaceId) throw new Error("Choose a workspace to inspect its knowledge.");
+  const {client}=await requireClient();
+  const scoped = <T extends {eq:(column:string,value:unknown)=>T;is:(column:string,value:null)=>T}>(query:T) =>
+    workspaceId ? query.eq("workspace_id",workspaceId) : query.is("workspace_id",null);
+  const [entityResult,claimResult,relationshipResult] = await Promise.all([
+    scoped(client.from("ril_entities").select("id,scope_type,workspace_id,canonical_name,entity_type,description,aliases,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
+    scoped(client.from("ril_claims").select("id,scope_type,workspace_id,subject_entity_id,claim_text,claim_type,temporal_expression,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
+    scoped(client.from("ril_relationships").select("id,scope_type,workspace_id,source_entity_id,target_entity_id,relationship_type,description,temporal_expression,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
+  ]);
+  if(entityResult.error) throw entityResult.error;
+  if(claimResult.error) throw claimResult.error;
+  if(relationshipResult.error) throw relationshipResult.error;
+  const entities=entityResult.data??[], claims=claimResult.data??[], relationships=relationshipResult.data??[];
+  const [entityEvidence,claimEvidence,relationshipEvidence] = await Promise.all([
+    entities.length?client.from("ril_evidence").select("id,entity_id,evidence_kind,origin,excerpt,user_assertion,inference_rationale,document_id,chunk_id").eq("target_kind","entity").in("entity_id",entities.map(x=>x.id)):Promise.resolve({data:[],error:null}),
+    claims.length?client.from("ril_evidence").select("id,claim_id,evidence_kind,origin,excerpt,user_assertion,inference_rationale,document_id,chunk_id").eq("target_kind","claim").in("claim_id",claims.map(x=>x.id)):Promise.resolve({data:[],error:null}),
+    relationships.length?client.from("ril_evidence").select("id,relationship_id,evidence_kind,origin,excerpt,user_assertion,inference_rationale,document_id,chunk_id").eq("target_kind","relationship").in("relationship_id",relationships.map(x=>x.id)):Promise.resolve({data:[],error:null}),
+  ]);
+  if(entityEvidence.error) throw entityEvidence.error;
+  if(claimEvidence.error) throw claimEvidence.error;
+  if(relationshipEvidence.error) throw relationshipEvidence.error;
+  type EvidenceRow = {id:string;entity_id?:string;claim_id?:string;relationship_id?:string;evidence_kind:string;origin:string;excerpt:string|null;user_assertion:string|null;inference_rationale:string|null;document_id:string|null;chunk_id:string|null};
+  const evidenceRows=[
+    ...(entityEvidence.data??[]),...(claimEvidence.data??[]),...(relationshipEvidence.data??[])
+  ] as EvidenceRow[];
+  const documentIds=[...new Set(evidenceRows.map(x=>x.document_id).filter((x):x is string=>Boolean(x)))];
+  const chunkIds=[...new Set(evidenceRows.map(x=>x.chunk_id).filter((x):x is string=>Boolean(x)))];
+  const [documents,chunks] = await Promise.all([
+    documentIds.length?client.from("documents").select("id,title").in("id",documentIds):Promise.resolve({data:[],error:null}),
+    chunkIds.length?client.from("chunks").select("id,page_start,page_end,heading_path").in("id",chunkIds):Promise.resolve({data:[],error:null}),
+  ]);
+  if(documents.error) throw documents.error;
+  if(chunks.error) throw chunks.error;
+  const docMap=new Map((documents.data??[]).map(x=>[x.id,x.title]));
+  const chunkMap=new Map((chunks.data??[]).map(x=>[x.id,x]));
+  const allIds=[...entities,...claims,...relationships].map(x=>x.id);
+  const reviews=allIds.length?await client.from("ril_reviews").select("target_kind,target_id,action,previous_status,new_status,created_at").in("target_id",allIds).order("created_at",{ascending:false}).limit(500):{data:[],error:null};
+  if(reviews.error) throw reviews.error;
+  const evidenceFor=(kind:string,id:string):RilCandidateEvidence[]=>evidenceRows
+    .filter(x=>kind==="entity"?x.entity_id===id:kind==="claim"?x.claim_id===id:x.relationship_id===id)
+    .map(x=>({id:x.id,evidence_kind:x.evidence_kind,origin:x.origin,excerpt:x.excerpt,user_assertion:x.user_assertion,
+      inference_rationale:x.inference_rationale,document_id:x.document_id,chunk_id:x.chunk_id,
+      document_title:x.document_id?docMap.get(x.document_id)??"Source unavailable":null,
+      page_start:x.chunk_id?chunkMap.get(x.chunk_id)?.page_start??null:null,
+      page_end:x.chunk_id?chunkMap.get(x.chunk_id)?.page_end??null:null,
+      heading_path:x.chunk_id?chunkMap.get(x.chunk_id)?.heading_path??null:null}));
+  const historyFor=(kind:string,id:string)=>((reviews.data??[]).filter(x=>x.target_kind===kind&&x.target_id===id)
+    .map(x=>({action:x.action,previous_status:x.previous_status,new_status:x.new_status,created_at:x.created_at})));
+  const possibleMatches=(candidateName:string)=>entities.filter(x=>x.status==="approved"&&
+    (x.canonical_name.normalize("NFKC").toLowerCase()===candidateName.normalize("NFKC").toLowerCase()||
+     (x.aliases??[]).some((a:string)=>a.normalize("NFKC").toLowerCase()===candidateName.normalize("NFKC").toLowerCase())))
+    .map(x=>({id:x.id,canonical_name:x.canonical_name}));
+  return [
+    ...entities.map(x=>({ ...x,kind:"entity" as const,evidence:evidenceFor("entity",x.id),reviews:historyFor("entity",x.id),possibleMatches:possibleMatches(x.canonical_name)})),
+    ...claims.map(x=>({ ...x,kind:"claim" as const,evidence:evidenceFor("claim",x.id),reviews:historyFor("claim",x.id),possibleMatches:[]})),
+    ...relationships.map(x=>({ ...x,kind:"relationship" as const,evidence:evidenceFor("relationship",x.id),reviews:historyFor("relationship",x.id),possibleMatches:[]})),
+  ] as RilCandidate[];
+}
+
 export type UploadStage = "preparing" | "uploading" | "indexing";
 export async function uploadDocument(file:File,onStage?:(stage:UploadStage)=>void) {
   const {session}=await requireClient();
