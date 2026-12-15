@@ -205,7 +205,7 @@ begin
     values ('20000000-0000-4000-8000-000000000002','vault','cross-owner','test',
             'e1000000-0000-4000-8000-000000000001');
     raise exception 'expected cross-owner reference to be rejected';
-  exception when foreign_key_violation then
+  exception when foreign_key_violation or insufficient_privilege then
     null;
   end;
 
