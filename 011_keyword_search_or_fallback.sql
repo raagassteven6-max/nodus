@@ -77,4 +77,12 @@ begin
 end;
 $$;
 
+-- Keyword retrieval is an authenticated, RLS-scoped browser RPC. The AI API
+-- forwards the caller's user token; service_role and anonymous callers do not
+-- receive direct execution rights. Revoke the default PUBLIC function grant.
+revoke all on function public.search_chunks_keyword(text, text, uuid, integer)
+  from public, anon, service_role;
+grant execute on function public.search_chunks_keyword(text, text, uuid, integer)
+  to authenticated;
+
 commit;
