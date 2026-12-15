@@ -56,6 +56,7 @@ create table public.ril_entities (
   ),
   constraint ril_entities_id_scope_uq unique (id, owner_id, scope_type, workspace_id),
   constraint ril_entities_id_scope3_uq unique (id, owner_id, scope_type),
+  constraint ril_entities_not_self_superseded_ck check (supersedes_entity_id is null or supersedes_entity_id <> id),
   constraint ril_entities_workspace_fk foreign key (workspace_id, owner_id)
     references public.workspaces(id, owner_id) on delete cascade,
   constraint ril_entities_supersedes_fk foreign key (supersedes_entity_id, owner_id, scope_type, workspace_id)
@@ -95,6 +96,7 @@ create table public.ril_claims (
   ),
   constraint ril_claims_id_scope_uq unique (id, owner_id, scope_type, workspace_id),
   constraint ril_claims_id_scope3_uq unique (id, owner_id, scope_type),
+  constraint ril_claims_not_self_superseded_ck check (supersedes_claim_id is null or supersedes_claim_id <> id),
   constraint ril_claims_workspace_fk foreign key (workspace_id, owner_id)
     references public.workspaces(id, owner_id) on delete cascade,
   constraint ril_claims_subject_fk foreign key (subject_entity_id, owner_id, scope_type, workspace_id)
@@ -140,6 +142,7 @@ create table public.ril_relationships (
   constraint ril_relationships_not_self_ck check (source_entity_id <> target_entity_id),
   constraint ril_relationships_id_scope_uq unique (id, owner_id, scope_type, workspace_id),
   constraint ril_relationships_id_scope3_uq unique (id, owner_id, scope_type),
+  constraint ril_relationships_not_self_superseded_ck check (supersedes_relationship_id is null or supersedes_relationship_id <> id),
   constraint ril_relationships_workspace_fk foreign key (workspace_id, owner_id)
     references public.workspaces(id, owner_id) on delete cascade,
   constraint ril_relationships_source_fk foreign key (source_entity_id, owner_id, scope_type, workspace_id)
@@ -444,7 +447,8 @@ begin
   if v_actor is null then
     raise exception 'authenticated owner required' using errcode = '42501';
   end if;
-  if p_record_id is null or p_record_kind not in ('entity','claim','relationship')
+  if p_record_id is null or p_record_kind is null or p_action is null
+     or p_record_kind not in ('entity','claim','relationship')
      or p_action not in ('approve','reject','defer','dispute') then
     raise exception 'invalid RIL review request' using errcode = '22023';
   end if;
