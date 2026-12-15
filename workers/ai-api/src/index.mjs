@@ -68,7 +68,18 @@ async function rest(env, path, { method = "GET", body, prefer, token, raw = fals
   return readResponse(response);
 }
 async function rpc(env, name, args, token) {
-  return rest(env, `/rest/v1/rpc/${name}`, { method: "POST", body: args, token });
+  try {
+    return await rest(env, `/rest/v1/rpc/${name}`, { method: "POST", body: args, token });
+  } catch (error) {
+    // Preserve the distinction between an absent Worker route (route_not_found)
+    // and a deployed RIL route whose database RPC has not been installed/exposed.
+    if (error instanceof HttpError && error.status === 404 &&
+        ["begin_ril_extraction", "persist_ril_extraction", "renew_ril_extraction_lease",
+          "fail_ril_extraction", "review_ril_records"].includes(name)) {
+      throw new HttpError(503, "ril_rpc_missing");
+    }
+    throw error;
+  }
 }
 async function authenticate(request, env) {
   const auth = request.headers.get("authorization") ?? "";
