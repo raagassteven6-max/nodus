@@ -9,7 +9,7 @@ export const configured = Boolean(url && anon && api);
 export const supabase: SupabaseClient | null = url && anon ? createClient(url, anon, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }, global: { fetch: withStorageUploadTimeout(globalThis.fetch.bind(globalThis)) } }) : null;
 
 export type Workspace = { id: string; name: string; description?: string | null; created_at?: string };
-export type DocumentRecord = { id: string; title: string; original_filename: string; file_size: number; status: string; status_detail?: string | null; created_at: string; mime_type?: string | null };
+export type DocumentRecord = { id: string; title: string; original_filename: string; file_size: number; status: string; status_detail?: string | null; created_at: string; mime_type?: string | null; deleted_at?: string | null };\nexport type ForgetStatus = { documentId: string; jobId: string; status: "queued" | "processing" | "retryable_failure" | "permanent_failure" | "completed" | "cancelled" | "needs_user_action"; stage: string | null; createdAt: string; updatedAt: string; storagePurged: boolean };
 export type Conversation = { id: string; title: string | null; workspace_id: string | null; created_at: string; last_activity_at?: string };
 export type Message = { id: string; role: "user" | "assistant"; content: string; status: string; created_at: string; provider?: string | null; model?: string | null; citations?: Citation[] };
 export type Citation = { citation: number; documentId: string; chunkId: string; pageStart: number | null; pageEnd: number | null; headingPath: string | null; documentTitle?: string; originalFilename?: string };
@@ -31,9 +31,12 @@ export const backend = {
   createConversation: (workspaceId: string | null, title?: string) => apiPost<{conversationId:string}>("/v1/conversations", { workspaceId, title }),
   chat: (conversationId: string, message: string, scope: "vault" | "workspace" | "workspace_plus_vault", workspaceId: string | null, key: string) => apiPost<{answer:string;messageId:string;sources:Citation[];provider:string;model:string}>("/v1/chat", { conversationId, message, scope, workspaceId }, key),
   ingest: (documentId: string) => apiPost<{documentId:string;status:string}>("/v1/documents/ingest", { documentId }),
+  forgetDocument: (documentId: string) => apiPost<{documentId:string;jobId:string;status:"queued"}>("/v1/documents/forget", { documentId }),
+  forgetStatus: (documentId: string) => apiPost<ForgetStatus>("/v1/documents/forget-status", { documentId }),
   health: async () => { const r = await fetch(`${api}/health`); if (!r.ok) throw new Error("API unavailable"); return r.json(); }
 };
 export async function listDocuments() { const {client}=await requireClient(); const {data,error}=await client.from("documents").select("id,title,original_filename,file_size,status,status_detail,created_at,mime_type").is("deleted_at",null).order("created_at",{ascending:false}); if(error) throw error; return (data??[]) as DocumentRecord[]; }
+export async function getDocumentById(id:string) { const {client}=await requireClient(); const {data,error}=await client.from("documents").select("id,title,original_filename,file_size,status,status_detail,created_at,mime_type,deleted_at").eq("id",id).maybeSingle(); if(error) throw error; return (data??null) as DocumentRecord|null; }
 export async function listWorkspaces() { const {client}=await requireClient(); const {data,error}=await client.from("workspaces").select("id,name,description,created_at").order("created_at",{ascending:false}); if(error) throw error; return (data??[]) as Workspace[]; }
 export async function listConversations() { const {client}=await requireClient(); const {data,error}=await client.from("conversations").select("id,title,workspace_id,created_at,last_activity_at").order("last_activity_at",{ascending:false,nullsFirst:false}).limit(50); if(error) throw error; return (data??[]) as Conversation[]; }
 export async function getMessages(id:string) {
