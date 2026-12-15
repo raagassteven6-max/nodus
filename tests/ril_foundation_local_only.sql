@@ -179,7 +179,7 @@ insert into public.ril_evidence(
   'a3000000-0000-4000-8000-000000000003');
 
 -- Approving a candidate must never rewrite the origin of its evidence.
-do $
+do $provenancetest$
 begin
   begin
     update public.ril_evidence set origin='user_confirmed'
@@ -189,7 +189,7 @@ begin
     null;
   end;
 end
-$;
+$provenancetest$;
 
 insert into public.ril_evidence(
  id,owner_id,scope_type,workspace_id,target_kind,claim_id,evidence_kind,origin,document_id,chunk_id,excerpt
