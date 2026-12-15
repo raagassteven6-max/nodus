@@ -1,7 +1,7 @@
 -- Local-only RIL foundation integration tests.
 -- Run against a disposable PostgreSQL 16 + pgvector database:
 --   psql -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/ril_foundation_local_only.sql
--- This script builds a scratch Supabase-compatible stub and applies migrations 001–011 plus the provisional RIL SQL.
+-- This script builds a scratch Supabase-compatible stub and applies migrations 001–012 in order.
 -- Never point it at a production database.
 
 \set ON_ERROR_STOP on
@@ -50,7 +50,7 @@ grant all on all tables in schema storage to service_role;
 \ir ../009_ai_api_embedding_batch_write.sql
 \ir ../010_content_addressed_extraction_objects.sql
 \ir ../011_keyword_search_or_fallback.sql
-\ir ../proposed_ril_foundation.sql
+\ir ../012_ril_foundation.sql
 
 -- Stable fixtures: two owners, two Workspaces, and two ready Vault documents.
 insert into auth.users(id,email) values
@@ -364,24 +364,24 @@ begin
     '10000000-0000-4000-8000-000000000001',
     'vault',null,
     jsonb_build_array(jsonb_build_object(
-      'id','e5000000-0000-4000-8000-000000000005',
+      'id','e5100000-0000-4000-8000-000000000015',
       'canonical_name','Extracted Entity','entity_type','person',
       'description',null,'aliases',jsonb_build_array('Test Alias'),'confidence_class','direct'
     )),
     jsonb_build_array(jsonb_build_object(
-      'id','f5000000-0000-4000-8000-000000000005',
-      'subject_entity_id','e5000000-0000-4000-8000-000000000005',
+      'id','f5100000-0000-4000-8000-000000000015',
+      'subject_entity_id','e5100000-0000-4000-8000-000000000015',
       'claim_text','The first hunter founded the guild.','claim_type','historical_fact',
       'temporal_expression',null,'confidence_class','direct'
     )),
     '[]'::jsonb,
     jsonb_build_array(
       jsonb_build_object('id','ab800000-0000-4000-8000-000000000008',
-        'target_kind','entity','entity_id','e5000000-0000-4000-8000-000000000005',
+        'target_kind','entity','entity_id','e5100000-0000-4000-8000-000000000015',
         'evidence_kind','mention','document_id','a1000000-0000-4000-8000-000000000001',
         'chunk_id','c1000000-0000-4000-8000-000000000001','excerpt','The first hunter'),
       jsonb_build_object('id','ab900000-0000-4000-8000-000000000009',
-        'target_kind','claim','claim_id','f5000000-0000-4000-8000-000000000005',
+        'target_kind','claim','claim_id','f5100000-0000-4000-8000-000000000015',
         'evidence_kind','supports','document_id','a1000000-0000-4000-8000-000000000001',
         'chunk_id','c1000000-0000-4000-8000-000000000001',
         'excerpt','The first hunter founded the guild')
@@ -391,10 +391,10 @@ begin
   if v_completed->'candidateCounts' is null then
     raise exception 'atomic extraction completion did not return its result';
   end if;
-  if (select status from public.ril_entities where id='e5000000-0000-4000-8000-000000000005') <> 'proposed' then
+  if (select status from public.ril_entities where id='e5100000-0000-4000-8000-000000000015') <> 'proposed' then
     raise exception 'extracted entity did not remain proposed';
   end if;
-  if (select status from public.ril_claims where id='f5000000-0000-4000-8000-000000000005') <> 'proposed' then
+  if (select status from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') <> 'proposed' then
     raise exception 'extracted claim did not remain proposed';
   end if;
   if (select count(*) from public.ril_evidence where id in (
@@ -548,6 +548,69 @@ begin
 end
 $$;
 
+
+-- Fixed-point regression: a direct source-backed claim reaches records several
+-- typed edges away. Two relationships form a dependency cycle. A surviving
+-- second-document context excerpt is ambiguous support and must remain review-only.
+insert into public.ril_entities(id,owner_id,scope_type,canonical_name,entity_type,status) values
+ ('e8100000-0000-4000-8000-000000000015','10000000-0000-4000-8000-000000000001','vault','Chain A','test','proposed'),
+ ('e8200000-0000-4000-8000-000000000016','10000000-0000-4000-8000-000000000001','vault','Chain B','test','proposed'),
+ ('e8300000-0000-4000-8000-000000000017','10000000-0000-4000-8000-000000000001','vault','Chain C','test','proposed');
+insert into public.ril_claims(id,owner_id,scope_type,subject_entity_id,claim_text,claim_type,status) values
+ ('f8100000-0000-4000-8000-000000000015','10000000-0000-4000-8000-000000000001','vault','e8100000-0000-4000-8000-000000000015','Chain source claim','test','proposed'),
+ ('f8200000-0000-4000-8000-000000000016','10000000-0000-4000-8000-000000000001','vault','e8200000-0000-4000-8000-000000000016','Chain dependent claim','test','proposed'),
+ ('f8300000-0000-4000-8000-000000000017','10000000-0000-4000-8000-000000000001','vault','e8300000-0000-4000-8000-000000000017','Ambiguously supported claim','test','proposed');
+insert into public.ril_relationships(id,owner_id,scope_type,source_entity_id,target_entity_id,relationship_type,status) values
+ ('94000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001','vault','e8300000-0000-4000-8000-000000000017','e8100000-0000-4000-8000-000000000015','cycle_a','proposed'),
+ ('95000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001','vault','e8200000-0000-4000-8000-000000000016','e8300000-0000-4000-8000-000000000017','cycle_b','proposed');
+insert into public.ril_evidence(id,owner_id,scope_type,target_kind,claim_id,evidence_kind,origin,document_id,chunk_id,excerpt) values
+ ('a5100000-0000-4000-8000-000000000015','10000000-0000-4000-8000-000000000001','vault','claim','f8100000-0000-4000-8000-000000000015','supports','document_source','a1000000-0000-4000-8000-000000000001','c1000000-0000-4000-8000-000000000001','The first hunter founded the guild'),
+ ('a5100000-0000-4000-8000-000000000016','10000000-0000-4000-8000-000000000001','vault','claim','f8300000-0000-4000-8000-000000000017','context','document_source','a2000000-0000-4000-8000-000000000002','c2000000-0000-4000-8000-000000000002','Workspace-only source states that the guild expanded into trade');
+
+-- The first invalidation must reach the complete multi-hop closure. Repeating
+-- it with no forgotten-source evidence left must not append duplicate reviews.
+select public.invalidate_ril_document_evidence(
+ 'a1000000-0000-4000-8000-000000000001',
+ '10000000-0000-4000-8000-000000000001', null, 'forget_invalidated'
+);
+do $fixedpoint$
+declare before_count bigint;
+begin
+  if (select status from public.ril_claims where id='f8200000-0000-4000-8000-000000000016') <> 'invalidated'
+     or (select claim_text from public.ril_claims where id='f8200000-0000-4000-8000-000000000016') <> '[requires review]' then
+    raise exception 'multi-hop claim dependency was not redacted';
+  end if;
+  if (select status from public.ril_entities where id='e8200000-0000-4000-8000-000000000016') <> 'invalidated' then
+    raise exception 'multi-hop subject entity was not invalidated';
+  end if;
+  if (select status from public.ril_claims where id='f8300000-0000-4000-8000-000000000017') <> 'needs_review'
+     or (select claim_text from public.ril_claims where id='f8300000-0000-4000-8000-000000000017') <> 'Ambiguously supported claim' then
+    raise exception 'ambiguous surviving context evidence was not retained as needs_review';
+  end if;
+  if (select status from public.ril_entities where id='e8300000-0000-4000-8000-000000000017') <> 'needs_review' then
+    raise exception 'entity with surviving ambiguous support was not retained for review';
+  end if;
+  if (select status from public.ril_relationships where id='94000000-0000-4000-8000-000000000002') <> 'invalidated'
+     or (select status from public.ril_relationships where id='95000000-0000-4000-8000-000000000003') <> 'invalidated' then
+    raise exception 'cyclic relationship dependencies were not invalidated';
+  end if;
+  if exists (select 1 from public.ril_evidence where document_id='a1000000-0000-4000-8000-000000000001') then
+    raise exception 'forgotten document evidence was not fully removed';
+  end if;
+  select count(*) into before_count from public.ril_reviews;
+  perform public.invalidate_ril_document_evidence(
+    'a1000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000001', null, 'forget_invalidated'
+  );
+  if (select count(*) from public.ril_reviews) <> before_count then
+    raise exception 'repeated Forget invalidation appended duplicate review events';
+  end if;
+  if exists (select 1 from public.ril_evidence where id='a5100000-0000-4000-8000-000000000016' and origin <> 'document_source') then
+    raise exception 'surviving evidence provenance changed';
+  end if;
+end
+$fixedpoint$;
+
 -- Exercise the real existing Forget completion RPC with a synthetic valid lease.
 -- No Storage API call is made; storage_purged_at is set only in this disposable DB fixture.
 select public.begin_forget(
@@ -624,5 +687,38 @@ begin
 end
 $$;
 reset role;
+
+
+-- Migration 011 ACL and the five-table RIL contract are checked in the same
+-- isolated database that applies migration 012. No live database is involved.
+do $migration_contract$
+declare
+  v_name text;
+begin
+  foreach v_name in array array['ril_entities','ril_claims','ril_relationships','ril_evidence','ril_reviews'] loop
+    if to_regclass('public.' || v_name) is null then
+      raise exception 'migration 012 missing RIL table %', v_name;
+    end if;
+    if not (select relrowsecurity from pg_class where oid = to_regclass('public.' || v_name)) then
+      raise exception 'RLS is not enabled on %', v_name;
+    end if;
+  end loop;
+  if to_regprocedure('public.search_chunks_keyword(text,text,uuid,integer)') is null then
+    raise exception 'migration 011 keyword RPC signature is missing';
+  end if;
+  if has_function_privilege('anon','public.search_chunks_keyword(text,text,uuid,integer)','EXECUTE')
+     or has_function_privilege('service_role','public.search_chunks_keyword(text,text,uuid,integer)','EXECUTE')
+     or not has_function_privilege('authenticated','public.search_chunks_keyword(text,text,uuid,integer)','EXECUTE') then
+    raise exception 'migration 011 keyword RPC ACL is not authenticated-only';
+  end if;
+  if not has_function_privilege('service_role','public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb)','EXECUTE') then
+    raise exception 'migration 012 persist RPC is not granted to service_role';
+  end if;
+  if has_function_privilege('authenticated','public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb)','EXECUTE')
+     or has_function_privilege('anon','public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb)','EXECUTE') then
+    raise exception 'migration 012 persist RPC is exposed to browser roles';
+  end if;
+end
+$migration_contract$;
 
 \echo 'RIL foundation integration tests passed.'
