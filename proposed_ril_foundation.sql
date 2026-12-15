@@ -266,7 +266,7 @@ create table public.ril_reviews (
                    'forget_invalidated','scope_detached')),
   previous_status text,
   new_status      text,
-  actor_id       uuid references auth.users(id) on delete set null,
+  actor_id       uuid, -- owner-only actor in the single-user review model; no secondary FK mutation
   created_at     timestamptz not null default now(),
   constraint ril_reviews_scope_ck check (
     (scope_type = 'vault' and workspace_id is null) or
