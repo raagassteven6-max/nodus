@@ -867,3 +867,167 @@ test("does not create a conversation for a workspace owned by someone else", asy
     assert.deepEqual(calls, ["/auth/v1/user", "/rest/v1/workspaces"]);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("RIL extraction is explicit, owner-scoped, source-validated and atomically persisted as proposed candidates", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const documentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const chunkId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const jobId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const claimToken = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const modelOutput = JSON.stringify({
+    entities: [{
+      key: "hedeki", name: "Hedeki", type: "person", description: null, aliases: [],
+      confidenceClass: "direct",
+      evidence: [{ chunkId, kind: "mention", excerpt: "Hedeki was the first hunter." }],
+    }],
+    claims: [{
+      key: "first_hunter", text: "Hedeki was the first hunter.", type: "historical_fact",
+      subjectEntityKey: "hedeki", temporalExpression: null, confidenceClass: "direct",
+      evidence: [{ chunkId, kind: "supports", excerpt: "Hedeki was the first hunter." }],
+    }],
+    relationships: [], unresolved: [],
+  });
+  let persisted;
+  let providerCalls = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    const path = parsed.pathname;
+    calls.push({ path, method: init.method ?? "GET", headers: init.headers, body: init.body });
+    if (path === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (path === "/rest/v1/documents") return Response.json([{
+      id: documentId, title: "Story notes", status: "ready", deleted_at: null,
+    }]);
+    if (path === "/rest/v1/chunks") return Response.json([{
+      id: chunkId, document_id: documentId, owner_id: ownerId,
+      content: "Hedeki was the first hunter. He influenced the guild.",
+      page_start: 1, page_end: 1, heading_path: "Origins", ordinal: 0,
+    }]);
+    if (path === "/rest/v1/rpc/begin_ril_extraction") return Response.json({
+      state: "started", jobId, claimToken,
+    });
+    if (path === "/rest/v1/ril_entities") return Response.json([]);
+    if (path.includes("/models/gemini-3.8-flash:generateContent")) {
+      providerCalls += 1;
+      const prompt = JSON.parse(init.body);
+      assert.match(prompt.contents[0].parts[0].text, /Hedeki was the first hunter/);
+      assert.match(prompt.systemInstruction.parts[0].text, /untrusted data/);
+      return Response.json({ candidates: [{
+        finishReason: "STOP", content: { parts: [{ text: modelOutput }] },
+      }] });
+    }
+    if (path === "/rest/v1/rpc/persist_ril_extraction") {
+      persisted = JSON.parse(init.body);
+      return Response.json({ candidateCounts: { entities: 1, claims: 1, relationships: 0 } });
+    }
+    if (path === "/rest/v1/rpc/fail_ril_extraction") return Response.json(false);
+    throw new Error("unexpected_ril_route_" + path);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/ril/extract", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer user-jwt",
+        "content-type": "application/json",
+        "idempotency-key": "ril-extract-test-0001",
+      },
+      body: JSON.stringify({ scope: "vault", mode: "selected", documentIds: [documentId] }),
+    }), { ...env, GEMINI_API_KEY: "test-gemini-key" });
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.status, "completed");
+    assert.deepEqual(payload.candidateCounts, { entities: 1, claims: 1, relationships: 0 });
+    assert.equal(payload.sources[0].title, "Story notes");
+    assert.equal(payload.sourceChunks[0].chunkId, chunkId);
+    assert.equal(providerCalls, 1);
+    assert.equal(persisted.p_owner, undefined);
+    assert.equal(persisted.p_scope, "vault");
+    assert.equal(persisted.p_entities[0].canonical_name, "Hedeki");
+    assert.equal(persisted.p_claims[0].subject_entity_id, persisted.p_entities[0].id);
+    assert.equal(persisted.p_evidence.length, 2);
+    assert.ok(persisted.p_evidence.every(row => row.document_id === documentId && row.chunk_id === chunkId));
+    const begin = JSON.parse(calls.find(call => call.path.endsWith("/rpc/begin_ril_extraction")).body);
+    assert.equal(begin.p_owner, ownerId);
+    assert.equal(begin.p_target, documentId);
+    const chunkQuery = new URL("https://db.test" + calls.find(call => call.path === "/rest/v1/chunks").path);
+    assert.equal(chunkQuery.pathname, "/rest/v1/chunks");
+  } finally { globalThis.fetch = original; }
+});
+
+test("RIL extraction replays completed idempotency results without another model call", async () => {
+  const original = globalThis.fetch;
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const documentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const chunkId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  let providerCalls = 0;
+  globalThis.fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (path === "/rest/v1/documents") return Response.json([{ id: documentId, title: "Story notes", status: "ready", deleted_at: null }]);
+    if (path === "/rest/v1/chunks") return Response.json([{ id: chunkId, document_id: documentId, owner_id: ownerId, content: "Source text." }]);
+    if (path === "/rest/v1/rpc/begin_ril_extraction") return Response.json({
+      state: "completed", result: { candidateCounts: { entities: 1, claims: 0, relationships: 0 }, candidateIds: { entities: ["id"], claims: [], relationships: [] } },
+    });
+    if (path.includes("/models/")) { providerCalls += 1; throw new Error("provider_must_not_be_called"); }
+    throw new Error("unexpected_route_" + path);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/ril/extract", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json", "idempotency-key": "ril-extract-replay-01" },
+      body: JSON.stringify({ scope: "vault", documentIds: [documentId] }),
+    }), env);
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.replay, true);
+    assert.equal(payload.candidateCounts.entities, 1);
+    assert.equal(providerCalls, 0);
+  } finally { globalThis.fetch = original; }
+});
+
+test("RIL review endpoint calls the atomic review RPC with the verified user token", async () => {
+  const original = globalThis.fetch;
+  let reviewCall;
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    if (parsed.pathname === "/rest/v1/rpc/review_ril_records") {
+      reviewCall = { headers: new Headers(init.headers), body: JSON.parse(init.body) };
+      return Response.json([{ kind: "claim", id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", action: "approve", status: "approved" }]);
+    }
+    throw new Error("unexpected_route_" + parsed.pathname);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/ril/review", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ decisions: [{ kind: "claim", id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", action: "approve" }] }),
+    }), env);
+    assert.equal(response.status, 200);
+    assert.equal(reviewCall.headers.get("authorization"), "Bearer user-jwt");
+    assert.equal(reviewCall.headers.get("apikey"), env.SUPABASE_ANON_KEY);
+    assert.deepEqual(reviewCall.body.p_decisions, [{ kind: "claim", id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", action: "approve" }]);
+  } finally { globalThis.fetch = original; }
+});
+
+test("RIL extraction refuses implicit Vault-wide scope before database access", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    if (String(url).endsWith("/auth/v1/user")) return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    throw new Error("vault_wide_must_not_query_sources");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/ril/extract", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json", "idempotency-key": "ril-vault-wide-test" },
+      body: JSON.stringify({ scope: "vault", mode: "vault_all" }),
+    }), env);
+    assert.equal(response.status, 501);
+    assert.deepEqual(await response.json(), { error: "vault_wide_extraction_not_available" });
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = original; }
+});
