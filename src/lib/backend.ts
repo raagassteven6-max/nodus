@@ -22,11 +22,29 @@ export async function requireClient() {
   if (!session) throw new Error("Sign in to continue.");
   return { client: supabase, session };
 }
+export function formatRilErrorMessage(error: unknown): string | null {
+  const value = error && typeof error === "object" ? error as { message?: unknown; code?: unknown; status?: unknown } : null;
+  const message = typeof error === "string" ? error : typeof value?.message === "string" ? value.message : "";
+  const code = typeof value?.code === "string" ? value.code : "";
+  const combined = `${code} ${message} ${String(value?.status ?? "")}`.toLowerCase();
+  if (combined.includes("supabase_http_404") || combined.includes("pgrst202") || combined.includes("pgrst205")) {
+    return "The RIL database setup is not available on the connected backend yet. Its tables or required database functions may be missing or out of sync with the Worker. Do not keep retrying; the migration and deployment compatibility need to be verified first.";
+  }
+  if (combined.includes("ril_source_budget_exceeded_select_fewer_sources")) {
+    return "This selection exceeds the combined extraction budget: at most 30 chunks and 48,000 source characters per request (with up to 5 documents). Try selecting fewer or smaller documents.";
+  }
+  return null;
+}
+function throwRilError(error: unknown): never {
+  const message = formatRilErrorMessage(error);
+  if (message) throw new Error(message);
+  throw error;
+}
 async function apiPost<T>(path: string, body: unknown, idempotencyKey?: string): Promise<T> {
   const { session } = await requireClient();
   const response = await fetch(`${api}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${session.access_token}`, ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}) }, body: JSON.stringify(body) });
   const payload = await response.json().catch(() => ({})) as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error ?? `Request failed (${response.status})`);
+  if (!response.ok) throw new Error((path.startsWith("/v1/ril/") ? formatRilErrorMessage(payload.error) : null) ?? payload.error ?? `Request failed (${response.status})`);
   return payload;
 }
 export const backend = {
@@ -173,18 +191,18 @@ export async function listRilCandidates(scope: RilScope, workspaceId: string | n
     scoped(client.from("ril_claims").select("id,scope_type,workspace_id,subject_entity_id,claim_text,claim_type,temporal_expression,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
     scoped(client.from("ril_relationships").select("id,scope_type,workspace_id,source_entity_id,target_entity_id,relationship_type,description,temporal_expression,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
   ]);
-  if(entityResult.error) throw entityResult.error;
-  if(claimResult.error) throw claimResult.error;
-  if(relationshipResult.error) throw relationshipResult.error;
+  if(entityResult.error) throwRilError(entityResult.error);
+  if(claimResult.error) throwRilError(claimResult.error);
+  if(relationshipResult.error) throwRilError(relationshipResult.error);
   const entities=entityResult.data??[], claims=claimResult.data??[], relationships=relationshipResult.data??[];
   const [entityEvidence,claimEvidence,relationshipEvidence] = await Promise.all([
     entities.length?client.from("ril_evidence").select("id,entity_id,evidence_kind,origin,excerpt,user_assertion,inference_rationale,document_id,chunk_id").eq("target_kind","entity").in("entity_id",entities.map(x=>x.id)):Promise.resolve({data:[],error:null}),
     claims.length?client.from("ril_evidence").select("id,claim_id,evidence_kind,origin,excerpt,user_assertion,inference_rationale,document_id,chunk_id").eq("target_kind","claim").in("claim_id",claims.map(x=>x.id)):Promise.resolve({data:[],error:null}),
     relationships.length?client.from("ril_evidence").select("id,relationship_id,evidence_kind,origin,excerpt,user_assertion,inference_rationale,document_id,chunk_id").eq("target_kind","relationship").in("relationship_id",relationships.map(x=>x.id)):Promise.resolve({data:[],error:null}),
   ]);
-  if(entityEvidence.error) throw entityEvidence.error;
-  if(claimEvidence.error) throw claimEvidence.error;
-  if(relationshipEvidence.error) throw relationshipEvidence.error;
+  if(entityEvidence.error) throwRilError(entityEvidence.error);
+  if(claimEvidence.error) throwRilError(claimEvidence.error);
+  if(relationshipEvidence.error) throwRilError(relationshipEvidence.error);
   type EvidenceRow = {id:string;entity_id?:string;claim_id?:string;relationship_id?:string;evidence_kind:string;origin:string;excerpt:string|null;user_assertion:string|null;inference_rationale:string|null;document_id:string|null;chunk_id:string|null};
   const evidenceRows=[
     ...(entityEvidence.data??[]),...(claimEvidence.data??[]),...(relationshipEvidence.data??[])
@@ -195,13 +213,13 @@ export async function listRilCandidates(scope: RilScope, workspaceId: string | n
     documentIds.length?client.from("documents").select("id,title").in("id",documentIds):Promise.resolve({data:[],error:null}),
     chunkIds.length?client.from("chunks").select("id,page_start,page_end,heading_path").in("id",chunkIds):Promise.resolve({data:[],error:null}),
   ]);
-  if(documents.error) throw documents.error;
-  if(chunks.error) throw chunks.error;
+  if(documents.error) throwRilError(documents.error);
+  if(chunks.error) throwRilError(chunks.error);
   const docMap=new Map((documents.data??[]).map(x=>[x.id,x.title]));
   const chunkMap=new Map((chunks.data??[]).map(x=>[x.id,x]));
   const allIds=[...entities,...claims,...relationships].map(x=>x.id);
   const reviews=allIds.length?await client.from("ril_reviews").select("target_kind,target_id,action,previous_status,new_status,created_at").in("target_id",allIds).order("created_at",{ascending:false}).limit(500):{data:[],error:null};
-  if(reviews.error) throw reviews.error;
+  if(reviews.error) throwRilError(reviews.error);
   const evidenceFor=(kind:string,id:string):RilCandidateEvidence[]=>evidenceRows
     .filter(x=>kind==="entity"?x.entity_id===id:kind==="claim"?x.claim_id===id:x.relationship_id===id)
     .map(x=>({id:x.id,evidence_kind:x.evidence_kind,origin:x.origin,excerpt:x.excerpt,user_assertion:x.user_assertion,
