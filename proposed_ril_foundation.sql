@@ -278,6 +278,23 @@ create table public.ril_reviews (
 create index ril_reviews_target_history_idx
   on public.ril_reviews (owner_id, target_kind, target_id, created_at desc);
 
+-- Review history is immutable even to the backend role. Owner/account deletion
+-- may still cascade through the auth.users FK (nested FK trigger execution).
+create function public.ril_reviews_append_only()
+returns trigger language plpgsql set search_path = '' as $
+begin
+  if tg_op = 'UPDATE' then
+    raise exception 'RIL review history is append-only' using errcode = '55000';
+  end if;
+  if tg_op = 'DELETE' and pg_trigger_depth() <= 1 then
+    raise exception 'RIL review history is append-only' using errcode = '55000';
+  end if;
+  return old;
+end;
+$;
+create trigger ril_reviews_no_mutation before update or delete on public.ril_reviews
+  for each row execute function public.ril_reviews_append_only();
+
 -- Keep provenance immutable. A future correction creates a new evidence/knowledge
 -- record and review event; it does not rewrite where existing evidence came from.
 create function public.ril_evidence_immutable()
@@ -807,6 +824,7 @@ create policy ril_reviews_owner_read on public.ril_reviews for select to authent
 
 -- Every newly-created SECURITY DEFINER function is closed by default.
 revoke all on function public.ril_evidence_immutable() from public, anon, authenticated, service_role;
+revoke all on function public.ril_reviews_append_only() from public, anon, authenticated, service_role;
 revoke all on function public.assert_ril_reference_scope() from public, anon, authenticated, service_role;
 revoke all on function public.assert_ril_evidence_source() from public, anon, authenticated, service_role;
 revoke all on function public.ril_workspace_document_unlink() from public, anon, authenticated, service_role;
