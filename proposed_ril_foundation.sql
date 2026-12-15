@@ -347,7 +347,7 @@ create trigger ril_evidence_source_live before insert on public.ril_evidence
 -- Nullable workspace_id cannot participate in a MATCH SIMPLE composite FK for Vault scope.
 -- These checks close that NULL-key gap for every same-scope reference.
 create function public.assert_ril_reference_scope()
-returns trigger language plpgsql security definer set search_path = '' as $
+returns trigger language plpgsql security definer set search_path = '' as $ril$
 declare v_workspace uuid;
 begin
   if tg_table_name = 'ril_entities' then
@@ -415,7 +415,7 @@ begin
   end if;
   return new;
 end;
-$;
+$ril$;
 create trigger ril_entities_reference_scope before insert or update on public.ril_entities
   for each row execute function public.assert_ril_reference_scope();
 create trigger ril_claims_reference_scope before insert or update on public.ril_claims
