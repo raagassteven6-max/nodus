@@ -33,7 +33,7 @@ export const backend = {
   createConversation: (workspaceId: string | null, title?: string) => apiPost<{conversationId:string}>("/v1/conversations", { workspaceId, title }),
   chat: (conversationId: string, message: string, scope: "vault" | "workspace" | "workspace_plus_vault", workspaceId: string | null, key: string) => apiPost<{answer:string;messageId:string;sources:Citation[];provider:string;model:string}>("/v1/chat", { conversationId, message, scope, workspaceId }, key),
   ingest: (documentId: string) => apiPost<{documentId:string;status:string}>("/v1/documents/ingest", { documentId }),
-  forgetDocument: (documentId: string) => apiPost<{documentId:string;jobId:string;status:"queued"}>("/v1/documents/forget", { documentId }),
+  forgetDocument: (documentId: string) => apiPost<ForgetStatus>("/v1/documents/forget", { documentId }),
   forgetStatus: (documentId: string) => apiPost<ForgetStatus>("/v1/documents/forget-status", { documentId }),
   health: async () => { const r = await fetch(`${api}/health`); if (!r.ok) throw new Error("API unavailable"); return r.json(); }
 };
