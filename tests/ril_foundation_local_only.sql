@@ -244,6 +244,26 @@ end
 $$;
 reset role;
 
+-- Review events cannot be edited or manually deleted, including by privileged app code.
+do $
+begin
+  begin
+    update public.ril_reviews set action='rejected'
+     where target_id='f3000000-0000-4000-8000-000000000003';
+    raise exception 'expected review update to be rejected';
+  exception when sqlstate '55000' then
+    null;
+  end;
+  begin
+    delete from public.ril_reviews
+     where target_id='f3000000-0000-4000-8000-000000000003';
+    raise exception 'expected review deletion to be rejected';
+  exception when sqlstate '55000' then
+    null;
+  end;
+end
+$;
+
 -- Removing one Workspace membership invalidates only that Workspace's evidence;
 -- the Vault document and its chunks remain available.
 delete from public.workspace_documents
