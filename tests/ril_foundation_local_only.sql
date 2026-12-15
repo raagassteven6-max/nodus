@@ -178,6 +178,19 @@ insert into public.ril_evidence(
   'This interpretation is inferred from the source-backed founder claim.',
   'a3000000-0000-4000-8000-000000000003');
 
+-- Approving a candidate must never rewrite the origin of its evidence.
+do $
+begin
+  begin
+    update public.ril_evidence set origin='user_confirmed'
+     where id='a3000000-0000-4000-8000-000000000003';
+    raise exception 'evidence provenance was unexpectedly mutable';
+  exception when sqlstate '55000' then
+    null;
+  end;
+end
+$;
+
 insert into public.ril_evidence(
  id,owner_id,scope_type,workspace_id,target_kind,claim_id,evidence_kind,origin,document_id,chunk_id,excerpt
 ) values
