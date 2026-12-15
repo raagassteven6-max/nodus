@@ -812,3 +812,58 @@ test("Forget status does not reveal jobs belonging to another owner", async () =
     assert.deepEqual(await response.json(), { error: "forget_job_not_found" });
   } finally { globalThis.fetch = original; }
 });
+
+
+test("creates a conversation only inside a workspace owned by the authenticated user", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const workspaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const conversationId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ path: parsed.pathname, query: parsed.searchParams, method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/workspaces") return Response.json([{ id: workspaceId }]);
+    if (parsed.pathname === "/rest/v1/conversations") return Response.json([{ id: conversationId }]);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/conversations", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ workspaceId, title: "Workspace discussion" }),
+    }), env);
+    assert.equal(response.status, 201);
+    assert.deepEqual(await response.json(), { conversationId });
+    const workspaceLookup = calls.find((call) => call.path === "/rest/v1/workspaces");
+    assert.equal(workspaceLookup.query.get("id"), `eq.${workspaceId}`);
+    assert.equal(workspaceLookup.query.get("owner_id"), `eq.${ownerId}`);
+    const insert = calls.find((call) => call.path === "/rest/v1/conversations");
+    assert.deepEqual(insert.body, { owner_id: ownerId, workspace_id: workspaceId, title: "Workspace discussion" });
+  } finally { globalThis.fetch = original; }
+});
+
+test("does not create a conversation for a workspace owned by someone else", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const workspaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    calls.push(parsed.pathname);
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/workspaces") return Response.json([]);
+    throw new Error("conversation_must_not_be_inserted");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/conversations", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ workspaceId, title: "Unauthorized room" }),
+    }), env);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: "workspace_not_found" });
+    assert.deepEqual(calls, ["/auth/v1/user", "/rest/v1/workspaces"]);
+  } finally { globalThis.fetch = original; }
+});
