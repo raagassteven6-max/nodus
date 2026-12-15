@@ -945,7 +945,15 @@ revoke all on function public.assert_ril_evidence_source() from public, anon, au
 revoke all on function public.ril_workspace_document_unlink() from public, anon, authenticated, service_role;
 revoke all on function public.invalidate_ril_document_evidence(uuid,uuid,uuid,text) from public, anon, authenticated, service_role;
 revoke all on function public.review_ril_record(text,uuid,text) from public, anon, authenticated, service_role;
+revoke all on function public.review_ril_records(jsonb) from public, anon, authenticated, service_role;
+revoke all on function public.begin_ril_extraction(uuid,uuid,text,text) from public, anon, authenticated, service_role;
+revoke all on function public.fail_ril_extraction(uuid,uuid,text) from public, anon, authenticated, service_role;
+revoke all on function public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb) from public, anon, authenticated, service_role;
 grant execute on function public.review_ril_record(text,uuid,text) to authenticated;
+grant execute on function public.review_ril_records(jsonb) to authenticated;
+grant execute on function public.begin_ril_extraction(uuid,uuid,text,text) to service_role;
+grant execute on function public.fail_ril_extraction(uuid,uuid,text) to service_role;
+grant execute on function public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb) to service_role;
 -- The invalidation helper is internal to finish_forget() and the Workspace unlink trigger;
 -- do not expose it as a direct service-role RPC.
 
@@ -1042,10 +1050,10 @@ begin
   if p_scope not in ('vault','workspace')
      or (p_scope = 'vault' and p_workspace is not null)
      or (p_scope = 'workspace' and p_workspace is null)
-     or jsonb_typeof(p_entities) <> 'array'
-     or jsonb_typeof(p_claims) <> 'array'
-     or jsonb_typeof(p_relationships) <> 'array'
-     or jsonb_typeof(p_evidence) <> 'array'
+     or p_entities is null or jsonb_typeof(p_entities) is distinct from 'array'
+     or p_claims is null or jsonb_typeof(p_claims) is distinct from 'array'
+     or p_relationships is null or jsonb_typeof(p_relationships) is distinct from 'array'
+     or p_evidence is null or jsonb_typeof(p_evidence) is distinct from 'array'
      or jsonb_array_length(p_entities) > 20
      or jsonb_array_length(p_claims) > 30
      or jsonb_array_length(p_relationships) > 20
