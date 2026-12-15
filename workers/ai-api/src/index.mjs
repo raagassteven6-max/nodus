@@ -982,6 +982,7 @@ async function handleRilExtract(request, env, user) {
     jobId = reservation.jobId;
     claimToken = reservation.claimToken;
 
+    // All batches validate before this request reaches the single transactional persist RPC below.
     let batchExecution;
     try {
       batchExecution=await runRilExtractionBatches({
