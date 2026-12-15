@@ -59,3 +59,16 @@ The screenshot's extraction 404 is therefore consistent with the staging project
 5. Re-test Knowledge Review loading and one short extraction; then test a selection exceeding 30 chunks / 48,000 source characters. No document reprocessing was initiated.
 
 Production was not accessed. Staging was inspected read-only only. No secrets/configuration, database rows, migrations, Worker deployments, Forget jobs, OCR/PDF.js code or Neon databases were changed.
+
+
+### Follow-up PR #34 CI evidence
+
+Branch commit under test: 202882eabfab87f4c02681711a604bd4c8065daf.
+
+- Frontend CI run 49654422506: npm install, npm run typecheck, npm test (3 test files / 14 tests passed), and npm run build all passed. The Vite build retains the existing 500 kB advisory (main JS bundle 504.86 kB). Job log: https://github.com/raagassteven6-max/nodus/actions/runs/49654422506/jobs/152935722338
+- AI API backend run 49654422422: npm test passed (68 tests, 0 failures); staging smoke script syntax passed; Wrangler deploy --dry-run bundle validation passed without deploying. Job log: https://github.com/raagassteven6-max/nodus/actions/runs/49654422422/jobs/152935721319
+- Parser validation run 49654422238: 12 tests passed, 0 failures. Job log: https://github.com/raagassteven6-max/nodus/actions/runs/49654422238/jobs/152935719241
+- Supabase Preview was skipped by workflow policy. No live preview, database mutation, or deployment occurred.
+- The isolated PostgreSQL 16 + pgvector migration validation remains the previously completed PR #32 run 49641504739; this follow-up adds no SQL migration and does not claim a new database-suite execution.
+
+These checks validate the changed code and mocked missing-RPC behavior. They do not make the staging RIL schema available; migrations 012–013 and owner-controlled deployment remain prerequisites.
