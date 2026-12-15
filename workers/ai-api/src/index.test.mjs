@@ -341,8 +341,10 @@ test("marks a user message failed when all private-data providers fail", async (
       return Response.json([]);
     }
     if (parsed.pathname.endsWith("/rest/v1/messages") && init.method === "POST") {
-      return Response.json([{ id: messageId, content: "test question", status: "processing" }]);
+      const body = JSON.parse(init.body);
+      return Response.json([{ id: body.role === "assistant" ? answerId : messageId, ...body }]);
     }
+    if (parsed.pathname.endsWith("/rpc/select_history")) return Response.json([]);
     if (parsed.pathname.endsWith("/rpc/search_chunks_keyword")) return Response.json([]);
     if (parsed.pathname.endsWith("/rest/v1/messages") && init.method === "PATCH") return Response.json([]);
     throw new Error(`unexpected_route_${parsed.pathname}`);
@@ -398,9 +400,10 @@ test("persists retrieved sources separately from sources actually cited", async 
         return Response.json([{ id: userMessageId, status: "completed" }]);
       }
     }
+    if (path.endsWith("/rpc/select_history")) return Response.json([]);
     if (path.endsWith("/rpc/search_chunks_vector")) return Response.json(sources);
     if (path.endsWith("/rpc/search_chunks_keyword")) return Response.json([]);
-    if (path.endsWith("/rpc/record_message_context")) return Response.json(true);
+    if (path.endsWith("/rpc/record_message_context")) return Response.json(0);
     if (path.includes("/models/gemini-embedding-2:embedContent")) {
       return Response.json({ embedding: { values: Array(768).fill(0.1) } });
     }
@@ -430,6 +433,88 @@ test("persists retrieved sources separately from sources actually cited", async 
   } finally { globalThis.fetch = original; }
 });
 
+
+
+test("uses database-selected conversation history and records lineage before model generation", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const conversationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const userMessageId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const answerId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const priorUserId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const priorAssistantId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  let generationBody;
+  let contextBody;
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    const path = parsed.pathname;
+    calls.push({ path, method: init.method ?? "GET", body: init.body, search: parsed.search });
+    if (path.endsWith("/auth/v1/user")) return Response.json({ id: userId });
+    if (path.endsWith("/rest/v1/conversations")) {
+      if (init.method === "PATCH") return Response.json([{ id: conversationId }]);
+      return Response.json([{ id: conversationId, workspace_id: null }]);
+    }
+    if (path.endsWith("/rest/v1/messages")) {
+      if ((init.method ?? "GET") === "GET") {
+        if (parsed.searchParams.get("id") === `in.(${priorUserId},${priorAssistantId})`) {
+          // Deliberately return rows in the opposite order from the helper.
+          return Response.json([
+            { id: priorAssistantId, role: "assistant", content: "prior assistant answer", status: "completed", redacted_at: null },
+            { id: priorUserId, role: "user", content: "prior user question", status: "completed", redacted_at: null },
+          ]);
+        }
+        return Response.json([]);
+      }
+      if (init.method === "POST") {
+        const body = JSON.parse(init.body);
+        return Response.json([{ id: body.role === "assistant" ? answerId : userMessageId, ...body }]);
+      }
+      if (init.method === "PATCH") {
+        if (parsed.searchParams.get("id") === `eq.${answerId}`) return Response.json([{ id: answerId, status: "completed" }]);
+        return Response.json([{ id: userMessageId, status: "completed" }]);
+      }
+    }
+    if (path.endsWith("/rpc/select_history")) return Response.json([
+      { message_id: priorAssistantId, role: "assistant", position: 1 },
+      { message_id: priorUserId, role: "user", position: 0 },
+    ]);
+    if (path.endsWith("/rpc/record_message_context")) {
+      contextBody = JSON.parse(init.body);
+      return Response.json(2);
+    }
+    if (path.endsWith("/rpc/search_chunks_vector")) return Response.json([]);
+    if (path.endsWith("/rpc/search_chunks_keyword")) return Response.json([]);
+    if (path.includes("/models/gemini-embedding-2:embedContent")) {
+      return Response.json({ embedding: { values: Array(768).fill(0.1) } });
+    }
+    if (path.includes("/models/gemini-3.8-flash:generateContent")) {
+      generationBody = JSON.parse(init.body);
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Grounded answer." }] } }] });
+    }
+    throw new Error(`unexpected_route_${path}`);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId, message: "current question", scope: "vault",
+        idempotencyKey: "history-lineage-order-test-001",
+      }),
+    }), { ...env, GEMINI_API_KEY: "test-key" });
+    assert.equal(response.status, 200);
+    assert.deepEqual(contextBody.p_context, [priorUserId, priorAssistantId]);
+    const selectIndex = calls.findIndex((call) => call.path.endsWith("/rpc/select_history"));
+    const recordIndex = calls.findIndex((call) => call.path.endsWith("/rpc/record_message_context"));
+    const generationIndex = calls.findIndex((call) => call.path.includes("/models/gemini-3.8-flash:generateContent"));
+    assert.ok(selectIndex >= 0 && recordIndex > selectIndex && generationIndex > recordIndex);
+    assert.equal(calls.find((call) => call.path.endsWith("/rpc/record_message_context")).body !== undefined, true);
+    const serialized = JSON.stringify(generationBody);
+    assert.ok(serialized.indexOf("prior user question") < serialized.indexOf("prior assistant answer"));
+    assert.ok(serialized.indexOf("prior assistant answer") < serialized.indexOf("current question"));
+  } finally { globalThis.fetch = original; }
+});
 
 test("drains a bounded batch of independent queue jobs per scheduled tick", async () => {
   const original = globalThis.fetch;
