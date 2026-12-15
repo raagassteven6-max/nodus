@@ -252,10 +252,39 @@ begin
 end
 $$;
 
--- Service-role callers cannot bypass the review RPC or invoke lifecycle invalidation directly.
+-- Backend can insert proposed candidates, but cannot set status, edit, delete,
+-- truncate, write audit history, or invoke lifecycle invalidation directly.
 set role service_role;
 do $servicetest$
+declare v_status text;
 begin
+  insert into public.ril_claims(owner_id,scope_type,claim_text,claim_type)
+  values ('10000000-0000-4000-8000-000000000001','vault','service-created candidate','test')
+  returning status into v_status;
+  if v_status <> 'proposed' then
+    raise exception 'backend candidate insert did not default to proposed';
+  end if;
+
+  begin
+    update public.ril_claims set status='approved'
+     where id='f1000000-0000-4000-8000-000000000001';
+    raise exception 'service role unexpectedly changed knowledge status';
+  exception when insufficient_privilege then
+    null;
+  end;
+  begin
+    insert into public.ril_claims(owner_id,scope_type,claim_text,claim_type,status)
+    values ('10000000-0000-4000-8000-000000000001','vault','forced approval','test','approved');
+    raise exception 'service role unexpectedly inserted an approved candidate';
+  exception when insufficient_privilege then
+    null;
+  end;
+  begin
+    delete from public.ril_evidence where id='a3000000-0000-4000-8000-000000000003';
+    raise exception 'service role unexpectedly deleted evidence outside Forget';
+  exception when insufficient_privilege then
+    null;
+  end;
   begin
     insert into public.ril_reviews(owner_id,scope_type,target_kind,target_id,action)
     values ('10000000-0000-4000-8000-000000000001','vault','claim',
