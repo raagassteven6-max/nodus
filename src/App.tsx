@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { Activity, ArrowLeft, ArrowUpRight, Brain, Check, ChevronDown, CircleHelp, FileText, FolderKanban, Home, Layers3, LoaderCircle, LogOut, Menu, MessageSquare, Plus, Search, Send, Settings as SettingsIcon, ShieldCheck, Sparkles, Upload, X } from "lucide-react";
-import { backend, configured, getDocumentById, getMessages, listConversations, listDocuments, listForgetReviews, listWorkspaces, resolveForgetReview, supabase, uploadDocument, type DocumentRecord, type ForgetReview, type ForgetStatus, type Message, type UploadStage } from "./lib/backend";
+import { addWorkspaceDocument, backend, configured, createWorkspace, deleteWorkspace, getDocumentById, getMessages, listConversations, listDocuments, listForgetReviews, listWorkspaceConversations, listWorkspaceDocumentIds, listWorkspaces, removeWorkspaceDocument, resolveForgetReview, supabase, updateWorkspace, uploadDocument, type DocumentRecord, type ForgetReview, type ForgetStatus, type Message, type UploadStage } from "./lib/backend";
 import { MessageMarkdown } from "./components/MessageMarkdown";
 
 const nav=[{to:"/home",label:"Home",icon:Home},{to:"/conversations",label:"Conversations",icon:MessageSquare},{to:"/vault",label:"Vault",icon:Layers3},{to:"/workspaces/default",label:"Workspaces",icon:FolderKanban},{to:"/second-brain",label:"Second Brain",icon:Brain},{to:"/settings",label:"Settings",icon:SettingsIcon}];
@@ -142,7 +142,108 @@ function DocumentPage(){
     </State>
   </>;
 }
-function WorkspacePage(){const {id}=useParams();const data=useData(listWorkspaces);const docs=useData(listDocuments);const nav=useNavigate();const selected=data.data?.find(w=>w.id===id)||data.data?.[0];return <><Heading eyebrow="PROJECT ROOMS" title="Workspaces" sub="Give related sources and conversations a shared context." action={<button className="quiet-btn" onClick={()=>nav("/settings")}>Workspace settings <ArrowUpRight size={14}/></button>}/><State busy={data.busy} error={data.error} onRetry={data.refresh} isEmpty={!data.data?.length} empty="No workspaces yet. Workspace creation is not exposed by the current API contract."><div className="workspace-layout"><div className="workspace-list">{data.data?.map(w=><Link to={`/workspaces/${w.id}`} key={w.id} className={`workspace-choice ${selected?.id===w.id?"selected":""}`}><FolderKanban size={17}/><span>{w.name}</span><ArrowUpRight size={14}/></Link>)}</div>{selected&&<div className="workspace-detail"><div className="eyebrow">WORKSPACE OVERVIEW</div><h2>{selected.name}</h2><p>{selected.description||"A focused space for connected documents and conversations."}</p><div className="detail-row"><span>Documents in Vault</span><b>{docs.data?.length??"—"}</b></div><div className="detail-row"><span>Workspace ID</span><code>{selected.id}</code></div><div className="inline-alert">Workspace-scoped retrieval is supported by the chat API. Workspace document membership controls are not yet present in the verified browser contract.</div></div>}</div></State></>}
+function WorkspacePage(){
+  const {id}=useParams();
+  const data=useData(listWorkspaces);
+  const docs=useData(listDocuments);
+  const nav=useNavigate();
+  const selected=data.data?.find(w=>w.id===id)??null;
+  const membership=useData(()=>selected?listWorkspaceDocumentIds(selected.id):Promise.resolve([]),[selected?.id]);
+  const conversations=useData(()=>selected?listWorkspaceConversations(selected.id):Promise.resolve([]),[selected?.id]);
+  const [creating,setCreating]=useState(false);
+  const [newName,setNewName]=useState("");
+  const [newDescription,setNewDescription]=useState("");
+  const [editName,setEditName]=useState("");
+  const [editDescription,setEditDescription]=useState("");
+  const [addingDocId,setAddingDocId]=useState("");
+  const [saving,setSaving]=useState(false);
+  const [confirmDelete,setConfirmDelete]=useState(false);
+  const [notice,setNotice]=useState("");
+  useEffect(()=>{setEditName(selected?.name??"");setEditDescription(selected?.description??"");setConfirmDelete(false)},[selected?.id,selected?.name,selected?.description]);
+  const linkedIds=membership.data??[];
+  const linkedDocs=(docs.data??[]).filter(d=>linkedIds.includes(d.id));
+  const availableDocs=(docs.data??[]).filter(d=>!linkedIds.includes(d.id));
+  async function create(e:FormEvent){
+    e.preventDefault();if(!newName.trim()||saving)return;
+    setSaving(true);setNotice("");
+    try{const created=await createWorkspace(newName,newDescription);setCreating(false);setNewName("");setNewDescription("");await data.refresh();nav("/workspaces/"+created.id)}
+    catch(e){setNotice(e instanceof Error?e.message:"Could not create workspace.")}
+    finally{setSaving(false)}
+  }
+  async function save(e:FormEvent){
+    e.preventDefault();if(!selected||!editName.trim()||saving)return;
+    setSaving(true);setNotice("");
+    try{await updateWorkspace(selected.id,editName,editDescription);await data.refresh();setNotice("Workspace details saved.")}
+    catch(e){setNotice(e instanceof Error?e.message:"Could not save workspace.")}
+    finally{setSaving(false)}
+  }
+  async function addDocument(){
+    if(!selected||!addingDocId||saving)return;
+    setSaving(true);setNotice("");
+    try{await addWorkspaceDocument(selected.id,addingDocId);setAddingDocId("");await membership.refresh()}
+    catch(e){setNotice(e instanceof Error?e.message:"Could not add this document.")}
+    finally{setSaving(false)}
+  }
+  async function removeDocument(documentId:string){
+    if(!selected||saving)return;
+    setSaving(true);setNotice("");
+    try{await removeWorkspaceDocument(selected.id,documentId);await membership.refresh()}
+    catch(e){setNotice(e instanceof Error?e.message:"Could not remove this document from the workspace.")}
+    finally{setSaving(false)}
+  }
+  async function removeWorkspace(){
+    if(!selected||saving)return;
+    setSaving(true);setNotice("");
+    try{await deleteWorkspace(selected.id);setConfirmDelete(false);await data.refresh();nav("/workspaces/default")}
+    catch(e){setNotice(e instanceof Error?e.message:"Could not delete workspace.")}
+    finally{setSaving(false)}
+  }
+  async function newConversation(){
+    if(!selected||saving)return;
+    setSaving(true);setNotice("");
+    try{const result=await backend.createConversation(selected.id,"New conversation");nav("/conversations/"+result.conversationId)}
+    catch(e){setNotice(e instanceof Error?e.message:"Could not create workspace conversation.")}
+    finally{setSaving(false)}
+  }
+  return <>
+    <Heading eyebrow="PROJECT ROOMS" title="Workspaces" sub="Bring related Vault sources and conversations into focused rooms." action={<button className="primary-btn" onClick={()=>setCreating(v=>!v)}><Plus size={16}/>{creating?"Close":"New workspace"}</button>}/>
+    {notice&&<div className="inline-alert" role="alert">{notice}</div>}
+    {creating&&<form className="detail-panel workspace-create" onSubmit={create}>
+      <div className="section-head"><div><h2>Create a workspace</h2><p>A workspace organizes references and conversations. It does not copy or own your documents.</p></div></div>
+      <label className="workspace-field"><span>Name</span><input value={newName} onChange={e=>setNewName(e.target.value)} maxLength={120} required placeholder="e.g. Story research"/></label>
+      <label className="workspace-field"><span>Description <small>Optional</small></span><textarea value={newDescription} onChange={e=>setNewDescription(e.target.value)} rows={2} maxLength={1000} placeholder="What belongs in this space?"/></label>
+      <div className="workspace-actions"><button type="button" className="quiet-btn" onClick={()=>setCreating(false)}>Cancel</button><button className="primary-btn" disabled={saving||!newName.trim()}>{saving?"Creating…":"Create workspace"}</button></div>
+    </form>}
+    <State busy={data.busy} error={data.error} onRetry={data.refresh} isEmpty={!data.data?.length} empty="No workspaces yet. Create your first project room to group Vault sources and keep its conversations together.">
+      <div className="workspace-layout">
+        <div className="workspace-list">{(data.data??[]).map(w=><Link to={"/workspaces/"+w.id} key={w.id} className={"workspace-choice "+(selected?.id===w.id?"selected":"")}><FolderKanban size={17}/><span>{w.name}</span><ArrowUpRight size={14}/></Link>)}</div>
+        {selected?<div className="workspace-detail">
+          <div className="workspace-overview-head"><div><div className="eyebrow">PROJECT ROOM</div><h2>{selected.name}</h2><p>{selected.description||"A focused space for connected sources and conversations."}</p></div><button className="quiet-btn" onClick={()=>void newConversation()} disabled={saving}><Plus size={15}/> New conversation</button></div>
+          <form className="workspace-edit-form" onSubmit={save}>
+            <div className="eyebrow">WORKSPACE DETAILS</div>
+            <label className="workspace-field"><span>Name</span><input value={editName} onChange={e=>setEditName(e.target.value)} maxLength={120} required/></label>
+            <label className="workspace-field"><span>Description</span><textarea value={editDescription} onChange={e=>setEditDescription(e.target.value)} rows={2} maxLength={1000}/></label>
+            <div className="workspace-actions"><button className="quiet-btn" disabled={saving||!editName.trim()|| (editName===selected.name&&editDescription===(selected.description??""))}>{saving?"Saving…":"Save details"}</button></div>
+          </form>
+          <div className="workspace-section">
+            <div className="section-head"><div><h2>Sources in this workspace</h2><p>These are links to Vault documents, not duplicate files. Removing one here never deletes it from your Vault.</p></div><span>{linkedDocs.length} linked</span></div>
+            <div className="workspace-add-source"><select value={addingDocId} onChange={e=>setAddingDocId(e.target.value)}><option value="">Choose a Vault document…</option>{availableDocs.map(d=><option key={d.id} value={d.id}>{d.title} · {d.status.replaceAll("_"," ")}</option>)}</select><button className="quiet-btn" disabled={!addingDocId||saving} onClick={()=>void addDocument()}>Add source</button></div>
+            {membership.busy?<div className="state">Loading linked sources…</div>:membership.error?<div className="inline-alert">{membership.error} <button className="text-btn" onClick={()=>void membership.refresh()}>Retry</button></div>:linkedDocs.length?<div className="list-panel">{linkedDocs.map(d=><div className="workspace-source-row" key={d.id}><div className="row-icon"><FileText size={16}/></div><Link to={"/vault/"+d.id} className="row-main"><b>{d.title}</b><small>{d.original_filename} · {d.status.replaceAll("_"," ")}</small></Link><button className="text-btn" disabled={saving} onClick={()=>void removeDocument(d.id)}>Remove link</button></div>)}</div>:<div className="empty-state">No sources linked yet. Add documents from your Vault above.</div>}
+          </div>
+          <div className="workspace-section">
+            <div className="section-head"><div><h2>Workspace conversations</h2><p>These threads stay associated with this workspace and use its scope by default.</p></div><span>{conversations.data?.length??0} threads</span></div>
+            <State busy={conversations.busy} error={conversations.error} onRetry={conversations.refresh} isEmpty={!conversations.data?.length} empty="No conversations in this workspace yet. Start one to keep the discussion here.">
+              <div className="list-panel">{(conversations.data??[]).map(c=><Link className="list-row" key={c.id} to={"/conversations/"+c.id}><div className="row-icon"><MessageSquare size={16}/></div><div className="row-main"><b>{c.title||"Untitled conversation"}</b><small>{new Date(c.last_activity_at??c.created_at).toLocaleString()}</small></div><ArrowUpRight size={15}/></Link>)}</div>
+            </State>
+          </div>
+          <div className="workspace-danger">
+            {!confirmDelete?<button className="quiet-btn" onClick={()=>setConfirmDelete(true)}>Delete workspace</button>:<div className="inline-alert" role="alert"><b>Delete “{selected.name}”?</b><p>Its document links will be removed. Vault documents remain untouched. Conversations and their messages are preserved and detached into your global conversation history, labelled with this workspace's former name. This does not run Forget.</p><div className="workspace-actions"><button className="quiet-btn" disabled={saving} onClick={()=>setConfirmDelete(false)}>Cancel</button><button className="primary-btn" disabled={saving} onClick={()=>void removeWorkspace()}>{saving?"Deleting…":"Confirm delete"}</button></div></div>}
+          </div>
+        </div>:<div className="workspace-detail"><div className="empty-state">Choose a workspace from the list, or create a new one.</div></div>}
+      </div>
+    </State>
+  </>;
+}
 function BrainPage(){const [tab,setTab]=useState("overview");return <><Heading eyebrow="PERSONAL CONTEXT" title="Second Brain" sub="A considered layer of knowledge, not another inbox."/><div className="tabs">{["overview","saved","provenance"].map(t=><button className={tab===t?"active":""} onClick={()=>setTab(t)} key={t}>{t}</button>)}</div><div className="brain-panel"><div className="brain-art"><Brain size={28}/><div className="brain-ring ring1"/><div className="brain-ring ring2"/></div><div><div className="eyebrow">CURATED MEMORY</div><h2>{tab==="overview"?"Your knowledge, with its origins intact.":tab==="saved"?"Nothing saved yet.":"Trace every useful idea."}</h2><p>{tab==="overview"?"Second Brain is reserved for durable facts and decisions you choose to keep. Memories should carry their source and remain editable.":tab==="saved"?"The current backend does not expose a verified saved-memory read or write API. This screen stays intentionally empty rather than inventing memory records.":"Provenance views will appear when the memory and source-lineage contracts are available."}</p><span className="availability"><i/> Waiting for the memory service contract</span></div></div><div className="principle-grid"><div><Check size={16}/><b>Origin matters</b><p>Keep the source beside every saved idea.</p></div><div><Check size={16}/><b>You stay in control</b><p>Edit or remove a memory deliberately.</p></div><div><Check size={16}/><b>No silent invention</b><p>Unavailable memory stays visibly unavailable.</p></div></div></>}
 function SettingsPage({user,authBusy}:{user:string|null;authBusy:boolean}){const [email,setEmail]=useState("");const [password,setPassword]=useState("");const [notice,setNotice]=useState("");const [busy,setBusy]=useState(false);const [health,setHealth]=useState("not checked");async function signIn(e:FormEvent){e.preventDefault();if(!supabase)return;setBusy(true);setNotice("");try{const {error}=await supabase.auth.signInWithPassword({email:email.trim(),password});if(error)throw error;setNotice("Signed in.");}catch(error){const message=error instanceof Error?error.message:"Unable to reach Supabase Auth.";setNotice(/failed to fetch|network|fetch/i.test(message)?"Could not reach Supabase Auth from this browser. Check the Auth endpoint and browser CORS/network access, then retry.":message);}finally{setBusy(false);}}async function check(){setHealth("checking");try{const r=await backend.health();setHealth(r.database==="reachable"?"healthy":"unavailable")}catch{setHealth("unavailable")}}return <><Heading eyebrow="PREFERENCES & CONNECTIONS" title="Settings" sub="Your account, privacy boundaries and service connections."/><div className="settings-grid"><section className="settings-card"><div className="settings-card-head"><div><h2>Account</h2><p>Authentication is handled by Supabase Auth.</p></div><div className="setting-icon"><ShieldCheck size={18}/></div></div>{user?<div className="account-state"><div className="profile-avatar large">{user[0].toUpperCase()}</div><div><b>{user}</b><small>Authenticated session</small></div><button className="quiet-btn" onClick={()=>supabase?.auth.signOut()}>Sign out</button></div>:<form className="auth-form" onSubmit={signIn}><label>Email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required autoComplete="email"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required autoComplete="current-password"/></label><button className="primary-btn" disabled={busy||authBusy||!supabase}>{busy?"Signing in…":"Sign in"}</button>{!supabase&&<small>Set the public Supabase URL and anon key in your local environment.</small>}{notice&&<div className="inline-alert">{notice}</div>}</form>}</section><section className="settings-card"><div className="settings-card-head"><div><h2>Service health</h2><p>Read-only check of the Nodus AI/API Worker.</p></div><Activity size={18}/></div><div className="service-row"><span>AI/API Worker</span><b className={health==="healthy"?"good":""}>{health}</b></div><button className="quiet-btn" onClick={check}>Check connection <ArrowUpRight size={14}/></button><small className="muted-note">No secret values are read or displayed in the browser.</small></section><section className="settings-card"><div className="settings-card-head"><div><h2>Privacy & retrieval</h2><p>Current product safeguards.</p></div><ShieldCheck size={18}/></div>{["Private Vault storage","Owner-scoped retrieval","Source citations and lineage","Gemini free-tier processing of private Vault data is owner-approved","Groq disabled until account-level ZDR is verified","Paid OpenRouter blocked for private Vault data"].map(s=><div className="check-row" key={s}><Check size={15}/>{s}</div>)}</section><section className="settings-card"><div className="settings-card-head"><div><h2>Appearance</h2><p>Visual preferences.</p></div><Sparkles size={18}/></div><div className="appearance-choice"><span className="theme-swatch"/><div><b>Midnight</b><small>Dark workspace · blue accent</small></div><span className="selected-pill">Active</span></div><small className="muted-note">Light theme and density controls are not enabled in this first implementation.</small></section></div></>}
 export default App;
