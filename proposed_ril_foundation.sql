@@ -833,8 +833,18 @@ grant select on public.ril_entities, public.ril_claims, public.ril_relationships
                 public.ril_evidence, public.ril_reviews to authenticated;
 revoke all on public.ril_entities, public.ril_claims, public.ril_relationships,
   public.ril_evidence from service_role;
-grant select, insert, update, delete on public.ril_entities, public.ril_claims,
-  public.ril_relationships, public.ril_evidence to service_role;
+grant select on public.ril_entities, public.ril_claims, public.ril_relationships,
+  public.ril_evidence to service_role;
+-- Backend extraction may create proposed records, but cannot set lifecycle status,
+-- edit existing knowledge, delete evidence, or truncate any RIL table.
+grant insert (owner_id,scope_type,workspace_id,canonical_name,entity_type,description,aliases,confidence_class,supersedes_entity_id)
+  on public.ril_entities to service_role;
+grant insert (owner_id,scope_type,workspace_id,subject_entity_id,claim_text,claim_type,temporal_expression,confidence_class,supersedes_claim_id)
+  on public.ril_claims to service_role;
+grant insert (owner_id,scope_type,workspace_id,source_entity_id,target_entity_id,relationship_type,description,temporal_expression,confidence_class,supersedes_relationship_id)
+  on public.ril_relationships to service_role;
+grant insert (owner_id,scope_type,workspace_id,target_kind,entity_id,claim_id,relationship_id,evidence_kind,origin,document_id,chunk_id,excerpt,user_assertion,inference_rationale,derived_from_evidence_id)
+  on public.ril_evidence to service_role;
 revoke all on public.ril_reviews from service_role;
 grant select on public.ril_reviews to service_role;
 
