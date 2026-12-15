@@ -330,6 +330,7 @@ test("marks a user message failed when all private-data providers fail", async (
   const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const conversationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const messageId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const answerId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
   globalThis.fetch = async (url, init = {}) => {
     const parsed = new URL(String(url));
     calls.push({ path: parsed.pathname, method: init.method ?? "GET", body: init.body });
