@@ -43,17 +43,16 @@ function VaultPage(){
     <Heading eyebrow="YOUR SOURCE LIBRARY" title="Vault" sub="A private home for the documents behind your thinking." action={<label className="primary-btn upload-label"><Upload size={16}/>{uploading?(uploadStage==="preparing"?"Preparing…":uploadStage==="indexing"?"Starting indexing…":"Uploading…"):"Add documents"}<input type="file" accept=".pdf,.docx,.txt,.md" disabled={uploading} onChange={e=>{void upload(e.target.files?.[0]);e.currentTarget.value=""}} hidden/></label>}/>
     {msg&&<div className="inline-alert">{msg}</div>}
     {reviewError&&<div className="inline-alert" role="alert">{reviewError}</div>}
-    <State busy={reviews.busy} error={reviews.error} onRetry={reviews.refresh} isEmpty={!reviews.data?.length}>
-      {Boolean(reviews.data?.length)&&<section className="detail-panel">
-        <div className="section-head"><div><h2>Answers needing your review</h2><p>Nodus could not confidently determine whether these answers still contain information from a forgotten source.</p></div><span>{reviews.data?.length??0} open</span></div>
-        <p className="muted-note">Review each answer. “Keep” preserves it and makes it eligible for future Chat context. “Remove” permanently replaces the answer with a removal notice. This decision does not restore the forgotten source.</p>
-        {(reviews.data??[]).map(review=><article className="review-item" key={review.id}>
-          <div className="doc-status"><i className="pending"/>{review.origin==="derived"?"Follow-up answer":"Vault-grounded answer"}</div>
-          <div className="review-answer"><MessageMarkdown content={review.content}/></div>
-          <div className="detail-row"><button className="quiet-btn" disabled={reviewingTask!==null} onClick={()=>void decideReview(review,"keep")}>{reviewingTask===review.id?"Saving…":"Keep answer"}</button><button className="primary-btn" disabled={reviewingTask!==null} onClick={()=>void decideReview(review,"remove")}>{reviewingTask===review.id?"Saving…":"Remove answer"}</button></div>
-        </article>)}
-      </section>}
-    </State>
+    {reviews.error&&<div className="inline-alert" role="alert">{reviews.error} <button className="text-btn" onClick={()=>void reviews.refresh()}>Retry</button></div>}
+    {Boolean(reviews.data?.length)&&<section className="detail-panel">
+      <div className="section-head"><div><h2>Answers needing your review</h2><p>Nodus could not confidently determine whether these answers still contain information from a forgotten source.</p></div><span>{reviews.data?.length??0} open</span></div>
+      <p className="muted-note">Review each answer. “Keep” preserves it and makes it eligible for future Chat context. “Remove” permanently replaces the answer with a removal notice. This decision does not restore the forgotten source.</p>
+      {(reviews.data??[]).map(review=><article className="detail-panel" key={review.id}>
+        <div className="doc-status"><i className="pending"/>{review.origin==="derived"?"Follow-up answer":"Vault-grounded answer"}</div>
+        <div><MessageMarkdown content={review.content}/></div>
+        <div className="detail-row"><button className="quiet-btn" disabled={reviewingTask!==null} onClick={()=>void decideReview(review,"keep")}>{reviewingTask===review.id?"Saving…":"Keep answer"}</button><button className="primary-btn" disabled={reviewingTask!==null} onClick={()=>void decideReview(review,"remove")}>{reviewingTask===review.id?"Saving…":"Remove answer"}</button></div>
+      </article>)}
+    </section>}
     <div className="vault-toolbar"><div className="vault-search"><Search size={16}/><input id="global-search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search your documents"/></div><span>PDF · DOCX · TXT · MD <i/> 25 MiB max</span></div>
     <State busy={data.busy} error={data.error} onRetry={data.refresh} isEmpty={!data.data?.length} empty="Your Vault is empty. Add a PDF, DOCX, TXT or Markdown file to give Nodus something to think with."><div className="document-grid">{(data.data??[]).filter(d=>`${d.title} ${d.original_filename}`.toLowerCase().includes(query.toLowerCase())).map(d=><DocumentCard key={d.id} doc={d} onClick={()=>nav(`/vault/${d.id}`)}/>)}</div></State>
     <div className="privacy-strip"><ShieldCheck size={17}/><span>Private storage · Owner-scoped search · Forget removes a source and handles its derived answers</span></div>
@@ -91,7 +90,7 @@ function DocumentPage(){
   useEffect(()=>{
     if(!documentId||!data.data?.deleted_at||forgetStatus?.status==="completed"||forgetStatus?.status==="permanent_failure"||forgetStatus?.status==="cancelled")return;
     let stopped=false;
-    let timer:ReturnType<typeof setTimeout>;
+    let timer:ReturnType<typeof setTimeout>|undefined;
     const poll=async()=>{
       try{
         const status=await backend.forgetStatus(documentId);
@@ -104,7 +103,7 @@ function DocumentPage(){
       if(!stopped)timer=setTimeout(poll,3000);
     };
     void poll();
-    return()=>{stopped=true;clearTimeout(timer)};
+    return()=>{stopped=true;if(timer)clearTimeout(timer)};
   },[documentId,data.data?.deleted_at,forgetStatus?.status]);
   const tombstoned=Boolean(data.data?.deleted_at);
   return <>
