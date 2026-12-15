@@ -730,6 +730,11 @@ test("Forget starts only through the authenticated owner's begin_forget RPC", as
     calls.push({ url: String(url), method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : null });
     if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
     if (parsed.pathname === "/rest/v1/rpc/begin_forget") return Response.json(jobId);
+    if (parsed.pathname === "/rest/v1/processing_jobs") return Response.json([{
+      id: jobId, status: "processing", stage: "evaluating",
+      created_at: "2026-12-15T00:00:00Z", updated_at: "2026-12-15T00:01:00Z",
+      storage_purged_at: null,
+    }]);
     throw new Error("unexpected_mock_route");
   };
   try {
@@ -739,9 +744,17 @@ test("Forget starts only through the authenticated owner's begin_forget RPC", as
       body: JSON.stringify({ documentId, ownerId: "attacker-controlled" }),
     }), env);
     assert.equal(response.status, 202);
-    assert.deepEqual(await response.json(), { documentId, jobId, status: "queued" });
+    const payload = await response.json();
+    assert.equal(payload.documentId, documentId);
+    assert.equal(payload.jobId, jobId);
+    assert.equal(payload.status, "processing");
+    assert.equal(payload.stage, "evaluating");
     const call = calls.find((entry) => entry.url.includes("/rpc/begin_forget"));
     assert.deepEqual(call.body, { p_document_id: documentId, p_owner: ownerId });
+    const jobQuery = new URL(calls.find((entry) => entry.url.includes("/processing_jobs")).url).searchParams;
+    assert.equal(jobQuery.get("id"), `eq.${jobId}`);
+    assert.equal(jobQuery.get("owner_id"), `eq.${ownerId}`);
+    assert.equal(jobQuery.get("job_type"), "eq.forget");
   } finally { globalThis.fetch = original; }
 });
 
