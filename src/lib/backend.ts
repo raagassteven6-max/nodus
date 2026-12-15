@@ -185,9 +185,10 @@ export async function listRilCandidates(scope: RilScope, workspaceId: string | n
   if(entityEvidence.error) throw entityEvidence.error;
   if(claimEvidence.error) throw claimEvidence.error;
   if(relationshipEvidence.error) throw relationshipEvidence.error;
+  type EvidenceRow = {id:string;entity_id?:string;claim_id?:string;relationship_id?:string;evidence_kind:string;origin:string;excerpt:string|null;user_assertion:string|null;inference_rationale:string|null;document_id:string|null;chunk_id:string|null};
   const evidenceRows=[
     ...(entityEvidence.data??[]),...(claimEvidence.data??[]),...(relationshipEvidence.data??[])
-  ];
+  ] as EvidenceRow[];
   const documentIds=[...new Set(evidenceRows.map(x=>x.document_id).filter((x):x is string=>Boolean(x)))];
   const chunkIds=[...new Set(evidenceRows.map(x=>x.chunk_id).filter((x):x is string=>Boolean(x)))];
   const [documents,chunks] = await Promise.all([
@@ -201,7 +202,6 @@ export async function listRilCandidates(scope: RilScope, workspaceId: string | n
   const allIds=[...entities,...claims,...relationships].map(x=>x.id);
   const reviews=allIds.length?await client.from("ril_reviews").select("target_kind,target_id,action,previous_status,new_status,created_at").in("target_id",allIds).order("created_at",{ascending:false}).limit(500):{data:[],error:null};
   if(reviews.error) throw reviews.error;
-  const entityMap=new Map(entities.map(x=>[x.id,x]));
   const evidenceFor=(kind:string,id:string):RilCandidateEvidence[]=>evidenceRows
     .filter(x=>kind==="entity"?x.entity_id===id:kind==="claim"?x.claim_id===id:x.relationship_id===id)
     .map(x=>({id:x.id,evidence_kind:x.evidence_kind,origin:x.origin,excerpt:x.excerpt,user_assertion:x.user_assertion,
@@ -214,7 +214,7 @@ export async function listRilCandidates(scope: RilScope, workspaceId: string | n
     .map(x=>({action:x.action,previous_status:x.previous_status,new_status:x.new_status,created_at:x.created_at})));
   const possibleMatches=(candidateName:string)=>entities.filter(x=>x.status==="approved"&&
     (x.canonical_name.normalize("NFKC").toLowerCase()===candidateName.normalize("NFKC").toLowerCase()||
-     (x.aliases??[]).some(a=>a.normalize("NFKC").toLowerCase()===candidateName.normalize("NFKC").toLowerCase())))
+     (x.aliases??[]).some((a:string)=>a.normalize("NFKC").toLowerCase()===candidateName.normalize("NFKC").toLowerCase())))
     .map(x=>({id:x.id,canonical_name:x.canonical_name}));
   return [
     ...entities.map(x=>({ ...x,kind:"entity" as const,evidence:evidenceFor("entity",x.id),reviews:historyFor("entity",x.id),possibleMatches:possibleMatches(x.canonical_name)})),
