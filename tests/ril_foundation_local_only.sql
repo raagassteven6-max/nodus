@@ -297,6 +297,12 @@ begin
   if (select count(*) from public.ril_reviews where target_id='f1000000-0000-4000-8000-000000000001') <> 1 then
     raise exception 'review event was not recorded';
   end if;
+  if (select confidence_class from public.ril_claims where id='f1000000-0000-4000-8000-000000000001') <> 'unresolved' then
+    raise exception 'approval must not upgrade epistemic confidence';
+  end if;
+  if (select origin from public.ril_evidence where id='a3000000-0000-4000-8000-000000000003') <> 'document_source' then
+    raise exception 'approval must not rewrite evidence origin';
+  end if;
   begin
     perform public.review_ril_record('entity','e3000000-0000-4000-8000-000000000003','approve');
     raise exception 'entity without evidence was unexpectedly approved';
