@@ -1,0 +1,69 @@
+name: RIL SQL integration tests
+
+on:
+  pull_request:
+    paths:
+      - "001_core_schema.sql"
+      - "002_message_context.sql"
+      - "003_forget_worker_leases.sql"
+      - "004_foreign_key_indexes.sql"
+      - "005_worker_batch_continuation.sql"
+      - "006_restore_intended_column_level_api_grants.sql"
+      - "007_owner_scoped_vector_retrieval.sql"
+      - "008_ai_api_job_fenced_writes.sql"
+      - "009_ai_api_embedding_batch_write.sql"
+      - "010_content_addressed_extraction_objects.sql"
+      - "011_keyword_search_or_fallback.sql"
+      - "proposed_ril_foundation.sql"
+      - "tests/ril_foundation_local_only.sql"
+      - ".github/workflows/ril-sql-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "001_core_schema.sql"
+      - "002_message_context.sql"
+      - "003_forget_worker_leases.sql"
+      - "004_foreign_key_indexes.sql"
+      - "005_worker_batch_continuation.sql"
+      - "006_restore_intended_column_level_api_grants.sql"
+      - "007_owner_scoped_vector_retrieval.sql"
+      - "008_ai_api_job_fenced_writes.sql"
+      - "009_ai_api_embedding_batch_write.sql"
+      - "010_content_addressed_extraction_objects.sql"
+      - "011_keyword_search_or_fallback.sql"
+      - "proposed_ril_foundation.sql"
+      - "tests/ril_foundation_local_only.sql"
+      - ".github/workflows/ril-sql-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ril-postgres-integration:
+    name: PostgreSQL 16 + pgvector migration and lifecycle tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: nodus_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d nodus_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+      - name: Apply all proposed migrations and run RIL lifecycle tests
+        env:
+          PGPASSWORD: postgres
+          DATABASE_URL: postgresql://postgres@localhost:5432/nodus_test
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/ril_foundation_local_only.sql
