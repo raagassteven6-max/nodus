@@ -27,3 +27,10 @@ Required owner-controlled release sequence after review:
 5. Re-test one short document and one document exceeding 30 chunks / 48,000 characters, then Knowledge Review load, approval, refresh and history.
 
 No database was queried or changed, no migration was applied, no Worker was deployed, no secrets/configuration were changed, no document was reprocessed, and no PDF.js/OCR or Forget job was touched.
+
+
+## Verification update — PR #33
+
+Frontend GitHub Actions run **49649021965** completed successfully: `npm install --no-audit --no-fund`, `npm run typecheck`, `npm test` (3 test files, 13 tests passed), and `npm run build`. The production build succeeded; Vite emitted its existing advisory that the main JS chunk is slightly above 500 kB. Job log: https://github.com/raagassteven6-max/nodus/actions/runs/49649021965/jobs/152916358505
+
+The multi-batch coordinator regressions remain covered by the merged PR #32 AI API validation run **49641504656** (67 tests passed) and the isolated PostgreSQL 16 + pgvector migration/lease suite **49641504739** (migrations 001–013 and lease-fencing assertions passed). These are inherited verified results, not new runs caused by PR #33. PR #33 changes no Worker or SQL code.
