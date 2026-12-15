@@ -717,3 +717,98 @@ test("rejects invalid Vault file contents before creating a document or writing 
     assert.equal(calls.length, 1);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("Forget starts only through the authenticated owner's begin_forget RPC", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const documentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const jobId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ url: String(url), method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/rpc/begin_forget") return Response.json(jobId);
+    if (parsed.pathname === "/rest/v1/processing_jobs") return Response.json([{
+      id: jobId, status: "processing", stage: "evaluating",
+      created_at: "2026-12-15T00:00:00Z", updated_at: "2026-12-15T00:01:00Z",
+      storage_purged_at: null,
+    }]);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/documents/forget", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ documentId, ownerId: "attacker-controlled" }),
+    }), env);
+    assert.equal(response.status, 202);
+    const payload = await response.json();
+    assert.equal(payload.documentId, documentId);
+    assert.equal(payload.jobId, jobId);
+    assert.equal(payload.status, "processing");
+    assert.equal(payload.stage, "evaluating");
+    const call = calls.find((entry) => entry.url.includes("/rpc/begin_forget"));
+    assert.deepEqual(call.body, { p_document_id: documentId, p_owner: ownerId });
+    const jobQuery = new URL(calls.find((entry) => entry.url.includes("/processing_jobs")).url).searchParams;
+    assert.equal(jobQuery.get("id"), `eq.${jobId}`);
+    assert.equal(jobQuery.get("owner_id"), `eq.${ownerId}`);
+    assert.equal(jobQuery.get("job_type"), "eq.forget");
+  } finally { globalThis.fetch = original; }
+});
+
+test("Forget status is filtered by authenticated owner, target document and job type", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const documentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const jobId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ url: String(url), method: init.method ?? "GET" });
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/processing_jobs") return Response.json([{
+      id: jobId, status: "processing", stage: "deleting_storage",
+      created_at: "2026-12-15T00:00:00Z", updated_at: "2026-12-15T00:01:00Z",
+      storage_purged_at: null,
+    }]);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/documents/forget-status", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ documentId }),
+    }), env);
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.jobId, jobId);
+    assert.equal(payload.status, "processing");
+    assert.equal(payload.storagePurged, false);
+    const query = new URL(calls.find((entry) => entry.url.includes("/processing_jobs")).url).searchParams;
+    assert.equal(query.get("owner_id"), `eq.${ownerId}`);
+    assert.equal(query.get("target_id"), `eq.${documentId}`);
+    assert.equal(query.get("job_type"), "eq.forget");
+  } finally { globalThis.fetch = original; }
+});
+
+test("Forget status does not reveal jobs belonging to another owner", async () => {
+  const original = globalThis.fetch;
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/processing_jobs") return Response.json([]);
+    throw new Error("unexpected_mock_route");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/documents/forget-status", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ documentId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }),
+    }), env);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: "forget_job_not_found" });
+  } finally { globalThis.fetch = original; }
+});
