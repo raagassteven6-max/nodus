@@ -55,11 +55,14 @@ create table public.ril_entities (
     (scope_type = 'workspace' and workspace_id is not null)
   ),
   constraint ril_entities_id_scope_uq unique (id, owner_id, scope_type, workspace_id),
+  constraint ril_entities_id_scope3_uq unique (id, owner_id, scope_type),
   constraint ril_entities_workspace_fk foreign key (workspace_id, owner_id)
     references public.workspaces(id, owner_id) on delete cascade,
   constraint ril_entities_supersedes_fk foreign key (supersedes_entity_id, owner_id, scope_type, workspace_id)
     references public.ril_entities(id, owner_id, scope_type, workspace_id)
-    on delete set null (supersedes_entity_id)
+    on delete set null (supersedes_entity_id),
+  constraint ril_entities_supersedes_scope_fk foreign key (supersedes_entity_id, owner_id, scope_type)
+    references public.ril_entities(id, owner_id, scope_type) on delete set null (supersedes_entity_id)
 );
 
 create index ril_entities_owner_scope_status_idx
@@ -91,14 +94,19 @@ create table public.ril_claims (
     (scope_type = 'workspace' and workspace_id is not null)
   ),
   constraint ril_claims_id_scope_uq unique (id, owner_id, scope_type, workspace_id),
+  constraint ril_claims_id_scope3_uq unique (id, owner_id, scope_type),
   constraint ril_claims_workspace_fk foreign key (workspace_id, owner_id)
     references public.workspaces(id, owner_id) on delete cascade,
   constraint ril_claims_subject_fk foreign key (subject_entity_id, owner_id, scope_type, workspace_id)
     references public.ril_entities(id, owner_id, scope_type, workspace_id)
     on delete set null (subject_entity_id),
+  constraint ril_claims_subject_scope_fk foreign key (subject_entity_id, owner_id, scope_type)
+    references public.ril_entities(id, owner_id, scope_type) on delete set null (subject_entity_id),
   constraint ril_claims_supersedes_fk foreign key (supersedes_claim_id, owner_id, scope_type, workspace_id)
     references public.ril_claims(id, owner_id, scope_type, workspace_id)
-    on delete set null (supersedes_claim_id)
+    on delete set null (supersedes_claim_id),
+  constraint ril_claims_supersedes_scope_fk foreign key (supersedes_claim_id, owner_id, scope_type)
+    references public.ril_claims(id, owner_id, scope_type) on delete set null (supersedes_claim_id)
 );
 
 create index ril_claims_owner_scope_status_idx
@@ -131,15 +139,22 @@ create table public.ril_relationships (
   ),
   constraint ril_relationships_not_self_ck check (source_entity_id <> target_entity_id),
   constraint ril_relationships_id_scope_uq unique (id, owner_id, scope_type, workspace_id),
+  constraint ril_relationships_id_scope3_uq unique (id, owner_id, scope_type),
   constraint ril_relationships_workspace_fk foreign key (workspace_id, owner_id)
     references public.workspaces(id, owner_id) on delete cascade,
   constraint ril_relationships_source_fk foreign key (source_entity_id, owner_id, scope_type, workspace_id)
     references public.ril_entities(id, owner_id, scope_type, workspace_id) on delete cascade,
+  constraint ril_relationships_source_scope_fk foreign key (source_entity_id, owner_id, scope_type)
+    references public.ril_entities(id, owner_id, scope_type) on delete cascade,
   constraint ril_relationships_target_fk foreign key (target_entity_id, owner_id, scope_type, workspace_id)
     references public.ril_entities(id, owner_id, scope_type, workspace_id) on delete cascade,
+  constraint ril_relationships_target_scope_fk foreign key (target_entity_id, owner_id, scope_type)
+    references public.ril_entities(id, owner_id, scope_type) on delete cascade,
   constraint ril_relationships_supersedes_fk foreign key (supersedes_relationship_id, owner_id, scope_type, workspace_id)
     references public.ril_relationships(id, owner_id, scope_type, workspace_id)
-    on delete set null (supersedes_relationship_id)
+    on delete set null (supersedes_relationship_id),
+  constraint ril_relationships_supersedes_scope_fk foreign key (supersedes_relationship_id, owner_id, scope_type)
+    references public.ril_relationships(id, owner_id, scope_type) on delete set null (supersedes_relationship_id)
 );
 
 create index ril_relationships_owner_scope_status_idx
@@ -195,14 +210,21 @@ create table public.ril_evidence (
       and inference_rationale is not null and derived_from_evidence_id is not null)
   ),
   constraint ril_evidence_id_scope_uq unique (id, owner_id, scope_type, workspace_id),
+  constraint ril_evidence_id_scope3_uq unique (id, owner_id, scope_type),
   constraint ril_evidence_workspace_fk foreign key (workspace_id, owner_id)
     references public.workspaces(id, owner_id) on delete cascade,
   constraint ril_evidence_entity_fk foreign key (entity_id, owner_id, scope_type, workspace_id)
     references public.ril_entities(id, owner_id, scope_type, workspace_id) on delete cascade,
+  constraint ril_evidence_entity_scope_fk foreign key (entity_id, owner_id, scope_type)
+    references public.ril_entities(id, owner_id, scope_type) on delete cascade,
   constraint ril_evidence_claim_fk foreign key (claim_id, owner_id, scope_type, workspace_id)
     references public.ril_claims(id, owner_id, scope_type, workspace_id) on delete cascade,
+  constraint ril_evidence_claim_scope_fk foreign key (claim_id, owner_id, scope_type)
+    references public.ril_claims(id, owner_id, scope_type) on delete cascade,
   constraint ril_evidence_relationship_fk foreign key (relationship_id, owner_id, scope_type, workspace_id)
     references public.ril_relationships(id, owner_id, scope_type, workspace_id) on delete cascade,
+  constraint ril_evidence_relationship_scope_fk foreign key (relationship_id, owner_id, scope_type)
+    references public.ril_relationships(id, owner_id, scope_type) on delete cascade,
   constraint ril_evidence_document_fk foreign key (document_id, owner_id)
     references public.documents(id, owner_id) on delete cascade,
   constraint ril_evidence_chunk_fk foreign key (chunk_id, document_id, owner_id)
@@ -211,6 +233,8 @@ create table public.ril_evidence (
     references public.workspace_documents(workspace_id, document_id, owner_id) on delete cascade,
   constraint ril_evidence_derived_fk foreign key (derived_from_evidence_id, owner_id, scope_type, workspace_id)
     references public.ril_evidence(id, owner_id, scope_type, workspace_id) on delete cascade,
+  constraint ril_evidence_derived_scope_fk foreign key (derived_from_evidence_id, owner_id, scope_type)
+    references public.ril_evidence(id, owner_id, scope_type) on delete cascade,
   constraint ril_evidence_not_self_derived_ck check (derived_from_evidence_id is null or derived_from_evidence_id <> id)
 );
 
@@ -277,6 +301,17 @@ declare
   d public.documents;
   c public.chunks;
 begin
+  if new.origin = 'model_inference' then
+    if not exists (
+      select 1 from public.ril_evidence parent
+       where parent.id = new.derived_from_evidence_id
+         and parent.owner_id = new.owner_id
+         and parent.scope_type = new.scope_type
+         and parent.workspace_id is not distinct from new.workspace_id
+    ) then
+      raise exception 'model-inference evidence must derive from evidence in the exact same scope' using errcode = '42501';
+    end if;
+  end if;
   if new.origin <> 'document_source' then return new; end if;
 
   select * into d from public.documents
@@ -305,6 +340,87 @@ end;
 $$;
 create trigger ril_evidence_source_live before insert on public.ril_evidence
   for each row execute function public.assert_ril_evidence_source();
+
+-- Nullable workspace_id cannot participate in a MATCH SIMPLE composite FK for Vault scope.
+-- These checks close that NULL-key gap for every same-scope reference.
+create function public.assert_ril_reference_scope()
+returns trigger language plpgsql security definer set search_path = '' as $
+declare v_workspace uuid;
+begin
+  if tg_table_name = 'ril_entities' then
+    if new.supersedes_entity_id is not null then
+      select workspace_id into v_workspace from public.ril_entities
+       where id = new.supersedes_entity_id and owner_id = new.owner_id and scope_type = new.scope_type;
+      if not found or v_workspace is distinct from new.workspace_id then
+        raise exception 'superseded entity must belong to the exact same owner and scope' using errcode = '42501';
+      end if;
+    end if;
+  elsif tg_table_name = 'ril_claims' then
+    if new.subject_entity_id is not null then
+      select workspace_id into v_workspace from public.ril_entities
+       where id = new.subject_entity_id and owner_id = new.owner_id and scope_type = new.scope_type;
+      if not found or v_workspace is distinct from new.workspace_id then
+        raise exception 'claim subject must belong to the exact same owner and scope' using errcode = '42501';
+      end if;
+    end if;
+    if new.supersedes_claim_id is not null then
+      select workspace_id into v_workspace from public.ril_claims
+       where id = new.supersedes_claim_id and owner_id = new.owner_id and scope_type = new.scope_type;
+      if not found or v_workspace is distinct from new.workspace_id then
+        raise exception 'superseded claim must belong to the exact same owner and scope' using errcode = '42501';
+      end if;
+    end if;
+  elsif tg_table_name = 'ril_relationships' then
+    select workspace_id into v_workspace from public.ril_entities
+     where id = new.source_entity_id and owner_id = new.owner_id and scope_type = new.scope_type;
+    if not found or v_workspace is distinct from new.workspace_id then
+      raise exception 'relationship source entity must belong to the exact same owner and scope' using errcode = '42501';
+    end if;
+    select workspace_id into v_workspace from public.ril_entities
+     where id = new.target_entity_id and owner_id = new.owner_id and scope_type = new.scope_type;
+    if not found or v_workspace is distinct from new.workspace_id then
+      raise exception 'relationship target entity must belong to the exact same owner and scope' using errcode = '42501';
+    end if;
+    if new.supersedes_relationship_id is not null then
+      select workspace_id into v_workspace from public.ril_relationships
+       where id = new.supersedes_relationship_id and owner_id = new.owner_id and scope_type = new.scope_type;
+      if not found or v_workspace is distinct from new.workspace_id then
+        raise exception 'superseded relationship must belong to the exact same owner and scope' using errcode = '42501';
+      end if;
+    end if;
+  elsif tg_table_name = 'ril_evidence' then
+    if new.target_kind = 'entity' then
+      select workspace_id into v_workspace from public.ril_entities
+       where id = new.entity_id and owner_id = new.owner_id and scope_type = new.scope_type;
+    elsif new.target_kind = 'claim' then
+      select workspace_id into v_workspace from public.ril_claims
+       where id = new.claim_id and owner_id = new.owner_id and scope_type = new.scope_type;
+    else
+      select workspace_id into v_workspace from public.ril_relationships
+       where id = new.relationship_id and owner_id = new.owner_id and scope_type = new.scope_type;
+    end if;
+    if not found or v_workspace is distinct from new.workspace_id then
+      raise exception 'RIL evidence target must belong to the exact same owner and scope' using errcode = '42501';
+    end if;
+    if new.derived_from_evidence_id is not null then
+      select workspace_id into v_workspace from public.ril_evidence
+       where id = new.derived_from_evidence_id and owner_id = new.owner_id and scope_type = new.scope_type;
+      if not found or v_workspace is distinct from new.workspace_id then
+        raise exception 'derived evidence must belong to the exact same owner and scope' using errcode = '42501';
+      end if;
+    end if;
+  end if;
+  return new;
+end;
+$;
+create trigger ril_entities_reference_scope before insert or update on public.ril_entities
+  for each row execute function public.assert_ril_reference_scope();
+create trigger ril_claims_reference_scope before insert or update on public.ril_claims
+  for each row execute function public.assert_ril_reference_scope();
+create trigger ril_relationships_reference_scope before insert or update on public.ril_relationships
+  for each row execute function public.assert_ril_reference_scope();
+create trigger ril_evidence_reference_scope before insert or update on public.ril_evidence
+  for each row execute function public.assert_ril_reference_scope();
 
 -- ---------------------------------------------------------------------
 -- Review operation: browser can append an owner-checked decision, but
@@ -418,6 +534,8 @@ declare
   v_entity_ids uuid[] := '{}'::uuid[];
   v_claim_ids uuid[] := '{}'::uuid[];
   v_relationship_ids uuid[] := '{}'::uuid[];
+  v_claim_direct_ids uuid[] := '{}'::uuid[];
+  v_relationship_direct_ids uuid[] := '{}'::uuid[];
   v_row record;
   v_has_evidence boolean;
   v_new_status text;
@@ -444,7 +562,7 @@ begin
     coalesce(array_agg(distinct e.entity_id) filter (where e.entity_id is not null), '{}'::uuid[]),
     coalesce(array_agg(distinct e.claim_id) filter (where e.claim_id is not null), '{}'::uuid[]),
     coalesce(array_agg(distinct e.relationship_id) filter (where e.relationship_id is not null), '{}'::uuid[])
-    into v_entity_ids, v_claim_ids, v_relationship_ids
+    into v_entity_ids, v_claim_direct_ids, v_relationship_direct_ids
     from public.ril_evidence e join tainted t on t.id = e.id;
 
   if cardinality(v_entity_ids) = 0 and cardinality(v_claim_ids) = 0
@@ -473,18 +591,14 @@ begin
     into v_claim_ids
     from public.ril_claims c
    where c.owner_id = p_owner and c.subject_entity_id = any(v_entity_ids);
-  -- Keep directly affected claim IDs as well as dependent claim IDs.
-  -- (The previous array is included by unioning it with the dependency set.)
-  v_claim_ids := v_claim_ids || coalesce((
-    select array_agg(distinct e.claim_id) from public.ril_evidence e
-     where false
-  ), '{}'::uuid[]);
+  v_claim_ids := v_claim_ids || v_claim_direct_ids;
 
   select coalesce(array_agg(distinct r.id), '{}'::uuid[])
     into v_relationship_ids
     from public.ril_relationships r
    where r.owner_id = p_owner
      and (r.source_entity_id = any(v_entity_ids) or r.target_entity_id = any(v_entity_ids));
+  v_relationship_ids := v_relationship_ids || v_relationship_direct_ids;
 
   for v_row in
     select id, owner_id, scope_type, workspace_id, status
@@ -658,6 +772,7 @@ create policy ril_reviews_owner_read on public.ril_reviews for select to authent
 
 -- Every newly-created SECURITY DEFINER function is closed by default.
 revoke all on function public.ril_evidence_immutable() from public, anon, authenticated, service_role;
+revoke all on function public.assert_ril_reference_scope() from public, anon, authenticated, service_role;
 revoke all on function public.assert_ril_evidence_source() from public, anon, authenticated, service_role;
 revoke all on function public.ril_workspace_document_unlink() from public, anon, authenticated, service_role;
 revoke all on function public.invalidate_ril_document_evidence(uuid,uuid,uuid,text) from public, anon, authenticated, service_role;
