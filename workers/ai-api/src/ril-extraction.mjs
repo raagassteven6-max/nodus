@@ -40,6 +40,14 @@ function validateEvidence(items, chunks, allowedKinds, code) {
     return { chunkId: item.chunkId, kind: item.kind, excerpt };
   });
 }
+function mustAppearInEvidence(value, evidence, code) {
+  if (value === null || value === undefined) return;
+  const needle = value.toLocaleLowerCase().replace(/\\s+/g, " ").trim();
+  const supported = evidence.some((item) =>
+    item.excerpt.toLocaleLowerCase().replace(/\\s+/g, " ").includes(needle)
+  );
+  if (!supported) fail(code);
+}
 function validateConfidence(value, evidence) {
   if (!CONFIDENCE.has(value)) fail("ril_invalid_confidence_class");
   if (value === "corroborated") {
@@ -103,37 +111,47 @@ export function validateRilExtractionText(text, sourceChunks) {
     const enriched = evidence.map((entry) => ({ ...entry, documentId: chunks.get(entry.chunkId).document_id }));
     const confidenceClass = validateConfidence(item.confidenceClass, enriched);
     if (kind === "entity") {
+      const name = boundedString(item.name, 240, "ril_entity_name_invalid");
+      mustAppearInEvidence(name, evidence, "ril_entity_name_not_in_evidence");
       return {
         key: item.key,
-        name: boundedString(item.name, 240, "ril_entity_name_invalid"),
+        name,
         type: boundedString(item.type, 80, "ril_entity_type_invalid"),
-        description: boundedString(item.description, 4000, "ril_entity_description_invalid", { optional: true }),
-        aliases: list(item.aliases ?? [], 12, "ril_entity_alias_limit_exceeded").map((alias) => boundedString(alias, 120, "ril_entity_alias_invalid")),
+        description: (() => { const value = boundedString(item.description, 4000, "ril_entity_description_invalid", { optional: true }); mustAppearInEvidence(value, evidence, "ril_entity_description_not_in_evidence"); return value; })(),
+        aliases: list(item.aliases ?? [], 12, "ril_entity_alias_limit_exceeded").map((alias) => { const value = boundedString(alias, 120, "ril_entity_alias_invalid"); mustAppearInEvidence(value, evidence, "ril_entity_alias_not_in_evidence"); return value; }),
         confidenceClass, evidence,
       };
     }
     if (kind === "claim") {
       const subjectEntityKey = item.subjectEntityKey ?? null;
       if (subjectEntityKey !== null && !entityKeys.has(subjectEntityKey)) fail("ril_claim_subject_unknown");
+      const claimText = boundedString(item.text, 5000, "ril_claim_text_invalid");
+      mustAppearInEvidence(claimText, evidence, "ril_claim_text_not_in_evidence");
+      const temporalExpression = boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true });
+      mustAppearInEvidence(temporalExpression, evidence, "ril_temporal_expression_not_in_evidence");
       return {
         key: item.key,
-        text: boundedString(item.text, 5000, "ril_claim_text_invalid"),
+        text: claimText,
         type: boundedString(item.type, 80, "ril_claim_type_invalid"),
         subjectEntityKey,
-        temporalExpression: boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true }),
+        temporalExpression,
         confidenceClass, evidence,
       };
     }
     if (!entityKeys.has(item.sourceEntityKey) || !entityKeys.has(item.targetEntityKey) || item.sourceEntityKey === item.targetEntityKey) {
       fail("ril_relationship_endpoint_invalid");
     }
+    const description = boundedString(item.description, 3000, "ril_relationship_description_invalid", { optional: true });
+    mustAppearInEvidence(description, evidence, "ril_relationship_description_not_in_evidence");
+    const temporalExpression = boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true });
+    mustAppearInEvidence(temporalExpression, evidence, "ril_temporal_expression_not_in_evidence");
     return {
       key: item.key,
       sourceEntityKey: item.sourceEntityKey,
       targetEntityKey: item.targetEntityKey,
       type: boundedString(item.type, 100, "ril_relationship_type_invalid"),
-      description: boundedString(item.description, 3000, "ril_relationship_description_invalid", { optional: true }),
-      temporalExpression: boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true }),
+      description,
+      temporalExpression,
       confidenceClass, evidence,
     };
   });
