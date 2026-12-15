@@ -954,6 +954,30 @@ test("RIL extraction is explicit, owner-scoped, source-validated and atomically 
   } finally { globalThis.fetch = original; }
 });
 
+test("RIL extraction reports a missing foundation RPC separately from a missing Worker route", async () => {
+  const original = globalThis.fetch;
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const documentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const chunkId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/documents") return Response.json([{ id: documentId, title: "Short source", status: "ready", deleted_at: null }]);
+    if (parsed.pathname === "/rest/v1/chunks") return Response.json([{ id: chunkId, document_id: documentId, owner_id: ownerId, content: "A short source passage.", ordinal: 0 }]);
+    if (parsed.pathname === "/rest/v1/rpc/begin_ril_extraction") return new Response(JSON.stringify({ code: "PGRST202", message: "function not found" }), { status: 404 });
+    throw new Error("unexpected_route_" + parsed.pathname);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/ril/extract", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json", "idempotency-key": "ril-missing-rpc-test" },
+      body: JSON.stringify({ scope: "vault", mode: "selected", documentIds: [documentId] }),
+    }), env);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "ril_rpc_missing" });
+  } finally { globalThis.fetch = original; }
+});
+
 test("RIL extraction replays completed idempotency results without another model call", async () => {
   const original = globalThis.fetch;
   const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
