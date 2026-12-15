@@ -1,7 +1,7 @@
 -- Local-only RIL foundation integration tests.
 -- Run against a disposable PostgreSQL 16 + pgvector database:
 --   psql -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/ril_foundation_local_only.sql
--- This script builds a scratch Supabase-compatible stub and applies migrations 001–011 plus the provisional RIL SQL.
+-- This script builds a scratch Supabase-compatible stub and applies migrations 001–012 in order.
 -- Never point it at a production database.
 
 \set ON_ERROR_STOP on
@@ -50,7 +50,7 @@ grant all on all tables in schema storage to service_role;
 \ir ../009_ai_api_embedding_batch_write.sql
 \ir ../010_content_addressed_extraction_objects.sql
 \ir ../011_keyword_search_or_fallback.sql
-\ir ../proposed_ril_foundation.sql
+\ir ../012_ril_foundation.sql
 
 -- Stable fixtures: two owners, two Workspaces, and two ready Vault documents.
 insert into auth.users(id,email) values
@@ -624,5 +624,38 @@ begin
 end
 $$;
 reset role;
+
+
+-- Migration 011 ACL and the five-table RIL contract are checked in the same
+-- isolated database that applies migration 012. No live database is involved.
+do $migration_contract$
+declare
+  v_name text;
+begin
+  foreach v_name in array array['ril_entities','ril_claims','ril_relationships','ril_evidence','ril_reviews'] loop
+    if to_regclass('public.' || v_name) is null then
+      raise exception 'migration 012 missing RIL table %', v_name;
+    end if;
+    if not (select relrowsecurity from pg_class where oid = to_regclass('public.' || v_name)) then
+      raise exception 'RLS is not enabled on %', v_name;
+    end if;
+  end loop;
+  if to_regprocedure('public.search_chunks_keyword(text,text,uuid,integer)') is null then
+    raise exception 'migration 011 keyword RPC signature is missing';
+  end if;
+  if has_function_privilege('anon','public.search_chunks_keyword(text,text,uuid,integer)','EXECUTE')
+     or has_function_privilege('service_role','public.search_chunks_keyword(text,text,uuid,integer)','EXECUTE')
+     or not has_function_privilege('authenticated','public.search_chunks_keyword(text,text,uuid,integer)','EXECUTE') then
+    raise exception 'migration 011 keyword RPC ACL is not authenticated-only';
+  end if;
+  if not has_function_privilege('service_role','public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb)','EXECUTE') then
+    raise exception 'migration 012 persist RPC is not granted to service_role';
+  end if;
+  if has_function_privilege('authenticated','public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb)','EXECUTE')
+     or has_function_privilege('anon','public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb)','EXECUTE') then
+    raise exception 'migration 012 persist RPC is exposed to browser roles';
+  end if;
+end
+$migration_contract$;
 
 \echo 'RIL foundation integration tests passed.'
