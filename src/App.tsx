@@ -300,6 +300,7 @@ function BrainPage(){
   const [reviewingId,setReviewingId]=useState("");
   const [notice,setNotice]=useState("");
   const [extractError,setExtractError]=useState("");
+  const [pendingExtractionKey,setPendingExtractionKey]=useState<string|null>(null);
   const candidates=useData(
     ()=>scope==="workspace"&&!workspaceId?Promise.resolve([] as RilCandidate[]):listRilCandidates(scope,scope==="workspace"?workspaceId:null),
     [scope,workspaceId]
@@ -308,7 +309,8 @@ function BrainPage(){
     ()=>scope==="workspace"&&workspaceId?listWorkspaceDocumentIds(workspaceId):Promise.resolve([] as string[]),
     [scope,workspaceId]
   );
-  useEffect(()=>{setSelectedDocIds([]);setNotice("");setExtractError("")},[scope,workspaceId]);
+  useEffect(()=>{setSelectedDocIds([]);setPendingExtractionKey(null);setNotice("");setExtractError("")},[scope,workspaceId]);
+  useEffect(()=>{setPendingExtractionKey(null)},[selectedDocIds.join(",")]);
   const readyDocs=(docs.data??[]).filter(d=>d.status==="ready"||d.status==="ready_keyword_only");
   const visibleDocs=scope==="workspace"?readyDocs.filter(d=>(membership.data??[]).includes(d.id)):readyDocs;
   const pending=(candidates.data??[]).filter(c=>["proposed","disputed","needs_review"].includes(c.status));
@@ -323,12 +325,15 @@ function BrainPage(){
     if(extracting||selectedDocIds.length<1||selectedDocIds.length>5)return;
     setExtracting(true);setNotice("");setExtractError("");
     try{
+      const key=pendingExtractionKey??crypto.randomUUID();
+      setPendingExtractionKey(key);
       const result=await backend.extractRilCandidates({
         scope,workspaceId:scope==="workspace"?workspaceId:null,mode:"selected",documentIds:selectedDocIds
-      },crypto.randomUUID());
+      },key);
       setNotice(`Extraction complete: ${result.candidateCounts.entities} entities, ${result.candidateCounts.claims} claims, ${result.candidateCounts.relationships} relationships. All candidates remain proposed until reviewed.`);
       const matchCount=result.possibleMatches?.length??0;if(matchCount)setNotice(current=>current+` ${matchCount} possible existing-entity match(es) need your attention.`);
       setSelectedDocIds([]);
+      setPendingExtractionKey(null);
       await candidates.refresh();
     }catch(error){
       setExtractError(error instanceof Error?error.message:"RIL extraction could not be completed.");
