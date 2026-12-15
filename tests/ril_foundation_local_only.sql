@@ -589,8 +589,8 @@ begin
   if (select status from public.ril_claims where id='f1000000-0000-4000-8000-000000000001') <> 'needs_review' then
     raise exception 'claim with surviving user-confirmed evidence must require review';
   end if;
-  if (select claim_text from public.ril_claims where id='f1000000-0000-4000-8000-000000000001') <> '[requires review]' then
-    raise exception 'Forget did not scrub the claim text';
+  if (select claim_text from public.ril_claims where id='f1000000-0000-4000-8000-000000000001') <> 'The first hunter founded the guild.' then
+    raise exception 'Forget must preserve claim text supported by independent user-confirmed evidence';
   end if;
   if (select status from public.ril_claims where id='f2000000-0000-4000-8000-000000000002') <> 'invalidated' then
     raise exception 'inference-only claim should be invalidated';
