@@ -100,25 +100,24 @@ insert into public.ril_entities(
  id,owner_id,scope_type,workspace_id,canonical_name,entity_type,status
 ) values
  ('e1000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000001',
-  'vault','First Hunter','person','proposed'),
+  'vault',null,'First Hunter','person','proposed'),
  ('e2000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001',
-  'vault','Guild','organization','proposed'),
+  'vault',null,'Guild','organization','proposed'),
  ('e3000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001',
-  'workspace','Trade Network','organization','proposed');
+  'workspace','d1000000-0000-4000-8000-000000000001','Trade Network','organization','proposed');
 
 insert into public.ril_claims(
  id,owner_id,scope_type,workspace_id,claim_text,claim_type,status
 ) values
  ('f1000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000001',
-  'vault','The first hunter founded the guild.','historical_fact','proposed'),
+  'vault',null,'The first hunter founded the guild.','historical_fact','proposed'),
  ('f2000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001',
-  'vault','The founder influenced the trade network.','interpretation','proposed'),
+  'vault',null,'The founder influenced the trade network.','interpretation','proposed'),
  ('f3000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001',
-  'workspace','The guild expanded into trade.','historical_fact','proposed');
+  'workspace','d1000000-0000-4000-8000-000000000001','The guild expanded into trade.','historical_fact','proposed');
 
 update public.ril_claims
-   set workspace_id='d1000000-0000-4000-8000-000000000001',
-       subject_entity_id='e3000000-0000-4000-8000-000000000003'
+   set subject_entity_id='e3000000-0000-4000-8000-000000000003'
  where id='f3000000-0000-4000-8000-000000000003';
 
 insert into public.ril_relationships(
