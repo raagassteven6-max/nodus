@@ -327,7 +327,7 @@ function BrainPage(){
         scope,workspaceId:scope==="workspace"?workspaceId:null,mode:"selected",documentIds:selectedDocIds
       },crypto.randomUUID());
       setNotice(`Extraction complete: ${result.candidateCounts.entities} entities, ${result.candidateCounts.claims} claims, ${result.candidateCounts.relationships} relationships. All candidates remain proposed until reviewed.`);
-      if(result.possibleMatches?.length)setNotice(current=>current+` ${result.possibleMatches.length} possible existing-entity match(es) need your attention.`);
+      const matchCount=result.possibleMatches?.length??0;if(matchCount)setNotice(current=>current+` ${matchCount} possible existing-entity match(es) need your attention.`);
       setSelectedDocIds([]);
       await candidates.refresh();
     }catch(error){
@@ -377,7 +377,7 @@ function BrainPage(){
         return <article className="detail-panel ril-candidate" key={candidate.kind+candidate.id}>
           <div className="section-head"><div><div className="eyebrow">{candidate.kind} · {candidate.scope_type==="workspace"?"Workspace scoped":"Vault scoped"}</div><h3>{title}</h3><p>{subtitle} · {candidate.status.replaceAll("_"," ")} · {new Date(candidate.created_at).toLocaleString()}</p></div><span className="selected-pill">{candidate.status}</span></div>
           {candidate.description&&<p>{candidate.description}</p>}
-          {candidate.aliases?.length>0&&<p className="muted-note">Aliases: {candidate.aliases.join(", ")}</p>}
+          {(candidate.aliases?.length??0)>0&&<p className="muted-note">Aliases: {candidate.aliases?.join(", ")}</p>}
           {candidate.temporal_expression&&<p className="muted-note">Time context: {candidate.temporal_expression}</p>}
           {candidate.possibleMatches.length>0&&<div className="inline-alert"><b>Possible existing match — not merged.</b>{candidate.possibleMatches.map(match=><div key={match.id}>{match.canonical_name}</div>)}</div>}
           <div className="ril-evidence-list"><b>Evidence</b>{candidate.evidence.length?candidate.evidence.map(ev=><blockquote key={ev.id}>
