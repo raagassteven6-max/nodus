@@ -558,6 +558,42 @@ async function handleUpload(request, env, user) {
   return json({ documentId: id, status: "uploaded" }, 201);
 }
 
+async function handleForget(request, env, user) {
+  const body = await readJson(request);
+  if (!uuid(body.documentId)) throw new HttpError(400, "invalid_document_id");
+  // begin_forget derives no identity from the request body: owner is always the verified JWT subject.
+  // The SQL function tombstones the document and creates/reuses its durable Forget job atomically.
+  const jobId = await rpc(env, "begin_forget", {
+    p_document_id: body.documentId,
+    p_owner: user.id,
+  });
+  if (!uuid(jobId)) throw new RetryableError("begin_forget returned an unexpected job identifier");
+  return json({ documentId: body.documentId, jobId, status: "queued" }, 202);
+}
+async function handleForgetStatus(request, env, user) {
+  const body = await readJson(request);
+  if (!uuid(body.documentId)) throw new HttpError(400, "invalid_document_id");
+  const query = new URLSearchParams({
+    select: "id,status,stage,created_at,updated_at,storage_purged_at",
+    owner_id: `eq.${user.id}`,
+    target_id: `eq.${body.documentId}`,
+    job_type: "eq.forget",
+    order: "created_at.desc",
+    limit: "1",
+  });
+  const jobs = rows(await rest(env, `/rest/v1/processing_jobs?${query}`));
+  const job = jobs[0];
+  if (!job) throw new HttpError(404, "forget_job_not_found");
+  return json({
+    documentId: body.documentId,
+    jobId: job.id,
+    status: job.status,
+    stage: job.stage,
+    createdAt: job.created_at,
+    updatedAt: job.updated_at,
+    storagePurged: Boolean(job.storage_purged_at),
+  });
+}
 async function handleIngest(request, env, user) {
   const body = await readJson(request);
   if (!uuid(body.documentId)) throw new HttpError(400, "invalid_document_id");
@@ -834,6 +870,8 @@ async function handle(request, env) {
   const user = await authenticate(request, env);
   if (url.pathname === "/v1/documents/upload") return handleUpload(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/documents/ingest") return handleIngest(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/documents/forget") return handleForget(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/documents/forget-status") return handleForgetStatus(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/conversations") return handleConversation(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/chat") return handleChat(request, env, user).then((r) => addHeaders(r, headers));
   throw new HttpError(404, "route_not_found");
