@@ -364,24 +364,24 @@ begin
     '10000000-0000-4000-8000-000000000001',
     'vault',null,
     jsonb_build_array(jsonb_build_object(
-      'id','e5000000-0000-4000-8000-000000000005',
+      'id','e5100000-0000-4000-8000-000000000015',
       'canonical_name','Extracted Entity','entity_type','person',
       'description',null,'aliases',jsonb_build_array('Test Alias'),'confidence_class','direct'
     )),
     jsonb_build_array(jsonb_build_object(
-      'id','f5000000-0000-4000-8000-000000000005',
-      'subject_entity_id','e5000000-0000-4000-8000-000000000005',
+      'id','f5100000-0000-4000-8000-000000000015',
+      'subject_entity_id','e5100000-0000-4000-8000-000000000015',
       'claim_text','The first hunter founded the guild.','claim_type','historical_fact',
       'temporal_expression',null,'confidence_class','direct'
     )),
     '[]'::jsonb,
     jsonb_build_array(
       jsonb_build_object('id','ab800000-0000-4000-8000-000000000008',
-        'target_kind','entity','entity_id','e5000000-0000-4000-8000-000000000005',
+        'target_kind','entity','entity_id','e5100000-0000-4000-8000-000000000015',
         'evidence_kind','mention','document_id','a1000000-0000-4000-8000-000000000001',
         'chunk_id','c1000000-0000-4000-8000-000000000001','excerpt','The first hunter'),
       jsonb_build_object('id','ab900000-0000-4000-8000-000000000009',
-        'target_kind','claim','claim_id','f5000000-0000-4000-8000-000000000005',
+        'target_kind','claim','claim_id','f5100000-0000-4000-8000-000000000015',
         'evidence_kind','supports','document_id','a1000000-0000-4000-8000-000000000001',
         'chunk_id','c1000000-0000-4000-8000-000000000001',
         'excerpt','The first hunter founded the guild')
@@ -391,10 +391,10 @@ begin
   if v_completed->'candidateCounts' is null then
     raise exception 'atomic extraction completion did not return its result';
   end if;
-  if (select status from public.ril_entities where id='e5000000-0000-4000-8000-000000000005') <> 'proposed' then
+  if (select status from public.ril_entities where id='e5100000-0000-4000-8000-000000000015') <> 'proposed' then
     raise exception 'extracted entity did not remain proposed';
   end if;
-  if (select status from public.ril_claims where id='f5000000-0000-4000-8000-000000000005') <> 'proposed' then
+  if (select status from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') <> 'proposed' then
     raise exception 'extracted claim did not remain proposed';
   end if;
   if (select count(*) from public.ril_evidence where id in (
@@ -553,19 +553,19 @@ $$;
 -- typed edges away. Two relationships form a dependency cycle. A surviving
 -- second-document context excerpt is ambiguous support and must remain review-only.
 insert into public.ril_entities(id,owner_id,scope_type,canonical_name,entity_type,status) values
- ('e5000000-0000-4000-8000-000000000005','10000000-0000-4000-8000-000000000001','vault','Chain A','test','proposed'),
- ('e6000000-0000-4000-8000-000000000006','10000000-0000-4000-8000-000000000001','vault','Chain B','test','proposed'),
- ('e7000000-0000-4000-8000-000000000007','10000000-0000-4000-8000-000000000001','vault','Chain C','test','proposed');
+ ('e5100000-0000-4000-8000-000000000015','10000000-0000-4000-8000-000000000001','vault','Chain A','test','proposed'),
+ ('e6100000-0000-4000-8000-000000000016','10000000-0000-4000-8000-000000000001','vault','Chain B','test','proposed'),
+ ('e7100000-0000-4000-8000-000000000017','10000000-0000-4000-8000-000000000001','vault','Chain C','test','proposed');
 insert into public.ril_claims(id,owner_id,scope_type,subject_entity_id,claim_text,claim_type,status) values
- ('f5000000-0000-4000-8000-000000000005','10000000-0000-4000-8000-000000000001','vault','e5000000-0000-4000-8000-000000000005','Chain source claim','test','proposed'),
- ('f6000000-0000-4000-8000-000000000006','10000000-0000-4000-8000-000000000001','vault','e6000000-0000-4000-8000-000000000006','Chain dependent claim','test','proposed'),
- ('f7000000-0000-4000-8000-000000000007','10000000-0000-4000-8000-000000000001','vault','e7000000-0000-4000-8000-000000000007','Ambiguously supported claim','test','proposed');
+ ('f5100000-0000-4000-8000-000000000015','10000000-0000-4000-8000-000000000001','vault','e5100000-0000-4000-8000-000000000015','Chain source claim','test','proposed'),
+ ('f6100000-0000-4000-8000-000000000016','10000000-0000-4000-8000-000000000001','vault','e6100000-0000-4000-8000-000000000016','Chain dependent claim','test','proposed'),
+ ('f7100000-0000-4000-8000-000000000017','10000000-0000-4000-8000-000000000001','vault','e7100000-0000-4000-8000-000000000017','Ambiguously supported claim','test','proposed');
 insert into public.ril_relationships(id,owner_id,scope_type,source_entity_id,target_entity_id,relationship_type,status) values
- ('92000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001','vault','e7000000-0000-4000-8000-000000000007','e5000000-0000-4000-8000-000000000005','cycle_a','proposed'),
- ('93000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001','vault','e6000000-0000-4000-8000-000000000006','e7000000-0000-4000-8000-000000000007','cycle_b','proposed');
+ ('92000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001','vault','e7100000-0000-4000-8000-000000000017','e5100000-0000-4000-8000-000000000015','cycle_a','proposed'),
+ ('93000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000001','vault','e6100000-0000-4000-8000-000000000016','e7100000-0000-4000-8000-000000000017','cycle_b','proposed');
 insert into public.ril_evidence(id,owner_id,scope_type,target_kind,claim_id,evidence_kind,origin,document_id,chunk_id,excerpt) values
- ('a5000000-0000-4000-8000-000000000015','10000000-0000-4000-8000-000000000001','vault','claim','f5000000-0000-4000-8000-000000000005','supports','document_source','a1000000-0000-4000-8000-000000000001','c1000000-0000-4000-8000-000000000001','The first hunter founded the guild'),
- ('a5000000-0000-4000-8000-000000000016','10000000-0000-4000-8000-000000000001','vault','claim','f7000000-0000-4000-8000-000000000007','context','document_source','a2000000-0000-4000-8000-000000000002','c2000000-0000-4000-8000-000000000002','Workspace-only source states that the guild expanded into trade');
+ ('a5000000-0000-4000-8000-000000000015','10000000-0000-4000-8000-000000000001','vault','claim','f5100000-0000-4000-8000-000000000015','supports','document_source','a1000000-0000-4000-8000-000000000001','c1000000-0000-4000-8000-000000000001','The first hunter founded the guild'),
+ ('a5000000-0000-4000-8000-000000000016','10000000-0000-4000-8000-000000000001','vault','claim','f7100000-0000-4000-8000-000000000017','context','document_source','a2000000-0000-4000-8000-000000000002','c2000000-0000-4000-8000-000000000002','Workspace-only source states that the guild expanded into trade');
 
 -- The first invalidation must reach the complete multi-hop closure. Repeating
 -- it with no forgotten-source evidence left must not append duplicate reviews.
@@ -576,18 +576,18 @@ select public.invalidate_ril_document_evidence(
 do $fixedpoint$
 declare before_count bigint;
 begin
-  if (select status from public.ril_claims where id='f6000000-0000-4000-8000-000000000006') <> 'invalidated'
-     or (select claim_text from public.ril_claims where id='f6000000-0000-4000-8000-000000000006') <> '[requires review]' then
+  if (select status from public.ril_claims where id='f6100000-0000-4000-8000-000000000016') <> 'invalidated'
+     or (select claim_text from public.ril_claims where id='f6100000-0000-4000-8000-000000000016') <> '[requires review]' then
     raise exception 'multi-hop claim dependency was not redacted';
   end if;
-  if (select status from public.ril_entities where id='e6000000-0000-4000-8000-000000000006') <> 'invalidated' then
+  if (select status from public.ril_entities where id='e6100000-0000-4000-8000-000000000016') <> 'invalidated' then
     raise exception 'multi-hop subject entity was not invalidated';
   end if;
-  if (select status from public.ril_claims where id='f7000000-0000-4000-8000-000000000007') <> 'needs_review'
-     or (select claim_text from public.ril_claims where id='f7000000-0000-4000-8000-000000000007') <> 'Ambiguously supported claim' then
+  if (select status from public.ril_claims where id='f7100000-0000-4000-8000-000000000017') <> 'needs_review'
+     or (select claim_text from public.ril_claims where id='f7100000-0000-4000-8000-000000000017') <> 'Ambiguously supported claim' then
     raise exception 'ambiguous surviving context evidence was not retained as needs_review';
   end if;
-  if (select status from public.ril_entities where id='e7000000-0000-4000-8000-000000000007') <> 'needs_review' then
+  if (select status from public.ril_entities where id='e7100000-0000-4000-8000-000000000017') <> 'needs_review' then
     raise exception 'entity with surviving ambiguous support was not retained for review';
   end if;
   if (select status from public.ril_relationships where id='92000000-0000-4000-8000-000000000002') <> 'invalidated'
