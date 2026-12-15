@@ -763,6 +763,9 @@ declare
   v_relationship_ids uuid[] := '{}'::uuid[];
   v_claim_direct_ids uuid[] := '{}'::uuid[];
   v_relationship_direct_ids uuid[] := '{}'::uuid[];
+  v_next_entity_ids uuid[];
+  v_next_claim_ids uuid[];
+  v_next_relationship_ids uuid[];
   v_row record;
   v_has_evidence boolean;
   v_new_status text;
@@ -772,15 +775,14 @@ begin
     raise exception 'invalid RIL invalidation request' using errcode = '22023';
   end if;
 
+  -- Remove the complete evidence-descendant closure first. UNION (not UNION ALL)
+  -- makes this cycle-safe when malformed legacy lineage contains a loop.
   with recursive tainted(id) as (
-    select e.id
-      from public.ril_evidence e
-     where e.owner_id = p_owner
-       and e.document_id = p_document_id
+    select e.id from public.ril_evidence e
+     where e.owner_id = p_owner and e.document_id = p_document_id
        and (p_workspace_id is null or e.workspace_id = p_workspace_id)
     union
-    select child.id
-      from public.ril_evidence child
+    select child.id from public.ril_evidence child
       join tainted parent on child.derived_from_evidence_id = parent.id
      where child.owner_id = p_owner
        and (p_workspace_id is null or child.workspace_id = p_workspace_id)
@@ -790,127 +792,128 @@ begin
     coalesce(array_agg(distinct e.claim_id) filter (where e.claim_id is not null), '{}'::uuid[]),
     coalesce(array_agg(distinct e.relationship_id) filter (where e.relationship_id is not null), '{}'::uuid[])
     into v_entity_ids, v_claim_direct_ids, v_relationship_direct_ids
-    from public.ril_evidence e join tainted t on t.id = e.id;
+    from public.ril_evidence e join tainted t on t.id=e.id;
 
-  if cardinality(v_entity_ids) = 0 and cardinality(v_claim_direct_ids) = 0
-     and cardinality(v_relationship_direct_ids) = 0 then
-    return;
-  end if;
+  if cardinality(v_entity_ids)=0 and cardinality(v_claim_direct_ids)=0
+     and cardinality(v_relationship_direct_ids)=0 then return; end if;
 
   with recursive tainted(id) as (
-    select e.id
-      from public.ril_evidence e
-     where e.owner_id = p_owner
-       and e.document_id = p_document_id
-       and (p_workspace_id is null or e.workspace_id = p_workspace_id)
+    select e.id from public.ril_evidence e
+     where e.owner_id=p_owner and e.document_id=p_document_id
+       and (p_workspace_id is null or e.workspace_id=p_workspace_id)
     union
-    select child.id
-      from public.ril_evidence child
-      join tainted parent on child.derived_from_evidence_id = parent.id
-     where child.owner_id = p_owner
-       and (p_workspace_id is null or child.workspace_id = p_workspace_id)
+    select child.id from public.ril_evidence child
+      join tainted parent on child.derived_from_evidence_id=parent.id
+     where child.owner_id=p_owner
+       and (p_workspace_id is null or child.workspace_id=p_workspace_id)
   )
-  delete from public.ril_evidence e using tainted t where e.id = t.id;
+  delete from public.ril_evidence e using tainted t where e.id=t.id;
 
-  -- A directly affected claim or relationship also puts its linked entities
-  -- into the impact set. This prevents an entity from remaining apparently
-  -- established after the only evidence for its defining relationship vanished.
-  select coalesce(array_agg(distinct e.id), '{}'::uuid[])
-    into v_entity_ids
-    from public.ril_entities e
-   where e.owner_id = p_owner
-     and (
-       e.id = any(v_entity_ids)
-       or exists (
-         select 1 from public.ril_claims c
-          where c.id = any(v_claim_direct_ids) and c.subject_entity_id = e.id
-       )
-       or exists (
-         select 1 from public.ril_relationships r
-          where r.id = any(v_relationship_direct_ids)
-            and (r.source_entity_id = e.id or r.target_entity_id = e.id)
-       )
-     );
+  v_claim_ids := v_claim_direct_ids;
+  v_relationship_ids := v_relationship_direct_ids;
 
-  -- A claim or relationship that refers to an invalidated entity also needs
-  -- review, even if its own evidence did not directly cite the forgotten file.
-  select coalesce(array_agg(distinct c.id), '{}'::uuid[])
-    into v_claim_ids
-    from public.ril_claims c
-   where c.owner_id = p_owner and c.subject_entity_id = any(v_entity_ids);
-  v_claim_ids := v_claim_ids || v_claim_direct_ids;
+  -- Record dependency closure. Affected claims pull in their subject entities;
+  -- affected relationships pull in both endpoints; affected entities pull in
+  -- every referencing claim and relationship. Iterate until no typed set grows.
+  loop
+    select coalesce(array_agg(distinct x), '{}'::uuid[])
+      into v_next_entity_ids
+      from (
+        select unnest(v_entity_ids) as x
+        union
+        select c.subject_entity_id from public.ril_claims c
+         where c.id=any(v_claim_ids) and c.owner_id=p_owner and c.subject_entity_id is not null
+        union
+        select r.source_entity_id from public.ril_relationships r
+         where r.id=any(v_relationship_ids) and r.owner_id=p_owner
+        union
+        select r.target_entity_id from public.ril_relationships r
+         where r.id=any(v_relationship_ids) and r.owner_id=p_owner
+      ) q;
 
-  select coalesce(array_agg(distinct r.id), '{}'::uuid[])
-    into v_relationship_ids
-    from public.ril_relationships r
-   where r.owner_id = p_owner
-     and (r.source_entity_id = any(v_entity_ids) or r.target_entity_id = any(v_entity_ids));
-  v_relationship_ids := v_relationship_ids || v_relationship_direct_ids;
+    select coalesce(array_agg(distinct x), '{}'::uuid[])
+      into v_next_claim_ids
+      from (
+        select unnest(v_claim_ids) as x
+        union
+        select c.id from public.ril_claims c
+         where c.owner_id=p_owner and c.subject_entity_id=any(v_next_entity_ids)
+      ) q;
+
+    select coalesce(array_agg(distinct x), '{}'::uuid[])
+      into v_next_relationship_ids
+      from (
+        select unnest(v_relationship_ids) as x
+        union
+        select r.id from public.ril_relationships r
+         where r.owner_id=p_owner
+           and (r.source_entity_id=any(v_next_entity_ids) or r.target_entity_id=any(v_next_entity_ids))
+      ) q;
+
+    exit when v_next_entity_ids is not distinct from v_entity_ids
+      and v_next_claim_ids is not distinct from v_claim_ids
+      and v_next_relationship_ids is not distinct from v_relationship_ids;
+
+    v_entity_ids := v_next_entity_ids;
+    v_claim_ids := v_next_claim_ids;
+    v_relationship_ids := v_next_relationship_ids;
+  end loop;
 
   for v_row in
-    select id, owner_id, scope_type, workspace_id, status
-      from public.ril_entities where id = any(v_entity_ids) and owner_id = p_owner
+    select id,owner_id,scope_type,workspace_id,status from public.ril_entities
+     where id=any(v_entity_ids) and owner_id=p_owner
   loop
-    select (
-      exists(select 1 from public.ril_evidence e where e.entity_id = v_row.id)
-      or exists(
-        select 1 from public.ril_claims c
-        join public.ril_evidence e on e.claim_id = c.id
-        where c.subject_entity_id = v_row.id
-      )
-      or exists(
-        select 1 from public.ril_relationships r
-        join public.ril_evidence e on e.relationship_id = r.id
-        where r.source_entity_id = v_row.id or r.target_entity_id = v_row.id
-      )
-    ) into v_has_evidence;
+    select exists(select 1 from public.ril_evidence e where e.entity_id=v_row.id)
+      or exists(select 1 from public.ril_claims c join public.ril_evidence e on e.claim_id=c.id
+                 where c.subject_entity_id=v_row.id)
+      or exists(select 1 from public.ril_relationships r join public.ril_evidence e on e.relationship_id=r.id
+                 where r.source_entity_id=v_row.id or r.target_entity_id=v_row.id)
+      into v_has_evidence;
     v_new_status := case when v_has_evidence then 'needs_review' else 'invalidated' end;
     update public.ril_entities
-       set canonical_name = case when v_has_evidence then canonical_name else '[requires review]' end,
-           entity_type = case when v_has_evidence then entity_type else 'unknown' end,
-           description = case when v_has_evidence then description else null end,
-           aliases = case when v_has_evidence then aliases else '{}'::text[] end,
-           confidence_class = case when v_has_evidence then confidence_class else 'unresolved' end,
-           status = v_new_status
-     where id = v_row.id;
+       set canonical_name=case when v_has_evidence then canonical_name else '[requires review]' end,
+           entity_type=case when v_has_evidence then entity_type else 'unknown' end,
+           description=case when v_has_evidence then description else null end,
+           aliases=case when v_has_evidence then aliases else '{}'::text[] end,
+           confidence_class=case when v_has_evidence then confidence_class else 'unresolved' end,
+           status=v_new_status
+     where id=v_row.id;
     insert into public.ril_reviews(owner_id,scope_type,workspace_id,target_kind,target_id,action,previous_status,new_status)
-    values (v_row.owner_id,v_row.scope_type,v_row.workspace_id,'entity',v_row.id,p_action,v_row.status,v_new_status);
+    values(v_row.owner_id,v_row.scope_type,v_row.workspace_id,'entity',v_row.id,p_action,v_row.status,v_new_status);
   end loop;
 
   for v_row in
-    select id, owner_id, scope_type, workspace_id, status
-      from public.ril_claims where id = any(v_claim_ids) and owner_id = p_owner
+    select id,owner_id,scope_type,workspace_id,status from public.ril_claims
+     where id=any(v_claim_ids) and owner_id=p_owner
   loop
-    select exists(select 1 from public.ril_evidence e where e.claim_id = v_row.id)
-      into v_has_evidence;
+    select exists(select 1 from public.ril_evidence e where e.claim_id=v_row.id) into v_has_evidence;
     v_new_status := case when v_has_evidence then 'needs_review' else 'invalidated' end;
     update public.ril_claims
-       set claim_text = case when v_has_evidence then claim_text else '[requires review]' end,
-           claim_type = case when v_has_evidence then claim_type else 'unknown' end,
-           temporal_expression = case when v_has_evidence then temporal_expression else null end,
-           confidence_class = case when v_has_evidence then confidence_class else 'unresolved' end,
-           status = v_new_status
-     where id = v_row.id;
+       set claim_text=case when v_has_evidence then claim_text else '[requires review]' end,
+           claim_type=case when v_has_evidence then claim_type else 'unknown' end,
+           temporal_expression=case when v_has_evidence then temporal_expression else null end,
+           confidence_class=case when v_has_evidence then confidence_class else 'unresolved' end,
+           status=v_new_status
+     where id=v_row.id;
     insert into public.ril_reviews(owner_id,scope_type,workspace_id,target_kind,target_id,action,previous_status,new_status)
-    values (v_row.owner_id,v_row.scope_type,v_row.workspace_id,'claim',v_row.id,p_action,v_row.status,v_new_status);
+    values(v_row.owner_id,v_row.scope_type,v_row.workspace_id,'claim',v_row.id,p_action,v_row.status,v_new_status);
   end loop;
 
   for v_row in
-    select id, owner_id, scope_type, workspace_id, status
-      from public.ril_relationships where id = any(v_relationship_ids) and owner_id = p_owner
+    select id,owner_id,scope_type,workspace_id,status from public.ril_relationships
+     where id=any(v_relationship_ids) and owner_id=p_owner
   loop
-    select exists(select 1 from public.ril_evidence e where e.relationship_id = v_row.id)
-      into v_has_evidence;
+    select exists(select 1 from public.ril_evidence e where e.relationship_id=v_row.id) into v_has_evidence;
     v_new_status := case when v_has_evidence then 'needs_review' else 'invalidated' end;
     update public.ril_relationships
-       set relationship_type = case when v_has_evidence then relationship_type else 'unknown' end,
-           description = case when v_has_evidence then description else null end,
-           temporal_expression = case when v_has_evidence then temporal_expression else null end,
-           confidence_class = case when v_has_evidence then confidence_class else 'unresolved' end,
-           status = v_new_status
-     where id = v_row.id;
+       set relationship_type=case when v_has_evidence then relationship_type else 'unknown' end,
+           description=case when v_has_evidence then description else null end,
+           temporal_expression=case when v_has_evidence then temporal_expression else null end,
+           confidence_class=case when v_has_evidence then confidence_class else 'unresolved' end,
+           status=v_new_status
+     where id=v_row.id;
     insert into public.ril_reviews(owner_id,scope_type,workspace_id,target_kind,target_id,action,previous_status,new_status)
-    values (v_row.owner_id,v_row.scope_type,v_row.workspace_id,'relationship',v_row.id,p_action,v_row.status,v_new_status);
+    values(v_row.owner_id,v_row.scope_type,v_row.workspace_id,'relationship',v_row.id,p_action,v_row.status,v_new_status);
   end loop;
 end;
 $$;
