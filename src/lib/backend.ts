@@ -9,7 +9,9 @@ export const configured = Boolean(url && anon && api);
 export const supabase: SupabaseClient | null = url && anon ? createClient(url, anon, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }, global: { fetch: withStorageUploadTimeout(globalThis.fetch.bind(globalThis)) } }) : null;
 
 export type Workspace = { id: string; name: string; description?: string | null; created_at?: string };
-export type DocumentRecord = { id: string; title: string; original_filename: string; file_size: number; status: string; status_detail?: string | null; created_at: string; mime_type?: string | null; deleted_at?: string | null };\nexport type ForgetStatus = { documentId: string; jobId: string; status: "queued" | "processing" | "retryable_failure" | "permanent_failure" | "completed" | "cancelled" | "needs_user_action"; stage: string | null; createdAt: string; updatedAt: string; storagePurged: boolean };\nexport type ForgetReview = { id: string; message_id: string; action: string; origin: "retrieved" | "derived"; status: "awaiting_review"; created_at: string; content: string };
+export type DocumentRecord = { id: string; title: string; original_filename: string; file_size: number; status: string; status_detail?: string | null; created_at: string; mime_type?: string | null; deleted_at?: string | null };
+export type ForgetStatus = { documentId: string; jobId: string; status: "queued" | "processing" | "retryable_failure" | "permanent_failure" | "completed" | "cancelled" | "needs_user_action"; stage: string | null; createdAt: string; updatedAt: string; storagePurged: boolean };
+export type ForgetReview = { id: string; message_id: string; action: string; origin: "retrieved" | "derived"; status: "awaiting_review"; created_at: string; content: string };
 export type Conversation = { id: string; title: string | null; workspace_id: string | null; created_at: string; last_activity_at?: string };
 export type Message = { id: string; role: "user" | "assistant"; content: string; status: string; created_at: string; provider?: string | null; model?: string | null; citations?: Citation[] };
 export type Citation = { citation: number; documentId: string; chunkId: string; pageStart: number | null; pageEnd: number | null; headingPath: string | null; documentTitle?: string; originalFilename?: string };
@@ -39,7 +41,7 @@ export async function listDocuments() { const {client}=await requireClient(); co
 export async function getDocumentById(id:string) { const {client}=await requireClient(); const {data,error}=await client.from("documents").select("id,title,original_filename,file_size,status,status_detail,created_at,mime_type,deleted_at").eq("id",id).maybeSingle(); if(error) throw error; return (data??null) as DocumentRecord|null; }
 export async function listForgetReviews() {
   const {client}=await requireClient();
-  const {data:tasks,error}=await client.from("redaction_tasks").select("id,message_id,action,origin,status,created_at").eq("status","awaiting_review").order("created_at",{ascending:false});
+  const {data:tasks,error}=await client.from("redaction_tasks").select("id,message_id,action,origin,status,created_at").eq("status","awaiting_review").order("created_at",{ascending:false}).limit(100);
   if(error) throw error;
   const rows=tasks??[];
   if(!rows.length) return [] as ForgetReview[];
