@@ -746,10 +746,9 @@ $persist$;
 -- scopes for this document (Forget); otherwise only that Workspace's
 -- evidence is detached (removing a Workspace membership).
 --
--- Source-derived content is scrubbed even when independent evidence remains:
--- the record becomes needs_review and must be reconstructed from surviving
--- evidence. No copied name, claim text, description, alias or paraphrase is
--- retained as an unreviewed shadow of the removed source.
+-- Preserve existing record content only when independent evidence survives.
+-- Such records become needs_review; unsupported records are redacted. Ambiguous
+-- dependency never grants automatic authority or reconstructs content.
 -- ---------------------------------------------------------------------
 create function public.invalidate_ril_document_evidence(
   p_document_id uuid,
@@ -867,11 +866,11 @@ begin
     ) into v_has_evidence;
     v_new_status := case when v_has_evidence then 'needs_review' else 'invalidated' end;
     update public.ril_entities
-       set canonical_name = '[requires review]',
-           entity_type = 'unknown',
-           description = null,
-           aliases = '{}'::text[],
-           confidence_class = 'unresolved',
+       set canonical_name = case when v_has_evidence then canonical_name else '[requires review]' end,
+           entity_type = case when v_has_evidence then entity_type else 'unknown' end,
+           description = case when v_has_evidence then description else null end,
+           aliases = case when v_has_evidence then aliases else '{}'::text[] end,
+           confidence_class = case when v_has_evidence then confidence_class else 'unresolved' end,
            status = v_new_status
      where id = v_row.id;
     insert into public.ril_reviews(owner_id,scope_type,workspace_id,target_kind,target_id,action,previous_status,new_status)
@@ -886,10 +885,10 @@ begin
       into v_has_evidence;
     v_new_status := case when v_has_evidence then 'needs_review' else 'invalidated' end;
     update public.ril_claims
-       set claim_text = '[requires review]',
-           claim_type = 'unknown',
-           temporal_expression = null,
-           confidence_class = 'unresolved',
+       set claim_text = case when v_has_evidence then claim_text else '[requires review]' end,
+           claim_type = case when v_has_evidence then claim_type else 'unknown' end,
+           temporal_expression = case when v_has_evidence then temporal_expression else null end,
+           confidence_class = case when v_has_evidence then confidence_class else 'unresolved' end,
            status = v_new_status
      where id = v_row.id;
     insert into public.ril_reviews(owner_id,scope_type,workspace_id,target_kind,target_id,action,previous_status,new_status)
@@ -904,10 +903,10 @@ begin
       into v_has_evidence;
     v_new_status := case when v_has_evidence then 'needs_review' else 'invalidated' end;
     update public.ril_relationships
-       set relationship_type = 'unknown',
-           description = null,
-           temporal_expression = null,
-           confidence_class = 'unresolved',
+       set relationship_type = case when v_has_evidence then relationship_type else 'unknown' end,
+           description = case when v_has_evidence then description else null end,
+           temporal_expression = case when v_has_evidence then temporal_expression else null end,
+           confidence_class = case when v_has_evidence then confidence_class else 'unresolved' end,
            status = v_new_status
      where id = v_row.id;
     insert into public.ril_reviews(owner_id,scope_type,workspace_id,target_kind,target_id,action,previous_status,new_status)
