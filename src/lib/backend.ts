@@ -36,8 +36,14 @@ export function formatRilErrorMessage(error: unknown): string | null {
   if (combined.includes("42501") || combined.includes("permission denied") || combined.includes("not allowed")) {
     return "Knowledge Review reached the database, but the connected role was denied access. Check the RIL table policies, function EXECUTE grants, and authenticated Worker review path; do not treat this as a missing migration.";
   }
+  if (combined.includes("ril_rpc_missing")) {
+    return "The deployed RIL Worker route is present, but its required database RPC is missing from the connected Supabase API. The RIL foundation migration (012) is not fully available to PostgREST; verify the migration ledger, function signature/grants, and schema cache before retrying.";
+  }
+  if (combined.includes("route_not_found")) {
+    return "The connected AI API Worker does not recognize this RIL route. Its deployed bundle is older than the repository contract; the owner must deploy the reviewed AI API Worker before extraction or review can work.";
+  }
   if (combined.includes("supabase_http_404")) {
-    return "The RIL request reached a missing API resource (HTTP 404). The response does not identify whether the deployed Worker route or a database resource is missing. Verify the deployed Worker/API contract against the current repository before retrying.";
+    return "The RIL Worker route was reached, but a required Supabase REST resource returned HTTP 404. This is a backend database/API resource mismatch, not a document-size limit. Verify migrations 012–013, the required table or RPC, and PostgREST schema exposure/cache.";
   }
   if (combined.includes("ril_source_budget_exceeded_select_fewer_sources")) {
     return "One extraction batch exceeded its provider-call budget (30 chunks or 48,000 source characters). The coordinator normally splits larger selections into bounded calls; a single oversized chunk or an outdated Worker can still trigger this response. Check the deployed Worker version before reducing the whole document.";
