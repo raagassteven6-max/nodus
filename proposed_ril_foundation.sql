@@ -283,6 +283,9 @@ create index ril_reviews_target_history_idx
 create function public.ril_reviews_append_only()
 returns trigger language plpgsql set search_path = '' as $review$
 begin
+  if tg_op = 'TRUNCATE' then
+    raise exception 'RIL review history is append-only' using errcode = '55000';
+  end if;
   if tg_op = 'UPDATE' then
     raise exception 'RIL review history is append-only' using errcode = '55000';
   end if;
@@ -294,6 +297,8 @@ end;
 $review$;
 create trigger ril_reviews_no_mutation before update or delete on public.ril_reviews
   for each row execute function public.ril_reviews_append_only();
+create trigger ril_reviews_no_truncate before truncate on public.ril_reviews
+  for each statement execute function public.ril_reviews_append_only();
 
 -- Keep provenance immutable. A future correction creates a new evidence/knowledge
 -- record and review event; it does not rewrite where existing evidence came from.
@@ -827,7 +832,9 @@ revoke all on public.ril_entities, public.ril_claims, public.ril_relationships,
 grant select on public.ril_entities, public.ril_claims, public.ril_relationships,
                 public.ril_evidence, public.ril_reviews to authenticated;
 grant all on public.ril_entities, public.ril_claims, public.ril_relationships,
-             public.ril_evidence, public.ril_reviews to service_role;
+             public.ril_evidence to service_role;
+revoke all on public.ril_reviews from service_role;
+grant select on public.ril_reviews to service_role;
 
 create policy ril_entities_owner_read on public.ril_entities for select to authenticated
   using (owner_id = (select auth.uid()) and
