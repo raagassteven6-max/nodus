@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeClaimedJob, exceedsTaskLimit, selectTaskBatch } from "./job.mjs";
+import { normalizeClaimedJob, exceedsTaskLimit, selectTaskBatch, isMissingStorageObjectResponse, isExpectedStorageBucket } from "./job.mjs";
 
 const valid = {
   id: "bffed61e-4d44-4064-a790-4fe68250ac4c",
@@ -47,4 +47,26 @@ test("the 100-task document cap is processed in bounded invocation batches", () 
   assert.equal(selectTaskBatch(tasks.slice(15), 15).length, 15);
   assert.equal(selectTaskBatch(tasks.slice(90), 15).length, 10);
   assert.throws(() => selectTaskBatch(tasks, 0), /positive integer limit/);
+});
+
+
+test("Storage NoSuchKey HTTP 400 is recognized only with the exact missing-object payload", () => {
+  assert.equal(isMissingStorageObjectResponse(400, JSON.stringify({
+    statusCode: "404", error: "not_found", message: "Object not found", code: "NoSuchKey",
+  })), true);
+  assert.equal(isMissingStorageObjectResponse(404, ""), true);
+  assert.equal(isMissingStorageObjectResponse(400, JSON.stringify({ statusCode: "404", code: "BucketNotFound" })), false);
+  assert.equal(isMissingStorageObjectResponse(400, JSON.stringify({ statusCode: "403", code: "NoSuchKey" })), false);
+  assert.equal(isMissingStorageObjectResponse(403, JSON.stringify({ statusCode: "404", code: "NoSuchKey" })), false);
+  assert.equal(isMissingStorageObjectResponse(500, JSON.stringify({ statusCode: "404", code: "NoSuchKey" })), false);
+  assert.equal(isMissingStorageObjectResponse(400, "not-json"), false);
+});
+
+test("Storage bucket verification requires exact id and name", () => {
+  assert.equal(isExpectedStorageBucket({ id: "vault", name: "vault" }), true);
+  assert.equal(isExpectedStorageBucket([{ id: "vault", name: "vault" }]), true);
+  assert.equal(isExpectedStorageBucket({ id: "other", name: "vault" }), false);
+  assert.equal(isExpectedStorageBucket({ id: "vault", name: "other" }), false);
+  assert.equal(isExpectedStorageBucket(null), false);
+  assert.equal(isExpectedStorageBucket([{ id: "vault", name: "vault" }, { id: "vault", name: "vault" }]), false);
 });

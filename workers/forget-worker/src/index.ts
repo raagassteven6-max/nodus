@@ -1,5 +1,5 @@
 import { cutSegments } from "./cut.mjs";
-import { normalizeClaimedJob, exceedsTaskLimit, selectTaskBatch } from "./job.mjs";
+import { normalizeClaimedJob, exceedsTaskLimit, selectTaskBatch, isMissingStorageObjectResponse, isExpectedStorageBucket } from "./job.mjs";
 
 interface Env {
   SUPABASE_URL: string;
@@ -146,7 +146,9 @@ async function storageObjectExists(env: Env, key: string): Promise<boolean> {
   }
   if (response.status === 404) return false;
   if (!response.ok) {
-    const detail = (await response.text()).slice(0, 1200);
+    const body = await response.text();
+    if (isMissingStorageObjectResponse(response.status, body)) return false;
+    const detail = body.slice(0, 1200);
     if (response.status === 408 || response.status === 429 || response.status >= 500) {
       throw new RetryableError(`Storage metadata lookup failed (${response.status}): ${detail}`);
     }
@@ -162,7 +164,10 @@ async function deleteStorageObjects(env: Env, keys: string[]): Promise<void> {
 
   // Distinguish a missing object from a missing bucket. A missing object is an
   // idempotent success; a missing bucket or failed metadata lookup is not.
-  await api(env, "/storage/v1/bucket/vault");
+  const bucket = await api(env, "/storage/v1/bucket/vault");
+  if (!isExpectedStorageBucket(bucket, "vault")) {
+    throw new Error("Storage bucket verification returned an unexpected identity for vault");
+  }
   const existing: string[] = [];
   for (const key of unique) {
     if (await storageObjectExists(env, key)) existing.push(key);
