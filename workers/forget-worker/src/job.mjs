@@ -43,3 +43,25 @@ export function selectTaskBatch(tasks, limit) {
   }
   return tasks.slice(0, limit);
 }
+
+
+// Supabase Storage may encode a missing object as HTTP 400 with a JSON
+// statusCode of 404. Only this exact Storage error is an idempotent absence.
+export function isMissingStorageObjectResponse(status, body) {
+  if (status === 404) return true;
+  if (status !== 400 || typeof body !== "string") return false;
+  try {
+    const parsed = JSON.parse(body);
+    return String(parsed?.statusCode) === "404" && parsed?.code === "NoSuchKey";
+  } catch {
+    return false;
+  }
+}
+
+// The object-info endpoint is safe to interpret only after the expected
+// bucket itself has been positively identified.
+export function isExpectedStorageBucket(value, expected = "vault") {
+  const bucket = Array.isArray(value) && value.length === 1 ? value[0] : value;
+  return Boolean(bucket && typeof bucket === "object" &&
+    bucket.id === expected && bucket.name === expected);
+}
