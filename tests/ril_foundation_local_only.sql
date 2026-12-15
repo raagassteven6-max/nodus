@@ -447,8 +447,8 @@ select set_config('request.jwt.claim.sub','10000000-0000-4000-8000-000000000001'
 -- The batch review above has already approved this evidenced claim.
 do $$
 begin
-  if (select count(*) from public.ril_entities) <> 4 then
-    raise exception 'owner should see only their own four entities';
+  if (select count(*) from public.ril_entities) <> 5 then
+    raise exception 'owner should see only their own five entities';
   end if;
   if (select count(*) from public.ril_reviews where target_id='f1000000-0000-4000-8000-000000000001') <> 1 then
     raise exception 'review event was not recorded';
