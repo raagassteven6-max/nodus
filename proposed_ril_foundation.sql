@@ -831,8 +831,8 @@ revoke all on public.ril_entities, public.ril_claims, public.ril_relationships,
 
 grant select on public.ril_entities, public.ril_claims, public.ril_relationships,
                 public.ril_evidence, public.ril_reviews to authenticated;
-grant all on public.ril_entities, public.ril_claims, public.ril_relationships,
-             public.ril_evidence to service_role;
+grant select, insert, update, delete on public.ril_entities, public.ril_claims,
+  public.ril_relationships, public.ril_evidence to service_role;
 revoke all on public.ril_reviews from service_role;
 grant select on public.ril_reviews to service_role;
 
