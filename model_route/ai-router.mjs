@@ -116,7 +116,7 @@ function rankedModels(task, options) {
     .filter((model) => !model.paid || options.dataClass === "synthetic")
     .sort((a, b) => (a.rank[task] ?? 99) - (b.rank[task] ?? 99));
 }
-function providerEligible(env, model, options) {
+export function providerEligible(env, model, options = {}) {
   if (model.provider === "groq" && env.GROQ_ZDR_CONFIRMED !== "true") return false;
   if (model.provider === "openrouter" && !(env.ALLOW_PAID === "true" && options.dataClass === "synthetic")) return false;
   return true;
@@ -152,6 +152,11 @@ export function selectModel(input, options = {}) {
   return { task, candidates: rankedModels(task, options).map(({ id, provider, paid = false }) => ({ model: id, provider, ...(paid ? { paid: true } : {}) })) };
 }
 
+export function availableChatModels(env, options = {}) {
+  return MODEL_REGISTRY.filter((model) => providerEligible(env, model, options) && accountFor(env, model.provider).length > 0)
+    .map(({ id, provider, paid = false, tasks }) => ({ id, provider, paid, tasks }));
+}
+
 export async function chat(env, input, options = {}) {
   const ms = timeoutMs(options);
   const fetchImpl = options.fetch ?? fetch;
@@ -159,19 +164,29 @@ export async function chat(env, input, options = {}) {
   const routing = selectModel(input, options);
   const skipped = [];
   const attempted = new Set();
-  for (const candidate of routing.candidates) {
+  const manual = typeof options.modelId === "string" && options.modelId !== "auto";
+  const selected = manual ? MODEL_REGISTRY.find((item) => item.id === options.modelId) : null;
+  if (manual && !selected) throw Object.assign(new Error("selected_model_unknown"), { code: "selected_model_unknown" });
+  if (manual && !selected.tasks.includes(routing.task)) throw Object.assign(new Error("selected_model_not_supported_for_task"), { code: "selected_model_not_supported_for_task" });
+  const candidates = manual ? [{ model: selected.id, provider: selected.provider, ...(selected.paid ? { paid: true } : {}) }] : routing.candidates;
+  for (const candidate of candidates) {
     if (!providerEligible(env, MODEL_REGISTRY.find((m) => m.id === candidate.model), options)) {
+      if (manual) throw Object.assign(new Error("selected_model_unavailable_policy"), { code: "selected_model_unavailable" });
       skipped.push({ model: candidate.model, reason: candidate.provider === "groq" ? "groq_zdr_not_confirmed" : "paid_fallback_disabled" });
       continue;
     }
     const accounts = accountFor(env, candidate.provider);
     if (!accounts.length) {
+      if (manual) throw Object.assign(new Error("selected_model_provider_unavailable"), { code: "selected_model_unavailable" });
       skipped.push({ model: candidate.model, reason: "provider_credentials_missing" });
       continue;
     }
     for (const account of accounts) {
       const key = cooldownKey(candidate.provider, candidate.model, account.alias);
-      if (isCoolingDown(key)) { skipped.push({ model: candidate.model, account: account.alias, reason: "account_cooldown" }); continue; }
+      if (isCoolingDown(key)) {
+        if (manual) throw Object.assign(new Error("selected_model_rate_limited_retry_later"), { code: "selected_model_rate_limited" });
+        skipped.push({ model: candidate.model, account: account.alias, reason: "account_cooldown" }); continue;
+      }
       const attemptId = `${candidate.provider}:${candidate.model}:${account.alias}`;
       if (attempted.has(attemptId)) continue;
       attempted.add(attemptId);
@@ -189,6 +204,7 @@ export async function chat(env, input, options = {}) {
         markCooldown(key, reason);
         skipped.push({ model: candidate.model, account: account.alias, reason });
         logFailure(logger, candidate.provider, candidate.model, account, reason);
+        if (manual) throw Object.assign(new Error(reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited_retry_later" : "selected_model_request_failed"), { code: reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited" : "selected_model_failed" });
       }
     }
   }
