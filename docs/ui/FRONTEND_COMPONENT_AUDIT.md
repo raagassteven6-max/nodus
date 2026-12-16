@@ -245,3 +245,33 @@ Refreshed this mapping against the current main frontend before changing the Sec
 ### Validation
 
 Route/card/sidebar/title references were reviewed in source. Run repository typecheck, Vitest, production build, direct route/legacy redirect checks, mobile/desktop Lab layout inspection, and staging deployment before claiming release.
+
+
+## Header Settings and Lab Nodusiam direction update — 2026-12-17
+
+Refreshed this audit against current `main` before editing. Reviewed `App` shell/topbar/sidebar nav, the `SettingsPage` route, existing `SettingsIcon` import, and Lab card/page composition.
+
+### Settings entry-point move
+
+- Removed the Settings destination from the sidebar `nav` array so the feature is no longer duplicated in the left navigation.
+- Replaced the topbar's current Search everything icon/button (which only navigated to `/vault` and did not provide global search) with a compact gear icon link to `/settings`.
+- The gear uses the existing `SettingsIcon` import and shared `icon-btn` styles plus a small header-specific CSS class; it has an accessible name and title.
+- Kept the `/settings` route and existing `SettingsPage` component intact: authentication/sign-in/sign-out, service health check, privacy/retrieval status, and appearance summary remain available. No settings controls or auth/backend functions were moved, duplicated, or removed.
+- Kept document-level Sources search and other actual Search usages; only the misleading topbar Search everything control was replaced.
+
+### Lab Nodusiam direction
+
+- Added item 6 to §5 Lab in `FRONTEND_UI_DIRECTION.md`: Nodusiam description identifies the existing Second Brain experience as structured knowledge extraction/review from Vault sources, including evidence, lineage, and human approval, and specifies the Lab card as its entry point.
+- No UI Direction sections were rewritten beyond the requested addition.
+
+### Function/route safety review
+
+- `SettingsPage` remains referenced by the existing `/settings` route.
+- `SettingsIcon` remains used in the header gear.
+- `Search` remains used in actual document search and other existing feature controls; its import is not dead.
+- `navigate` remains used elsewhere in App and was not removed.
+- Settings route behavior and all backend contracts remain unchanged.
+
+### Validation status
+
+Source-level audit confirms topbar gear → `/settings`, sidebar no longer has a Settings item, and the SettingsPage route is retained. Automated typecheck, tests, production build, mobile/desktop inspection, and staging deployment must be verified before release.
