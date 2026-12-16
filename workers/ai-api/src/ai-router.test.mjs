@@ -135,7 +135,7 @@ test("manual model selection never silently falls back after a provider rate lim
 test("private chat model catalog includes only providers with credentials and policy eligibility", async () => {
   const models = availableChatModels({
     GEMINI_API_KEY: "google-key", GROQ_API_KEY: "groq-key",
-    GROQ_ZDR_CONFIRMED: "true", OPENROUTER_API_KEY: "router-key", ALLOW_PAID: "false",
+    GROQ_ZDR_CONFIRMED: "true",
   }, { dataClass: "private" });
   assert.ok(models.some((model) => model.provider === "google"));
   assert.ok(models.some((model) => model.provider === "groq"));
@@ -144,8 +144,8 @@ test("private chat model catalog includes only providers with credentials and po
 test("manual model selection rejects unknown or policy-ineligible models", async () => {
   const input = { messages: [{ role: "user", content: "Hello there." }] };
   await assert.rejects(() => chat({}, input, { modelId: "not-a-model", logger: null }), (error) => error.code === "selected_model_unknown");
-  await assert.rejects(() => chat({ OPENROUTER_API_KEY: "router-key", ALLOW_PAID: "false" }, input, {
-    modelId: "anthropic/claude-haiku-5.5", dataClass: "private", logger: null,
+  await assert.rejects(() => chat({ AWS_BEARER_TOKEN_BEDROCK: "bedrock-token", AWS_BEDROCK_ALLOW_PAID: "false" }, input, {
+    modelId: "aws/nova-micro", dataClass: "private", logger: null,
   }), (error) => error.code === "selected_model_unavailable");
 });
 
