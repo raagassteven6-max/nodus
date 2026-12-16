@@ -796,11 +796,12 @@ async function getApprovedRilContext(env, user, scope, workspaceId) {
 
 function validateResearchCitations(report, sourceCount) {
   let invalid = false;
-  const text = report.replace(/\[(\d+)\]/g, (match, raw) => {
-    const number = Number(raw);
-    if (Number.isInteger(number) && number >= 1 && number <= sourceCount) return match;
+  const text = report.replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (match, raw) => {
+    const numbers = raw.split(",").map((value) => Number(value.trim()));
+    const valid = numbers.filter((number) => Number.isInteger(number) && number >= 1 && number <= sourceCount);
+    if (valid.length === numbers.length) return `[${valid.join(", ")}]`;
     invalid = true;
-    return "[citation unavailable]";
+    return valid.length ? `[${valid.join(", ")}] [citation unavailable]` : "[citation unavailable]";
   });
   return { text, invalid };
 }
