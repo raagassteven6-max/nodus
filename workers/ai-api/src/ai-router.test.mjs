@@ -160,3 +160,61 @@ test("manual model selection rejects unknown or policy-ineligible models", async
     modelId: "anthropic/claude-haiku-5.5", dataClass: "private", logger: null,
   }), (error) => error.code === "selected_model_unavailable");
 });
+
+
+test("OpenRouter free catalog includes every zero-priced free text chat model and excludes incompatible model types", async () => {
+  const data = [
+    { id: "meta-llama/llama-3.2-3b-instruct:free", name: "Llama Free", description: "General chat model", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
+    { id: "perplexity/decider:free", name: "Decider", description: "A decision model for classification", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
+    { id: "scaledown/toolcall:free", name: "Toolcall", description: "Only returns the tool call and never generates text", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
+    { id: "nvidia/embed:free", name: "Embed", description: "Embedding model", architecture: { input_modalities: ["text"], output_modalities: ["embeddings"] }, pricing: { prompt: "0", completion: "0" } },
+    { id: "meta-llama/paid-model", name: "Paid", description: "General chat model", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0.01", completion: "0.02" } },
+    { id: "meta-llama/no-suffix", name: "Zero price but funded account required", description: "General chat model", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
+  ];
+  const models = await fetchOpenRouterFreeModels({ OPENROUTER_API_KEY: "test-key" }, {
+    fetch: async (url, init) => {
+      assert.ok(String(url).includes("/api/v1/models"));
+      assert.equal(init.headers.authorization, "Bearer test-key");
+      return Response.json({ data });
+    },
+  });
+  assert.deepEqual(models.map((model) => model.id), ["meta-llama/llama-3.2-3b-instruct:free"]);
+});
+
+test("OpenRouter free models are visible but disabled for private Vault data", async () => {
+  const openRouterModels = [{ id: "meta-llama/llama-3.2-3b-instruct:free", provider: "openrouter", tasks: ["conversation"] }];
+  const models = availableChatModels({ OPENROUTER_API_KEY: "test-key", ALLOW_PAID: "false" }, { dataClass: "private", openRouterModels });
+  assert.equal(models.length, 1);
+  assert.equal(models[0].available, false);
+  assert.match(models[0].unavailableReason, /synthetic data/i);
+});
+
+test("manual OpenRouter free model is directly routed only when synthetic-data policy is enabled", async () => {
+  const calls = [];
+  const selected = { id: "meta-llama/llama-3.2-3b-instruct:free", provider: "openrouter", tasks: ["conversation"] };
+  const result = await chat({ OPENROUTER_API_KEY: "test-key", ALLOW_PAID: "true" }, {
+    messages: [{ role: "user", content: "Hello there." }],
+  }, {
+    modelId: selected.id, openRouterModels: [selected], dataClass: "synthetic", logger: null,
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), body: JSON.parse(init.body) });
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "free model response" } }] });
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.model, selected.id);
+  assert.equal(result.provider, "openrouter");
+  assert.equal(result.model, selected.id);
+});
+
+test("manual OpenRouter free model is rejected for private data without making a provider call", async () => {
+  let calls = 0;
+  const selected = { id: "meta-llama/llama-3.2-3b-instruct:free", provider: "openrouter", tasks: ["conversation"] };
+  await assert.rejects(() => chat({ OPENROUTER_API_KEY: "test-key", ALLOW_PAID: "true" }, {
+    messages: [{ role: "user", content: "Hello there." }],
+  }, {
+    modelId: selected.id, openRouterModels: [selected], dataClass: "private", logger: null,
+    fetch: async () => { calls++; return Response.json({ choices: [{ message: { content: "must not happen" } }] }); },
+  }), (error) => error.code === "selected_model_unavailable");
+  assert.equal(calls, 0);
+});
