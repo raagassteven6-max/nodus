@@ -176,6 +176,7 @@ export async function fetchOpenRouterFreeModels(env, options = {}) {
         const promptPrice = Number(item?.pricing?.prompt);
         const completionPrice = Number(item?.pricing?.completion);
         return id.length > 0 && input.includes("text") && output.includes("text") &&
+          item?.pricing?.prompt != null && item?.pricing?.completion != null &&
           promptPrice === 0 && completionPrice === 0 &&
           !/(decision model|behavior scoring|scoring model|rerank|embedding|transcri|text.to.speech|only returns the tool call|never generates text)/i.test(description);
       })
