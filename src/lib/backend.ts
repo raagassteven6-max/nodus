@@ -14,7 +14,7 @@ export type ForgetStatus = { documentId: string; jobId: string; status: "queued"
 export type ForgetReview = { id: string; message_id: string; action: string; origin: "retrieved" | "derived"; status: "awaiting_review"; created_at: string; content: string };
 export type Conversation = { id: string; title: string | null; workspace_id: string | null; created_at: string; last_activity_at?: string; former_workspace_name?: string | null; workspace_deleted_at?: string | null };
 export type Message = { id: string; role: "user" | "assistant"; content: string; status: string; created_at: string; provider?: string | null; model?: string | null; citations?: Citation[] };
-export type ChatModel = { id: string; provider: string; name?: string; paid?: boolean; freeTier?: boolean; tasks: string[]; available?: boolean; unavailableReason?: string };
+export type ChatModel = { id: string; provider: string; name?: string; paid?: boolean; costClass?: "free_tier" | "credit_backed"; price?: string; tasks: string[]; available?: boolean; unavailableReason?: string };
 export type Citation = { citation: number; documentId: string; chunkId: string; pageStart: number | null; pageEnd: number | null; headingPath: string | null; documentTitle?: string; originalFilename?: string };
 
 export async function requireClient() {

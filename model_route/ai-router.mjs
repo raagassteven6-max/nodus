@@ -11,8 +11,6 @@
  */
 const GOOGLE_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
-const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
-const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models?output_modalities=text&input_modalities=text";
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 30_000;
 const EMBEDDING_DIMENSIONS = 768;
@@ -32,7 +30,13 @@ const MODEL_REGISTRY = Object.freeze([
   { id: "openai/gpt-oss-20b", provider: "groq", tasks: ["conversation", "qa", "summarization", "extraction"], rank: { conversation: 3, qa: 4, summarization: 3, extraction: 2 } },
   { id: "minimaxai/minimax-m2.7", provider: "groq", tasks: ["reasoning", "document_analysis", "summarization"], rank: { reasoning: 3, document_analysis: 3, summarization: 4 } },
   { id: "meta-models/muse-spark-open", provider: "groq", tasks: ["conversation", "reasoning", "qa"], rank: { conversation: 4, reasoning: 4, qa: 5 } },
-  { id: "anthropic/claude-haiku-5.5", provider: "openrouter", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 5, qa: 6, reasoning: 5, document_analysis: 5, summarization: 5, extraction: 5 }, paid: true },
+  { id: "aws/nova-micro", name: "Amazon Nova Micro", provider: "aws-bedrock", bedrockModelId: "apac.amazon.nova-micro-v1:0", tasks: ["conversation", "qa", "summarization", "extraction"], rank: { conversation: 6, qa: 6, summarization: 6, extraction: 6 }, paid: true, costClass: "credit_backed", price: "$0.042 in / $0.168 out per 1M tokens" },
+  { id: "aws/nova-lite", name: "Amazon Nova Lite", provider: "aws-bedrock", bedrockModelId: "apac.amazon.nova-lite-v1:0", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 7, qa: 7, reasoning: 8, document_analysis: 8, summarization: 7, extraction: 7 }, paid: true, costClass: "credit_backed", price: "$0.072 in / $0.288 out per 1M tokens" },
+  { id: "aws/nemotron-nano-3-30b", name: "NVIDIA Nemotron Nano 3 30B", provider: "aws-bedrock", bedrockModelId: "nvidia.nemotron-nano-3-30b", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 8, qa: 8, reasoning: 5, document_analysis: 6, summarization: 8, extraction: 6 }, paid: true, costClass: "credit_backed", price: "$0.070 in / $0.290 out per 1M tokens" },
+  { id: "aws/gpt-oss-20b", name: "OpenAI gpt-oss-20b", provider: "aws-bedrock", bedrockModelId: "openai.gpt-oss-20b-1:0", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 9, qa: 9, reasoning: 6, document_analysis: 7, summarization: 9, extraction: 8 }, paid: true, costClass: "credit_backed", price: "$0.080 in / $0.360 out per 1M tokens" },
+  { id: "aws/glm-4.7-flash", name: "Z.AI GLM 4.7 Flash", provider: "aws-bedrock", bedrockModelId: "zai.glm-4.7-flash", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 10, qa: 10, reasoning: 7, document_analysis: 9, summarization: 10, extraction: 9 }, paid: true, costClass: "credit_backed", price: "$0.080 in / $0.480 out per 1M tokens" },
+  { id: "aws/ministral-14b", name: "Mistral Ministral 14B 3.0", provider: "aws-bedrock", bedrockModelId: "mistral.ministral-3-14b-instruct", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 11, qa: 11, reasoning: 9, document_analysis: 10, summarization: 11, extraction: 10 }, paid: true, costClass: "credit_backed", price: "$0.240 in / $0.240 out per 1M tokens" },
+  { id: "aws/qwen3-next-80b", name: "Qwen3 Next 80B A3B", provider: "aws-bedrock", bedrockModelId: "qwen.qwen3-next-80b-a3b", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 12, qa: 12, reasoning: 10, document_analysis: 11, summarization: 12, extraction: 11 }, paid: true, costClass: "credit_backed", serviceTier: "flex", price: "Flex $0.090 in / $0.720 out per 1M tokens" },
 ]);
 const EMBEDDING_MODELS = Object.freeze(["gemini-embedding-2", "gemini-embedding-001"]);
 
@@ -98,8 +102,9 @@ function geminiAccounts(env) {
 }
 function accountFor(env, provider) {
   if (provider === "google") return geminiAccounts(env);
-  if (provider === "groq") return env.GROQ_API_KEY ? [{ name: "GROQ_API_KEY", key: env.GROQ_API_KEY, alias: "groq-primary" }] : [];
-  if (provider === "openrouter") return env.OPENROUTER_API_KEY ? [{ name: "OPENROUTER_API_KEY", key: env.OPENROUTER_API_KEY, alias: "openrouter-primary" }] : [];
+  if (provider === "groq") return ["GROQ_API_KEY", "GROQ_API_KEY_2"].filter((name) => typeof env[name] === "string" && env[name].trim()).map((name, index) => ({ name, key: env[name].trim(), alias: index === 0 ? "groq-primary" : "groq-secondary" }));
+  if (provider === "aws-bedrock") return typeof env.AWS_BEARER_TOKEN_BEDROCK === "string" && env.AWS_BEARER_TOKEN_BEDROCK.trim()
+    ? [{ name: "AWS_BEARER_TOKEN_BEDROCK", key: env.AWS_BEARER_TOKEN_BEDROCK.trim(), alias: "aws-bedrock-api-key" }] : [];
   return [];
 }
 function taskFor(input, options) {
@@ -114,12 +119,11 @@ function taskFor(input, options) {
 }
 function rankedModels(task, options) {
   return MODEL_REGISTRY.filter((model) => model.tasks.includes(task))
-    .filter((model) => !model.paid || options.dataClass === "synthetic")
     .sort((a, b) => (a.rank[task] ?? 99) - (b.rank[task] ?? 99));
 }
 export function providerEligible(env, model, options = {}) {
   if (model.provider === "groq" && env.GROQ_ZDR_CONFIRMED !== "true") return false;
-  if (model.provider === "openrouter" && !(env.ALLOW_PAID === "true" && options.dataClass === "synthetic")) return false;
+  if (model.provider === "aws-bedrock" && env.AWS_BEDROCK_ALLOW_PAID === "false") return false;
   return true;
 }
 function cooldownKey(provider, model, account) { return `${provider}:${model}:${account}`; }
@@ -137,10 +141,36 @@ async function callGoogleChat(account, model, input, fetchImpl, ms) {
     method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": account.key }, body: JSON.stringify(body),
   }, ms));
 }
-async function callOpenAiCompatible(url, account, model, input, fetchImpl, ms, paid = false) {
-  const body = { model, messages: openAiMessages(input), ...(paid ? { max_tokens: PAID_MAX_TOKENS } : {}) };
+async function callOpenAiCompatible(url, account, model, input, fetchImpl, ms) {
+  const body = { model, messages: openAiMessages(input), max_tokens: PAID_MAX_TOKENS };
   return openAiText(await requestJson(fetchImpl, url, {
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${account.key}` }, body: JSON.stringify(body),
+  }, ms));
+}
+function bedrockText(body) {
+  const message = body?.output?.message;
+  const text = Array.isArray(message?.content) ? message.content.filter((part) => typeof part?.text === "string").map((part) => part.text).join("") : "";
+  if (body?.stopReason === "guardrail_intervened" || body?.stopReason === "content_filtered") throw new Error("blocked_response");
+  if (!text.trim()) throw new Error("empty_response");
+  return text;
+}
+async function callBedrockConverse(account, model, input, fetchImpl, ms, env) {
+  const region = typeof env.AWS_BEDROCK_REGION === "string" && env.AWS_BEDROCK_REGION.trim() ? env.AWS_BEDROCK_REGION.trim() : "ap-northeast-1";
+  const messages = messagesFor(input).map((message) => ({
+    role: message.role === "model" ? "assistant" : message.role,
+    content: [{ text: message.content }],
+  }));
+  const body = {
+    messages,
+    inferenceConfig: { maxTokens: PAID_MAX_TOKENS },
+    ...(model.serviceTier ? { serviceTier: { type: model.serviceTier } } : {}),
+    ...(typeof input.system === "string" && input.system.trim() ? { system: [{ text: input.system }] } : {}),
+  };
+  const url = `https://bedrock-runtime.${region}.amazonaws.com/model/${model.bedrockModelId}/converse`;
+  return bedrockText(await requestJson(fetchImpl, url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${account.key}` },
+    body: JSON.stringify(body),
   }, ms));
 }
 function logFailure(logger, provider, model, account, reason) {
@@ -153,56 +183,13 @@ export function selectModel(input, options = {}) {
   return { task, candidates: rankedModels(task, options).map(({ id, provider, paid = false }) => ({ model: id, provider, ...(paid ? { paid: true } : {}) })) };
 }
 
-export async function fetchOpenRouterFreeModels(env, options = {}) {
-  const account = accountFor(env, "openrouter")[0];
-  if (!account) return [];
-  const fetchImpl = options.fetch ?? fetch;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort("OpenRouter catalog timeout"), options.timeoutMs ?? 7000);
-  try {
-    const response = await fetchImpl(OPENROUTER_MODELS_URL, {
-      method: "GET",
-      headers: { authorization: `Bearer ${account.key}`, accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!response?.ok) return [];
-    const payload = await response.json();
-    return (Array.isArray(payload?.data) ? payload.data : [])
-      .filter((item) => {
-        const id = typeof item?.id === "string" ? item.id : "";
-        const input = item?.architecture?.input_modalities ?? [];
-        const output = item?.architecture?.output_modalities ?? [];
-        const description = String(item?.description ?? "").toLowerCase();
-        const promptPrice = Number(item?.pricing?.prompt);
-        const completionPrice = Number(item?.pricing?.completion);
-        return id.length > 0 && input.includes("text") && output.includes("text") &&
-          item?.pricing?.prompt != null && item?.pricing?.completion != null &&
-          promptPrice === 0 && completionPrice === 0 &&
-          !/(decision model|behavior scoring|scoring model|rerank|embedding|transcri|text.to.speech|only returns the tool call|never generates text)/i.test(description);
-      })
-      .map((item) => ({
-        id: item.id, provider: "openrouter", paid: false, freeTier: item.id.endsWith(":free"),
-        name: typeof item.name === "string" ? item.name : item.id,
-        contextLength: Number.isFinite(item.context_length) ? item.context_length : null,
-        tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"],
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export function availableChatModels(env, options = {}) {
-  const fixed = MODEL_REGISTRY.filter((model) => providerEligible(env, model, options) && accountFor(env, model.provider).length > 0)
-    .map(({ id, provider, paid = false, tasks }) => ({ id, provider, paid, tasks, available: true }));
-  const dynamic = (options.openRouterModels ?? []).map((model) => ({
-    id: model.id, provider: "openrouter", paid: false, name: model.name, freeTier: model.freeTier, tasks: model.tasks,
-    available: providerEligible(env, model, options) && accountFor(env, "openrouter").length > 0,
-    unavailableReason: options.dataClass === "private" ? "OpenRouter is restricted to synthetic data by the current privacy policy." : undefined,
-  }));
-  return [...fixed, ...dynamic];
+  return MODEL_REGISTRY
+    .filter((model) => providerEligible(env, model, options) && accountFor(env, model.provider).length > 0)
+    .map(({ id, name, provider, paid = false, tasks, costClass, price }) => ({
+      id, name: name ?? id, provider, paid, costClass: costClass ?? "free_tier",
+      ...(price ? { price } : {}), tasks, available: true,
+    }));
 }
 
 export async function chat(env, input, options = {}) {
@@ -213,16 +200,15 @@ export async function chat(env, input, options = {}) {
   const skipped = [];
   const attempted = new Set();
   const manual = typeof options.modelId === "string" && options.modelId !== "auto";
-  const selected = manual ? (MODEL_REGISTRY.find((item) => item.id === options.modelId) ?? (options.openRouterModels ?? []).find((item) => item.id === options.modelId)) : null;
+  const selected = manual ? MODEL_REGISTRY.find((item) => item.id === options.modelId) : null;
   if (manual && !selected) throw Object.assign(new Error("selected_model_unknown"), { code: "selected_model_unknown" });
   if (manual && !selected.tasks.includes(routing.task)) throw Object.assign(new Error("selected_model_not_supported_for_task"), { code: "selected_model_not_supported_for_task" });
   const candidates = manual ? [{ model: selected.id, provider: selected.provider, ...(selected.paid ? { paid: true } : {}) }] : routing.candidates;
   for (const candidate of candidates) {
-    const candidateModel = MODEL_REGISTRY.find((model) => model.id === candidate.model) ??
-      (options.openRouterModels ?? []).find((model) => model.id === candidate.model);
+    const candidateModel = MODEL_REGISTRY.find((model) => model.id === candidate.model);
     if (!providerEligible(env, candidateModel, options)) {
       if (manual) throw Object.assign(new Error("selected_model_unavailable_policy"), { code: "selected_model_unavailable" });
-      skipped.push({ model: candidate.model, reason: candidate.provider === "groq" ? "groq_zdr_not_confirmed" : "paid_fallback_disabled" });
+      skipped.push({ model: candidate.model, reason: candidate.provider === "groq" ? "groq_zdr_not_confirmed" : "aws_paid_fallback_disabled" });
       continue;
     }
     const accounts = accountFor(env, candidate.provider);
@@ -234,7 +220,7 @@ export async function chat(env, input, options = {}) {
     for (const account of accounts) {
       const key = cooldownKey(candidate.provider, candidate.model, account.alias);
       if (isCoolingDown(key)) {
-        if (manual) throw Object.assign(new Error("selected_model_rate_limited_retry_later"), { code: "selected_model_rate_limited" });
+        if (manual && account === accounts.at(-1)) throw Object.assign(new Error("selected_model_rate_limited_retry_later"), { code: "selected_model_rate_limited" });
         skipped.push({ model: candidate.model, account: account.alias, reason: "account_cooldown" }); continue;
       }
       const attemptId = `${candidate.provider}:${candidate.model}:${account.alias}`;
@@ -243,18 +229,20 @@ export async function chat(env, input, options = {}) {
       try {
         const text = candidate.provider === "google"
           ? await callGoogleChat(account, candidate.model, input, fetchImpl, ms)
-          : await callOpenAiCompatible(candidate.provider === "groq" ? GROQ_CHAT_URL : OPENROUTER_CHAT_URL, account, candidate.model, input, fetchImpl, ms, candidate.paid);
+          : candidate.provider === "groq"
+            ? await callOpenAiCompatible(GROQ_CHAT_URL, account, candidate.model, input, fetchImpl, ms)
+            : await callBedrockConverse(account, candidateModel, input, fetchImpl, ms, env);
         return {
           text, provider: candidate.provider, model: candidate.model, task: routing.task,
           account: account.alias, skipped,
-          ...(candidate.paid ? { paid: true } : {}),
+          ...(candidate.paid ? { paid: true, costClass: candidateModel.costClass ?? "paid" } : { costClass: "free_tier" }),
         };
       } catch (error) {
         const reason = safeReason(error);
         markCooldown(key, reason);
         skipped.push({ model: candidate.model, account: account.alias, reason });
         logFailure(logger, candidate.provider, candidate.model, account, reason);
-        if (manual) throw Object.assign(new Error(reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited_retry_later" : "selected_model_request_failed"), { code: reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited" : "selected_model_failed" });
+        if (manual && account === accounts.at(-1)) throw Object.assign(new Error(reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited_retry_later" : "selected_model_request_failed"), { code: reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited" : "selected_model_failed" });
       }
     }
   }
@@ -336,11 +324,11 @@ export const routerModels = Object.freeze({
   chat: Object.freeze({
     google: Object.freeze(MODEL_REGISTRY.filter((item) => item.provider === "google").map((item) => item.id)),
     groq: Object.freeze(MODEL_REGISTRY.filter((item) => item.provider === "groq").map((item) => item.id)),
-    paid: MODEL_REGISTRY.find((item) => item.paid)?.id,
+    awsBedrock: Object.freeze(MODEL_REGISTRY.filter((item) => item.provider === "aws-bedrock").map((item) => item.id)),
   }),
   tasks: Object.freeze(["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"]),
   registry: MODEL_REGISTRY,
   embeddings: EMBEDDING_MODELS,
   embeddingDimensions: EMBEDDING_DIMENSIONS,
-  credentialPattern: "GEMINI_API_KEY or GEMINI_API_KEY_1, GEMINI_API_KEY_2, ...",
+  credentialPattern: "Gemini/Groq free-tier keys; AWS_BEARER_TOKEN_BEDROCK for credit-backed/paid fallback",
 });
