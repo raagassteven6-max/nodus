@@ -1,4 +1,4 @@
-import { chat, embed, embedBatch, availableChatModels, routerModels } from "../../../model_route/ai-router.mjs";
+import { chat, embed, embedBatch, availableChatModels } from "../../../model_route/ai-router.mjs";
 import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
 import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
