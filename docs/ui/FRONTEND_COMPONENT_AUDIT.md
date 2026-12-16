@@ -275,3 +275,21 @@ Refreshed this audit against current `main` before editing. Reviewed `App` shell
 ### Validation status
 
 Source-level audit confirms topbar gear → `/settings`, sidebar no longer has a Settings item, and the SettingsPage route is retained. Automated typecheck, tests, production build, mobile/desktop inspection, and staging deployment must be verified before release.
+
+
+## Sidebar/drawer removal and Nodus header mark — 2026-12-17
+
+Refreshed against `main` and the current App shell before removal. The prior sidebar was legacy navigation/profile chrome; Vault / Chat / Lab are already the primary navigation and Settings remains available from the header gear.
+
+### Change map
+
+- Removed the entire sidebar/drawer markup and its legacy Home / Conversations / Vault / Workspaces / Research navigation array.
+- Removed the three-line mobile hamburger, drawer close button, drawer-open state, and overlay scrim.
+- Placed the existing blue square `n` Nodus brand mark at the left side of the topbar as a link to the default Chat route. This is a temporary mark while the new icon design is in progress; no new logo asset was fabricated.
+- Removed drawer-only CSS and mobile drawer rules; set the main area to full viewport width and centered the floating Vault / Chat / Lab navigation against the full app viewport.
+- Preserved top-level Vault / Chat / Lab navigation, Settings gear and route, connection status, auth session initialization, sign-out function on Settings, all page routes, conversation history controls, and existing feature/backend logic.
+- Kept `/home` and `/conversations` routes/components available for direct navigation and existing in-feature links; no feature page or backend operation was deleted.
+
+### Validation status
+
+Source-level markup/import/CSS changes reviewed. Automated typecheck, Vitest, production build, CI, staging deployment, and browser/mobile layout verification remain to be confirmed before calling this released.
