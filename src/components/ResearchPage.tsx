@@ -188,7 +188,7 @@ export function ResearchPage() {
                 <option value="GQ-KEY2">GQ-KEY2 · Second account</option>
                 <option value="GQ-KEY3">GQ-KEY3 · Third account</option>
               </select>
-              <small>Exact account selection. No key rotation or account fallback.</small>
+              <small>Selected account is used exactly as chosen. No key rotation or fallback.</small>
             </label>
           )}
           <label className="workspace-field">
