@@ -1082,7 +1082,7 @@ test("Research returns a scoped report, sanitizes invalid citations, and never c
     const response = await worker.fetch(new Request("https://api.example.test/v1/research", {
       method: "POST",
       headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
-      body: JSON.stringify({ instruction: "Investigate how this subject developed.", scope: "vault", length: "standard" }),
+      body: JSON.stringify({ instruction: "Investigate how this subject developed.", modelId: "gemini-3.8-flash", scope: "vault", length: "standard" }),
     }), { ...env, GEMINI_API_KEY: "google-key", AWS_BEARER_TOKEN_BEDROCK: "bedrock-token", GROQ_API_KEY: "groq-key", GROQ_ZDR_CONFIRMED: "true" });
     assert.equal(response.status, 200);
     const payload = await response.json();
@@ -1199,5 +1199,60 @@ test("Research brings approved RIL evidence into the same-scope source ledger", 
     assert.ok(scopeQueries.every(call => call.query.get("owner_id") === `eq.${ownerId}`));
     assert.ok(scopeQueries.every(call => call.query.get("scope_type") === "eq.vault"));
     assert.ok(scopeQueries.every(call => call.query.get("workspace_id") === "is.null"));
+  } finally { globalThis.fetch = original; }
+});
+
+
+test("Research uses an explicitly selected AWS Bedrock model and reports credit-backed cost", async () => {
+  const original = globalThis.fetch;
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : null, headers: init.headers ?? {} });
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname.includes("/models/gemini-embedding-2:embedContent")) return Response.json({ embedding: { values: Array(768).fill(0.1) } });
+    if (parsed.pathname === "/rest/v1/rpc/search_chunks_vector" || parsed.pathname === "/rest/v1/rpc/search_chunks_keyword") return Response.json([]);
+    if (["/rest/v1/ril_entities", "/rest/v1/ril_claims", "/rest/v1/ril_relationships"].includes(parsed.pathname)) return Response.json([]);
+    if (parsed.hostname.startsWith("bedrock-runtime.")) {
+      assert.match(parsed.pathname, /\/model\/apac\.amazon\.nova-micro-v1:0\/converse$/);
+      assert.equal(init.headers.authorization, "Bearer bedrock-test-token");
+      assert.equal(JSON.parse(init.body).inferenceConfig.maxTokens, 1536);
+      return Response.json({ output: { message: { content: [{ text: "## Source-established\\nNo source evidence was retrieved.\\n\\n## General context\\nA clearly labeled background note." }] } }, stopReason: "end_turn" });
+    }
+    throw new Error("unexpected_selected_aws_research_route_" + parsed.pathname);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/research", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ instruction: "Investigate the subject.", modelId: "aws/nova-micro", scope: "vault", length: "standard" }),
+    }), { ...env, AWS_BEARER_TOKEN_BEDROCK: "bedrock-test-token", GEMINI_API_KEY: "google-key" });
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.provider, "aws-bedrock");
+    assert.equal(payload.model, "aws/nova-micro");
+    assert.equal(payload.costClass, "credit_backed");
+    assert.equal(calls.filter(call => call.url.includes("bedrock-runtime")).length, 1);
+    assert.equal(calls.some(call => call.url.includes("generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent")), false);
+  } finally { globalThis.fetch = original; }
+});
+
+test("Research rejects missing or Auto model selection instead of choosing automatically", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (new URL(String(url)).pathname === "/auth/v1/user") return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    throw new Error("model_validation_must_precede_retrieval");
+  };
+  try {
+    for (const modelId of [undefined, "auto"]) {
+      const response = await worker.fetch(new Request("https://api.example.test/v1/research", {
+        method: "POST",
+        headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+        body: JSON.stringify({ instruction: "Investigate.", modelId, scope: "vault" }),
+      }), env);
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: "research_model_required" });
+    }
   } finally { globalThis.fetch = original; }
 });
