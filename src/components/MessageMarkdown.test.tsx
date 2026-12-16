@@ -59,4 +59,24 @@ const answer: string = "hello";
     expect(html).toContain("[1]");
     expect(html).not.toContain("citation-mark");
   });
+
+  it("renders GFM task lists and safe external links", () => {
+    const html = renderToStaticMarkup(
+      <MessageMarkdown content={`- [x] Evidence checked\n- [ ] Follow-up needed\n\n[Source](https://example.com)`} />
+    );
+    expect(html).toContain('type="checkbox"');
+    expect(html).toContain('href="https://example.com"');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).toContain('target="_blank"');
+  });
+
+  it("handles an unfinished streaming fence without breaking the message tree", () => {
+    const html = renderToStaticMarkup(
+      <MessageMarkdown content={`## Partial answer\n\nThe result is **still arriving**.\n\n${"```"}json\n{"status":"pending"}`} />
+    );
+    expect(html).toContain("<h2>");
+    expect(html).toContain("<strong>still arriving</strong>");
+    expect(html).toContain("<pre");
+    expect(html).toContain("pending");
+  });
 });
