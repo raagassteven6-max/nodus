@@ -62,7 +62,7 @@ const answer: string = "hello";
 
   it("renders GFM task lists and safe external links", () => {
     const html = renderToStaticMarkup(
-      <MessageMarkdown content={"- [x] Evidence checked\\n- [ ] Follow-up needed\\n\\n[Source](https://example.com)"} />
+      <MessageMarkdown content={`- [x] Evidence checked\n- [ ] Follow-up needed\n\n[Source](https://example.com)`} />
     );
     expect(html).toContain('type="checkbox"');
     expect(html).toContain('href="https://example.com"');
@@ -72,7 +72,7 @@ const answer: string = "hello";
 
   it("handles an unfinished streaming fence without breaking the message tree", () => {
     const html = renderToStaticMarkup(
-      <MessageMarkdown content={"## Partial answer\\n\\nThe result is **still arriving**.\\n\\n\x60\x60\x60json\\n{\\"status\\":\\"pending\\"}"} />
+      <MessageMarkdown content={`## Partial answer\n\nThe result is **still arriving**.\n\n${"```"}json\n{"status":"pending"}`} />
     );
     expect(html).toContain("<h2>");
     expect(html).toContain("<strong>still arriving</strong>");
