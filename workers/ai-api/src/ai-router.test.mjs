@@ -264,13 +264,33 @@ test("Bedrock paid fallback can be explicitly disabled without affecting free pr
   assert.equal(models.some((model) => model.provider === "aws-bedrock"), false);
 });
 
-test("manual Groq account selection maps each selector to its exact secret and honors the model", async () => {
+test("Groq secondary key is tried when the primary key is rate-limited", async () => {
+  const keys = [];
+  const result = await chat({ GROQ_API_KEY: "primary", GROQ_API_KEY_2: "secondary", GROQ_ZDR_CONFIRMED: "true" }, {
+    messages: [{ role: "user", content: "Hello there." }],
+  }, {
+    modelId: "meta-models/muse-spark-open", logger: null,
+    fetch: async (_url, init) => {
+      keys.push(new Headers(init.headers).get("authorization"));
+      if (keys.length === 1) return new Response("rate limited", { status: 429 });
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "secondary worked" } }] });
+    },
+  });
+  assert.equal(result.text, "secondary worked");
+  assert.equal(result.model, "meta-models/muse-spark-open");
+  assert.deepEqual(keys, ["Bearer primary", "Bearer secondary"]);
+  assert.equal(result.account, "groq-secondary");
+});
+
+
+
+test("Research manual Groq account selection maps each selector to its exact secret and honors the selected model", async () => {
   const cases = [
-    ["GQ-KEY1", "primary-test", "GROQ_API_KEY"],
-    ["GQ-KEY2", "secondary-test", "GROQ_API_KEY_2"],
-    ["GQ-KEY3", "tertiary-test", "GROQ_API_KEY_3"],
+    ["GQ-KEY1", "primary-test"],
+    ["GQ-KEY2", "secondary-test"],
+    ["GQ-KEY3", "tertiary-test"],
   ];
-  for (const [groqAccountId, expectedKey, binding] of cases) {
+  for (const [groqAccountId, expectedKey] of cases) {
     const calls = [];
     const result = await chat({
       GROQ_API_KEY: "primary-test", GROQ_API_KEY_2: "secondary-test",
@@ -288,11 +308,10 @@ test("manual Groq account selection maps each selector to its exact secret and h
     assert.equal(calls[0].auth, `Bearer ${expectedKey}`);
     assert.equal(calls[0].body.model, "openai/gpt-oss-20b");
     assert.equal(calls[0].url, "https://api.groq.com/openai/v1/chat/completions");
-    assert.ok(["GROQ_API_KEY", "GROQ_API_KEY_2", "GROQ_API_KEY_3"].includes(binding));
   }
 });
 
-test("missing selected Groq account fails closed without trying another key or provider", async () => {
+test("Research missing selected Groq key fails closed without trying another account or provider", async () => {
   const calls = [];
   await assert.rejects(() => chat({
     GROQ_API_KEY: "primary-test", GROQ_API_KEY_3: "tertiary-test",

@@ -833,7 +833,7 @@ async function handleResearch(request, env, user) {
   const includeSuggestions = body.includeSuggestions === true;
   const modelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
   const groqAccountId = body.groqAccountId;
-  const isGroqModel = modelId.startsWith("openai/") || modelId.startsWith("qwen/") || modelId.startsWith("meta-models/") || modelId.startsWith("minimaxai/");
+  const isGroqModel = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"].includes(modelId);
   if (isGroqModel && !["GQ-KEY1", "GQ-KEY2", "GQ-KEY3"].includes(groqAccountId)) throw new HttpError(400, "research_groq_account_required");
   if (!isGroqModel && groqAccountId !== undefined) throw new HttpError(400, "research_groq_account_not_applicable");
   if (typeof instruction !== "string" || !instruction.trim() || instruction.length > RESEARCH_MAX_INSTRUCTION_CHARS) {

@@ -136,8 +136,10 @@ function accountFor(env, provider, selectedAccount) {
       const key = env[selected.name];
       return typeof key === "string" && key.trim() ? [{ ...selected, key: key.trim() }] : [];
     }
-    return Object.entries(bindings).map(([alias, item]) => ({ ...item, key: env[item.name] }))
-      .filter(item => typeof item.key === "string" && item.key.trim());
+    return [
+      { name: "GROQ_API_KEY", key: env.GROQ_API_KEY, alias: "groq-primary" },
+      { name: "GROQ_API_KEY_2", key: env.GROQ_API_KEY_2, alias: "groq-secondary" },
+    ].filter(item => typeof item.key === "string" && item.key.trim());
   }
   if (provider === "aws-bedrock") return typeof env.AWS_BEARER_TOKEN_BEDROCK === "string" && env.AWS_BEARER_TOKEN_BEDROCK.trim()
     ? [{ name: "AWS_BEARER_TOKEN_BEDROCK", key: env.AWS_BEARER_TOKEN_BEDROCK.trim(), alias: "aws-bedrock-api-key" }] : [];
