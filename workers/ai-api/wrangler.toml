@@ -12,7 +12,7 @@ ALLOWED_ORIGINS = "https://nodus.stevenedwardraagas.workers.dev"
 WORKER_LEASE_SECONDS = "300"
 MAX_UPLOAD_BYTES = "26214400"
 MAX_EXTRACTED_CHARS = "5000000"
-GROQ_ZDR_CONFIRMED = "false"
+GROQ_ZDR_CONFIRMED = "true"
 ALLOW_PAID = "false"
 
 [observability]
