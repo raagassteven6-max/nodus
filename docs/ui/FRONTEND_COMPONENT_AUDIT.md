@@ -180,3 +180,29 @@ If dependency installation or execution is unavailable in the working environmen
 Branch `feat/ui-phase-one` introduces the mobile-responsive primary product tab strip (Vault / Chat / Lab), routes `/` to the existing new-chat route, and adds a Lab landing page with Research and Workspace-linked Written Content entry points plus non-interactive Coming Soon cards for Audio Overview, Slide Deck, and Mind Map. Existing route handlers, ChatPage model/provider/Groq-account controls, backend imports and ResearchPage integration are retained. The existing Vault and Workspace pages remain the underlying sources/workspace destinations; no duplicate storage or backend contract was introduced. Theme remains provisional and new layout styling uses CSS variables/pure CSS.
 
 **Validation status:** source changes committed to the feature branch; automated typecheck/build, runtime route/interaction checks, and staging deployment must be confirmed by CI/deployment before this phase is considered shipped. Do not interpret this note as a successful runtime test or deployment claim.
+
+
+## Vault UI split implementation audit — 2026-12-17
+
+Refreshed against main after PR #47 and checked the Vault route/page responsibilities before moving UI.
+
+### Route mapping after Vault split
+
+- `/vault` → `VaultHubPage`: two destination cards only, Sources and Workspaces. Counts use existing `listDocuments` and `listWorkspaces` read calls.
+- `/vault/sources` → existing `VaultPage`: canonical source list, search, upload flow, status display, Forget-review queue, and existing backend calls. This is a route move, not a replacement library.
+- `/vault/workspaces` → `WorkspaceIndexPage`: lists every workspace from existing `listWorkspaces`, links to existing `/workspaces/:id` details, and creates using existing `createWorkspace`.
+- `/vault/:documentId` → existing `DocumentPage`: explicit static Vault routes are registered first so `sources` and `workspaces` are not interpreted as document IDs.
+- `/workspaces/:id` → existing `WorkspacePage`: workspace edit, source membership, conversations, and delete behavior retained.
+
+### Protected behavior and review
+
+- Source upload remains in the existing VaultPage and calls `uploadDocument`; no second upload or storage system was introduced.
+- Source search, status, document-detail links, Forget/review controls, and retry behavior remain attached to the Sources route.
+- Workspace cards use existing IDs and detail route. Workspace creation uses `createWorkspace`; membership remains in WorkspacePage through existing `addWorkspaceDocument` / `removeWorkspaceDocument` operations.
+- Removing a workspace source link remains distinct from Vault Forget/deletion.
+- The new landing page does not alter Chat, Lab, Research/RIL, auth, provider/model, Groq-account, or backend/API code.
+- Responsive styling uses existing global CSS and theme variables; colors remain provisional.
+
+### Validation
+
+Source-level route ordering, references, and existing operation call sites reviewed. Automated typecheck, production build, tests, browser/mobile interaction inspection, and staging deployment must be checked through the repository workflow before this change is marked shipped.
