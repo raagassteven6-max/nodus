@@ -77,10 +77,10 @@ function safeProviderErrorDetail(raw) {
     : null;
   const safeCode = typeof code === "string" ? code.replace(/[^A-Za-z0-9_.#:-]/g, "").slice(0, 72) : "";
   const safeMessage = typeof message === "string"
-    ? message.replace(/Bearer\\s+[^\\s,"]+/gi, "Bearer [redacted]")
+    ? message.replace(/Bearer\s+[^\s,"]+/gi, "Bearer [redacted]")
       .replace(/(?:AKIA|ASIA)[A-Z0-9]{16}/g, "[redacted]")
       .replace(/[A-Za-z0-9_+/=-]{40,}/g, "[redacted]")
-      .replace(/\\s+/g, " ").trim().slice(0, 220)
+      .replace(/\s+/g, " ").trim().slice(0, 220)
     : "";
   return [safeCode, safeMessage].filter(Boolean).join(":");
 }
