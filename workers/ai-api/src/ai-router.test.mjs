@@ -391,7 +391,7 @@ test("Chat manual Groq account selection uses the exact selected binding and mod
     const result = await chat({
       GROQ_API_KEY: "primary-chat-test", GROQ_API_KEY_2: "secondary-chat-test",
       GROQ_API_KEY_3: "tertiary-chat-test", GROQ_ZDR_CONFIRMED: "true",
-    }, { messages: [{ role: "user", content: "Hello from Chat." }] }, {
+    }, { messages: [{ role: "user", content: "What is a manual model selection?" }] }, {
       modelId, groqAccountId, logger: null,
       fetch: async (url, init) => {
         calls.push({ url: String(url), auth: new Headers(init.headers).get("authorization"), body: JSON.parse(init.body) });
