@@ -23,10 +23,10 @@ const ACCOUNT_COOLDOWN_MS = 60_000;
 const cooldowns = new Map();
 
 const MODEL_REGISTRY = Object.freeze([
-  { id: "gemini-3.8-flash", provider: "google", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 1, qa: 1, reasoning: 2, document_analysis: 1, summarization: 1, extraction: 1 } },
-  { id: "gemini-3.5-flash-lite", provider: "google", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 2, qa: 2, reasoning: 3, document_analysis: 2, summarization: 2, extraction: 2 } },
-  { id: "openai/gpt-oss-120b", provider: "groq", tasks: ["reasoning", "document_analysis", "qa"], rank: { reasoning: 1, document_analysis: 2, qa: 3 } },
-  { id: "qwen/qwen3.8-27b", provider: "groq", tasks: ["reasoning", "document_analysis", "extraction", "qa"], rank: { reasoning: 2, document_analysis: 1, extraction: 1, qa: 2 } },
+  { id: "gemini-3.8-flash", provider: "google", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction", "research"], rank: { conversation: 1, qa: 1, reasoning: 2, document_analysis: 1, summarization: 1, extraction: 1, research: 1 } },
+  { id: "gemini-3.5-flash-lite", provider: "google", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction", "research"], rank: { conversation: 2, qa: 2, reasoning: 3, document_analysis: 2, summarization: 2, extraction: 2, research: 3 } },
+  { id: "openai/gpt-oss-120b", provider: "groq", tasks: ["reasoning", "document_analysis", "qa", "research"], rank: { reasoning: 1, document_analysis: 2, qa: 3, research: 4 } },
+  { id: "qwen/qwen3.8-27b", provider: "groq", tasks: ["reasoning", "document_analysis", "extraction", "qa", "research"], rank: { reasoning: 2, document_analysis: 1, extraction: 1, qa: 2, research: 2 } },
   { id: "openai/gpt-oss-20b", provider: "groq", tasks: ["conversation", "qa", "summarization", "extraction"], rank: { conversation: 3, qa: 4, summarization: 3, extraction: 2 } },
   { id: "minimaxai/minimax-m2.7", provider: "groq", tasks: ["reasoning", "document_analysis", "summarization"], rank: { reasoning: 3, document_analysis: 3, summarization: 4 } },
   { id: "meta-models/muse-spark-open", provider: "groq", tasks: ["conversation", "reasoning", "qa"], rank: { conversation: 4, reasoning: 4, qa: 5 } },
@@ -108,7 +108,7 @@ function accountFor(env, provider) {
   return [];
 }
 function taskFor(input, options) {
-  if (["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"].includes(options.task)) return options.task;
+  if (["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction", "research"].includes(options.task)) return options.task;
   const userText = (input.messages ?? []).filter((m) => m.role === "user").map((m) => m.content).join("\n").toLowerCase();
   if (/extract|return (only )?(json|csv)|structured data|fields? from|classify these/.test(userText)) return "extraction";
   if (/summari[sz]e|tl;dr|key takeaways|executive summary/.test(userText)) return "summarization";
@@ -122,6 +122,7 @@ function rankedModels(task, options) {
     .sort((a, b) => (a.rank[task] ?? 99) - (b.rank[task] ?? 99));
 }
 export function providerEligible(env, model, options = {}) {
+  if (model.paid && options.allowPaidFallback === false) return false;
   if (model.provider === "groq" && env.GROQ_ZDR_CONFIRMED !== "true") return false;
   if (model.provider === "aws-bedrock" && env.AWS_BEDROCK_ALLOW_PAID === "false") return false;
   return true;
@@ -142,7 +143,9 @@ async function callGoogleChat(account, model, input, fetchImpl, ms) {
   }, ms));
 }
 async function callOpenAiCompatible(url, account, model, input, fetchImpl, ms) {
-  const body = { model, messages: openAiMessages(input), max_tokens: PAID_MAX_TOKENS };
+  const requestedTokens = Number(input.generationConfig?.maxOutputTokens);
+  const maxTokens = Number.isInteger(requestedTokens) ? Math.min(3072, Math.max(128, requestedTokens)) : PAID_MAX_TOKENS;
+  const body = { model, messages: openAiMessages(input), max_tokens: maxTokens };
   return openAiText(await requestJson(fetchImpl, url, {
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${account.key}` }, body: JSON.stringify(body),
   }, ms));
@@ -326,7 +329,7 @@ export const routerModels = Object.freeze({
     groq: Object.freeze(MODEL_REGISTRY.filter((item) => item.provider === "groq").map((item) => item.id)),
     awsBedrock: Object.freeze(MODEL_REGISTRY.filter((item) => item.provider === "aws-bedrock").map((item) => item.id)),
   }),
-  tasks: Object.freeze(["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"]),
+  tasks: Object.freeze(["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction", "research"]),
   registry: MODEL_REGISTRY,
   embeddings: EMBEDDING_MODELS,
   embeddingDimensions: EMBEDDING_DIMENSIONS,
