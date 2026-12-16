@@ -1095,6 +1095,10 @@ test("Research returns a scoped report, sanitizes invalid citations, and never c
     assert.ok(payload.warnings.includes("no_source_evidence_retrieved"));
     assert.ok(payload.warnings.includes("no_approved_ril_context"));
     assert.ok(payload.warnings.includes("provider_output_limit_reached"));
+    assert.ok(payload.warnings.includes("missing_epistemic_sections"));
+    assert.match(payload.report, /## User-established/);
+    assert.match(payload.report, /## Cross-source inference/);
+    assert.match(payload.report, /## Unknown \/ unsupported/);
     assert.equal(calls.some(call => call.url.includes("bedrock-runtime") || call.url.includes("groq.com")), false);
     assert.ok(calls.some(call => call.url.includes("/rest/v1/rpc/search_chunks_vector")));
     assert.ok(calls.some(call => call.url.includes("/rest/v1/rpc/search_chunks_keyword")));
