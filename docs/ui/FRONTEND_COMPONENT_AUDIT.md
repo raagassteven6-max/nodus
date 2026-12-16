@@ -293,3 +293,13 @@ Refreshed against `main` and the current App shell before removal. The prior sid
 ### Validation status
 
 Source-level markup/import/CSS changes reviewed. Automated typecheck, Vitest, production build, CI, staging deployment, and browser/mobile layout verification remain to be confirmed before calling this released.
+
+
+## Settings card layout and account action verification — 2026-12-17
+
+- Kept the Settings page as four feature cards: Account, Service health, Privacy & retrieval, and Appearance.
+- Desktop uses a predictable two-column/two-row arrangement in that order; narrow screens stack all four cards into one column with full-width controls and readable card content.
+- Account behavior remains state-dependent: authenticated users see their email/session state and Sign out; signed-out users see the email/password Sign in form. The form uses Supabase `signInWithPassword`, validation, busy state, auth-busy gating, and visible success/error notice. Sign out calls Supabase Auth; App's existing auth-state listener updates the shell when the session ends.
+- Service health retains its functional Check connection action using `backend.health()`, with checking/healthy/unavailable state display.
+- Privacy & retrieval remains informational safeguard status; Appearance remains the existing Midnight theme summary. No new nonfunctional toggles were introduced.
+- No routes, backend contracts, or auth flows changed; CSS-only layout repair.
