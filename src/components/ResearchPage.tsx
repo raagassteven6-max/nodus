@@ -9,7 +9,10 @@ export function ResearchPage() {
   const [modelCatalog, setModelCatalog] = useState<Array<{id:string;provider:string;name?:string;costClass?:string;price?:string;tasks:string[]}>>([]);
   const [provider, setProvider] = useState(() => localStorage.getItem("nodus.researchProvider") || "google");
   const [modelId, setModelId] = useState(() => localStorage.getItem("nodus.researchModel") || "");
-  const [groqAccountId, setGroqAccountId] = useState(() => localStorage.getItem("nodus.researchGroqAccount") || "GQ-KEY1");
+  const [groqAccountId, setGroqAccountId] = useState<"GQ-KEY1" | "GQ-KEY2" | "GQ-KEY3">(() => {
+    const saved = localStorage.getItem("nodus.researchGroqAccount");
+    return saved === "GQ-KEY2" || saved === "GQ-KEY3" ? saved : "GQ-KEY1";
+  });
   const [scope, setScope] = useState<"vault" | "workspace">("vault");
   const [workspaceId, setWorkspaceId] = useState("");
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -178,7 +181,7 @@ export function ResearchPage() {
             <label className="workspace-field">
               <span>Groq API account</span>
               <select value={groqAccountId} onChange={e => {
-                setGroqAccountId(e.target.value);
+                setGroqAccountId(e.target.value as "GQ-KEY1" | "GQ-KEY2" | "GQ-KEY3");
                 localStorage.setItem("nodus.researchGroqAccount", e.target.value);
               }}>
                 <option value="GQ-KEY1">GQ-KEY1 · Original key</option>
