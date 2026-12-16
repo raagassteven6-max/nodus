@@ -166,7 +166,7 @@ async function callBedrockConverse(account, model, input, fetchImpl, ms, env) {
     ...(model.serviceTier ? { serviceTier: { type: model.serviceTier } } : {}),
     ...(typeof input.system === "string" && input.system.trim() ? { system: [{ text: input.system }] } : {}),
   };
-  const url = `https://bedrock-runtime.${region}.amazonaws.com/model/${encodeURIComponent(model.bedrockModelId)}/converse`;
+  const url = `https://bedrock-runtime.${region}.amazonaws.com/model/${model.bedrockModelId}/converse`;
   return bedrockText(await requestJson(fetchImpl, url, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${account.key}` },
