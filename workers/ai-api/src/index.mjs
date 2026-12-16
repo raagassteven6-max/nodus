@@ -1,4 +1,4 @@
-import { chat, embed, embedBatch, availableChatModels } from "../../../model_route/ai-router.mjs";
+import { chat, embed, embedBatch, availableChatModels, fetchOpenRouterFreeModels, routerModels } from "../../../model_route/ai-router.mjs";
 import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
 import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
@@ -823,13 +823,15 @@ async function handleChat(request, env, user) {
     ].join("\n\n");
     let generated;
     try {
+      const openRouterModels = modelId !== "auto" && !routerModels.registry.some((model) => model.id === modelId)
+        ? await fetchOpenRouterFreeModels(env) : [];
       generated = await chat(env, {
         system,
         messages: [
           ...history.slice(-12).map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content })),
           { role: "user", content: prompt },
         ],
-      }, { timeoutMs: 15000, dataClass: "private", modelId, ...(sources.length ? { task: "document_analysis" } : {}) });
+      }, { timeoutMs: 15000, dataClass: "private", modelId, openRouterModels, ...(sources.length ? { task: "document_analysis" } : {}) });
     } catch (error) {
       if (error?.code === "selected_model_rate_limited") throw new HttpError(429, "selected_model_rate_limited_retry_later");
       if (error?.code === "selected_model_unavailable" || error?.code === "selected_model_unknown" || error?.code === "selected_model_not_supported_for_task") throw new HttpError(422, error.code);
@@ -1170,7 +1172,10 @@ async function handle(request, env) {
   if (url.pathname === "/v1/documents/forget-status") return handleForgetStatus(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/conversations") return handleConversation(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/chat") return handleChat(request, env, user).then((r) => addHeaders(r, headers));
-  if (url.pathname === "/v1/models") return json({ models: availableChatModels(env, { dataClass: "private" }) }, 200, headers);
+  if (url.pathname === "/v1/models") {
+    const openRouterModels = await fetchOpenRouterFreeModels(env);
+    return json({ models: availableChatModels(env, { dataClass: "private", openRouterModels }) }, 200, headers);
+  }
   if (url.pathname === "/v1/ril/extract") return handleRilExtract(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/ril/review") return handleRilReview(request, env, user).then((r) => addHeaders(r, headers));
   throw new HttpError(404, "route_not_found");
