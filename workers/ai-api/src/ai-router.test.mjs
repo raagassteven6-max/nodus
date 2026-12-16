@@ -200,3 +200,20 @@ test("Bedrock paid fallback can be explicitly disabled without affecting free pr
   assert.ok(models.some((model) => model.provider === "google"));
   assert.equal(models.some((model) => model.provider === "aws-bedrock"), false);
 });
+
+test("Groq secondary key is tried when the primary key is rate-limited", async () => {
+  const keys = [];
+  const result = await chat({ GROQ_API_KEY: "primary", GROQ_API_KEY_2: "secondary", GROQ_ZDR_CONFIRMED: "true" }, {
+    messages: [{ role: "user", content: "Hello there." }],
+  }, {
+    modelId: "openai/gpt-oss-20b", logger: null,
+    fetch: async (_url, init) => {
+      keys.push(new Headers(init.headers).get("authorization"));
+      if (keys.length === 1) return new Response("rate limited", { status: 429 });
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "secondary worked" } }] });
+    },
+  });
+  assert.equal(result.text, "secondary worked");
+  assert.deepEqual(keys, ["Bearer primary", "Bearer secondary"]);
+  assert.equal(result.account, "groq-secondary");
+});
