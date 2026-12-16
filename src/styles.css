@@ -187,3 +187,44 @@
  .research-source{align-items:flex-start;padding:11px 9px;gap:8px}
  .research-source>small{display:none}
 }
+
+
+/* Frontend polish: resilient long-form AI output and compact Research controls */
+.message-body,.message-content,.research-report,.research-result{min-width:0;max-width:100%}
+.message-content.markdown-body{overflow-wrap:anywhere;word-break:normal}
+.message-content.markdown-body p,.message-content.markdown-body li{overflow-wrap:anywhere}
+.message-content.markdown-body pre.markdown-code-block{max-width:100%;overflow:auto;overscroll-behavior-x:contain}
+.message-content.markdown-body .markdown-table-wrap{width:100%;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch}
+.message-content.markdown-body table{width:max-content;min-width:100%;max-width:none}
+.message-content.markdown-body th,.message-content.markdown-body td{overflow-wrap:anywhere;white-space:normal}
+.message-content.markdown-body img,.message-content.markdown-body video{max-width:100%;height:auto}
+.research-form .workspace-field{min-width:0}
+.research-form .workspace-field>span{font-size:11px;color:#b7c6d8;font-weight:600}
+.research-form .workspace-field>small{display:block;line-height:1.5;overflow-wrap:anywhere}
+.research-instruction>small{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.research-submit-row p{max-width:680px}
+.research-report .message-content.markdown-body{font-size:14px;line-height:1.8}
+.research-report .message-content.markdown-body h1{font-size:1.55rem}
+.research-report .message-content.markdown-body h2{font-size:1.3rem;padding-bottom:7px;border-bottom:1px solid #26384d}
+.research-report .message-content.markdown-body h3{font-size:1.1rem}
+.research-report .message-content.markdown-body table{font-size:12px}
+.research-report .message-content.markdown-body th{white-space:nowrap}
+.research-report .message-content.markdown-body td{min-width:110px}
+.research-source-copy{overflow-wrap:anywhere}
+button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
+@media(max-width:760px){
+  .research-controls{grid-template-columns:minmax(0,1fr)}
+  .research-form .workspace-field{margin:9px 0}
+  .research-mark{white-space:normal;max-width:100%;line-height:1.45}
+  .research-report .message-content.markdown-body{font-size:13px;line-height:1.75}
+  .research-report .message-content.markdown-body h1{font-size:1.35rem}
+  .research-report .message-content.markdown-body h2{font-size:1.15rem}
+  .research-report .message-content.markdown-body th,.research-report .message-content.markdown-body td{padding:8px 9px}
+  .message-content.markdown-body pre.markdown-code-block{font-size:11px}
+}
+@media(max-width:390px){
+  .research-heading{gap:12px}
+  .research-mark{align-items:flex-start;padding:8px 9px}
+  .research-instruction textarea{min-height:130px}
+  .research-report{padding:14px 11px}
+}
