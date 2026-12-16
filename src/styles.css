@@ -317,3 +317,24 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
   .product-tabs{width:calc(100vw - 24px)}
   .product-tabs a{font-size:12px;padding:0 6px}
 }
+
+
+/* Vault hub: two clear destinations, with originals kept separate from workspace references. */
+.vault-destination-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:26px 0}
+.vault-destination-card{display:flex;flex-direction:column;gap:17px;min-width:0;min-height:210px;padding:23px;border:1px solid var(--line,#29394d);border-radius:16px;background:var(--surface,#111b29);color:var(--text,#e7edf6);text-decoration:none;transition:border-color .16s,transform .16s}
+.vault-destination-card:hover,.vault-workspace-card:hover{border-color:var(--accent,#60a5fa);transform:translateY(-2px)}
+.vault-destination-icon{display:grid;place-items:center;width:46px;height:46px;flex:0 0 auto;border:1px solid #2c4563;border-radius:13px;background:#1a2a3e;color:#93c5fd}
+.vault-destination-card h2,.vault-workspace-card h2{margin:0 0 8px;font-size:19px;letter-spacing:-.3px}
+.vault-destination-card p,.vault-workspace-card p{margin:0;color:var(--muted,#91a0b3);font-size:12px;line-height:1.7;overflow-wrap:anywhere}
+.vault-destination-meta{display:flex;align-items:center;gap:8px;margin-top:auto;padding-top:14px;border-top:1px solid var(--line,#29394d);color:var(--muted,#91a0b3);font-size:11px}
+.vault-destination-meta b{color:var(--text,#e7edf6);font-size:16px;font-variant-numeric:tabular-nums}
+.vault-destination-meta svg{margin-left:auto;color:#93c5fd}
+.vault-ownership-note{display:flex;align-items:flex-start;gap:10px;margin:22px 0;padding:13px 15px;border:1px solid #2a4058;border-radius:11px;background:#101b29;color:#9fb3ca;font-size:11px;line-height:1.65}
+.vault-ownership-note svg{flex:0 0 auto;color:#93c5fd;margin-top:1px}
+.vault-workspace-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:20px 0}
+.vault-workspace-card{display:flex;align-items:flex-start;gap:13px;min-width:0;padding:17px;border:1px solid var(--line,#29394d);border-radius:13px;background:var(--surface,#111b29);color:var(--text,#e7edf6);text-decoration:none;transition:border-color .16s,transform .16s}
+.vault-workspace-card>svg{flex:0 0 auto;margin-top:4px;color:#93c5fd}
+.vault-workspace-copy{min-width:0;flex:1}
+.vault-workspace-card h2{font-size:15px;overflow-wrap:anywhere}
+.vault-workspace-card p{font-size:11px}
+@media(max-width:650px){.vault-destination-grid,.vault-workspace-grid{grid-template-columns:minmax(0,1fr);gap:11px;margin:18px 0}.vault-destination-card{min-height:0;padding:18px;gap:14px}.vault-destination-card h2{font-size:18px}.vault-workspace-card{padding:14px}.vault-ownership-note{font-size:10px;padding:11px 12px}}
