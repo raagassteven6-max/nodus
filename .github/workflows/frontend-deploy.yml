@@ -163,8 +163,8 @@ jobs:
           if (!token) throw new Error("CLOUDFLARE_API_TOKEN is unavailable to this environment.");
           const checks = [
             ["token verification", "https://api.cloudflare.com/client/v4/user/tokens/verify"],
-            ["Worker script read", `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/nodus`],
-            ["Worker service metadata read", `https://api.cloudflare.com/client/v4/accounts/${account}/workers/services/nodus`],
+            ["Worker script read", `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/nodus-staging`],
+            ["Worker service metadata read", `https://api.cloudflare.com/client/v4/accounts/${account}/workers/services/nodus-staging`],
           ];
           for (const [label, url] of checks) {
             const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
@@ -173,14 +173,14 @@ jobs:
           }
           NODE
       - name: Deploy Nodus frontend to Cloudflare Worker
-        run: npx wrangler@4 deploy
+        run: npx wrangler@4 deploy --name nodus-staging
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN1 }}
           CLOUDFLARE_ACCOUNT_ID: "245fb1239ad7d1a9de17280766745649"
       - name: Verify deployed frontend responds
         run: |
           node --input-type=module <<'NODE'
-          const url = "https://nodus.stevenedwardraagas.workers.dev/";
+          const url = "https://nodus-staging.stevenedwardraagas.workers.dev/";
           const response = await fetch(url, { cache: "no-store" });
           const html = await response.text();
           if (!response.ok) throw new Error(`Frontend returned HTTP ${response.status}`);
