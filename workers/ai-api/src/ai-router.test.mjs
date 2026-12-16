@@ -178,7 +178,9 @@ test("OpenRouter free catalog includes every zero-priced free text chat model an
       return Response.json({ data });
     },
   });
-  assert.deepEqual(models.map((model) => model.id), ["meta-llama/llama-3.2-3b-instruct:free"]);
+  assert.deepEqual(models.map((model) => model.id), ["meta-llama/llama-3.2-3b-instruct:free", "meta-llama/no-suffix"]);
+  assert.equal(models[0].freeTier, true);
+  assert.equal(models[1].freeTier, false);
 });
 
 test("OpenRouter free models are visible but disabled for private Vault data", async () => {
