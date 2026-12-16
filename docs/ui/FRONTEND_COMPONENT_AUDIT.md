@@ -226,3 +226,22 @@ Reviewed the current UI direction §3.3 and this audit's Workspace responsibilit
 ### Validation required for release
 
 Review route rendering, typecheck/build/tests, direct Workspace deep link, return-to-index navigation, mobile/desktop layout, and source membership/delete/conversation interactions. Do not claim deployment until the staging workflow and HTTP verification complete.
+
+
+## Lab Nodusiam entry-point move — 2026-12-17
+
+Refreshed this mapping against the current main frontend before changing the Second Brain entry point. Reviewed the existing nav array, LabPage, BrainPage, and route declarations.
+
+### Change map
+
+- Removed the standalone “Second Brain” link from the legacy sidebar navigation; feature discovery/entry is now through Lab.
+- Added a functional Lab card named **Nodusiam** with a Brain icon and a clear description of the existing structured-knowledge review/extraction experience.
+- The card links to `/lab/nodusiam`, which renders the existing BrainPage component and its current data operations.
+- Renamed the page heading from “Second Brain” to “Nodusiam”; extraction, scope, source selection, candidate review tabs, approval/defer/dispute/reject, refresh, and evidence/history UI remain intact.
+- Preserved `/second-brain` as a compatibility redirect to `/lab/nodusiam` so old bookmarks/deep links do not break.
+- Existing Research (/research) stays a separate Lab card/route; Research/RIL prototype behavior is not conflated with the structured-knowledge Second Brain workflow.
+- No backend operations, data contracts, API calls, or database behavior changed. Brain icon import remains used by the new Lab card; BrainPage remains referenced by its new route.
+
+### Validation
+
+Route/card/sidebar/title references were reviewed in source. Run repository typecheck, Vitest, production build, direct route/legacy redirect checks, mobile/desktop Lab layout inspection, and staging deployment before claiming release.
