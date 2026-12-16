@@ -132,7 +132,7 @@ test("missing credentials cause no provider calls and unique model/account attem
   );
   assert.equal(calls, 0);
   assert.equal(routerModels.chat.google.length + routerModels.chat.groq.length + routerModels.chat.awsBedrock.length,
-    new Set([...routerModels.chat.google, ...routerModels.chat.groq]).size);
+    new Set([...routerModels.chat.google, ...routerModels.chat.groq, ...routerModels.chat.awsBedrock]).size);
 });
 
 test("blocked Google response falls through to another model", async () => {
