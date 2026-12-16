@@ -36,7 +36,7 @@ const MODEL_REGISTRY = Object.freeze([
   { id: "aws/gpt-oss-20b", name: "OpenAI gpt-oss-20b", provider: "aws-bedrock", bedrockModelId: "openai.gpt-oss-20b-1:0", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 9, qa: 9, reasoning: 6, document_analysis: 7, summarization: 9, extraction: 8 }, paid: true, costClass: "credit_backed", price: "$0.080 in / $0.360 out per 1M tokens" },
   { id: "aws/glm-4.7-flash", name: "Z.AI GLM 4.7 Flash", provider: "aws-bedrock", bedrockModelId: "zai.glm-4.7-flash", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 10, qa: 10, reasoning: 7, document_analysis: 9, summarization: 10, extraction: 9 }, paid: true, costClass: "credit_backed", price: "$0.080 in / $0.480 out per 1M tokens" },
   { id: "aws/ministral-14b", name: "Mistral Ministral 14B 3.0", provider: "aws-bedrock", bedrockModelId: "mistral.ministral-3-14b-instruct", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 11, qa: 11, reasoning: 9, document_analysis: 10, summarization: 11, extraction: 10 }, paid: true, costClass: "credit_backed", price: "$0.240 in / $0.240 out per 1M tokens" },
-  { id: "aws/qwen3-next-80b", name: "Qwen3 Next 80B A3B", provider: "aws-bedrock", bedrockModelId: "qwen.qwen3-next-80b-a3b", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 12, qa: 12, reasoning: 10, document_analysis: 11, summarization: 12, extraction: 11 }, paid: true, costClass: "credit_backed", price: "Flex $0.090 in / $0.720 out per 1M tokens" },
+  { id: "aws/qwen3-next-80b", name: "Qwen3 Next 80B A3B", provider: "aws-bedrock", bedrockModelId: "qwen.qwen3-next-80b-a3b", tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"], rank: { conversation: 12, qa: 12, reasoning: 10, document_analysis: 11, summarization: 12, extraction: 11 }, paid: true, costClass: "credit_backed", serviceTier: "flex", price: "Flex $0.090 in / $0.720 out per 1M tokens" },
 ]);
 const EMBEDDING_MODELS = Object.freeze(["gemini-embedding-2", "gemini-embedding-001"]);
 
@@ -163,6 +163,7 @@ async function callBedrockConverse(account, model, input, fetchImpl, ms, env) {
   const body = {
     messages,
     inferenceConfig: { maxTokens: PAID_MAX_TOKENS, temperature: 0.2 },
+    ...(model.serviceTier ? { serviceTier: { type: model.serviceTier } } : {}),
     ...(typeof input.system === "string" && input.system.trim() ? { system: [{ text: input.system }] } : {}),
   };
   const url = `https://bedrock-runtime.${region}.amazonaws.com/model/${encodeURIComponent(model.bedrockModelId)}/converse`;
