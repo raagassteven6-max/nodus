@@ -1074,7 +1074,7 @@ test("Research returns a scoped report, sanitizes invalid citations, and never c
       assert.match(payload.systemInstruction.parts[0].text, /Source-established/);
       assert.match(payload.systemInstruction.parts[0].text, /No approved RIL records/);
       assert.equal(payload.generationConfig.maxOutputTokens, 1536);
-      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "## Source-established\\nNo selected source evidence was retrieved. [9]\\n\\n## General context\\nBackground only." }] } }] });
+      return Response.json({ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: "## Source-established\\nNo selected source evidence was retrieved. [9]\\n\\n## General context\\nBackground only." }] } }] });
     }
     throw new Error("unexpected_research_route_" + parsed.pathname);
   };
@@ -1089,6 +1089,7 @@ test("Research returns a scoped report, sanitizes invalid citations, and never c
     assert.equal(payload.status, "completed");
     assert.equal(payload.provider, "google");
     assert.equal(payload.costClass, "free_tier");
+    assert.equal(payload.partial, true);
     assert.equal(payload.sources.length, 0);
     assert.match(payload.report, /\\[citation unavailable\\]/);
     assert.ok(payload.warnings.includes("no_source_evidence_retrieved"));
