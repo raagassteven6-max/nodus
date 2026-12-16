@@ -129,6 +129,7 @@ Its landing page should use clear feature cards or tiles:
 3. **Audio Overview** — Coming Soon.
 4. **Slide Deck** — Coming Soon.
 5. **Mind Map** — Coming Soon.
+6. **Nodusiam** — structured knowledge extraction and review from Vault sources, with source evidence, lineage, and human approval. Nodusiam is the renamed Second Brain experience; it remains an existing functional feature and should be entered through this Lab card.
 
 Keep “Coming Soon” capabilities visibly planned but non-interactive until they are genuinely available.
 
