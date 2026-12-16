@@ -1122,6 +1122,7 @@ test("Research validates Workspace ownership before retrieval and never searches
       headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
       body: JSON.stringify({
         instruction: "Investigate the subject.",
+        modelId: "gemini-3.8-flash",
         scope: "workspace",
         workspaceId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
       }),
@@ -1186,7 +1187,7 @@ test("Research brings approved RIL evidence into the same-scope source ledger", 
     const response = await worker.fetch(new Request("https://api.example.test/v1/research", {
       method: "POST",
       headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
-      body: JSON.stringify({ instruction: "Research Hedeki and the northern guild.", scope: "vault" }),
+      body: JSON.stringify({ instruction: "Research Hedeki and the northern guild.", modelId: "gemini-3.8-flash", scope: "vault" }),
     }), { ...env, GEMINI_API_KEY: "google-key" });
     assert.equal(response.status, 200);
     const payload = await response.json();
