@@ -69,39 +69,49 @@ test("Gemini accounts are exhausted for a model before the router moves to the n
   assert.ok(calls.every((call) => call.url.includes("/gemini-3.8-flash:generateContent")));
 });
 
-test("paid OpenRouter fallback is used only when enabled for synthetic data", async () => {
-  const urlsOff = [];
-  await assert.rejects(
-    chat({ GEMINI_API_KEY_203: "g", GROQ_API_KEY: "r", OPENROUTER_API_KEY: "o" }, {
-      messages: [{ role: "user", content: "hi" }],
-    }, { logger: null, fetch: async (url) => { urlsOff.push(url); return fail(503); } }),
-    /All Nodus model routes failed/,
-  );
-  assert.equal(urlsOff.some((url) => url.includes("openrouter")), false);
-
-  let paidBody;
+test("free providers are exhausted before Bedrock is used as credit-backed fallback", async () => {
+  const calls = [];
   const result = await chat({
-    GEMINI_API_KEY_204: "g", GROQ_API_KEY: "r", GROQ_ZDR_CONFIRMED: "true", OPENROUTER_API_KEY: "o", ALLOW_PAID: "true",
-  }, { messages: [{ role: "user", content: "hi" }] }, { dataClass: "synthetic",
+    GEMINI_API_KEY_203: "g",
+    GROQ_API_KEY: "r",
+    GROQ_ZDR_CONFIRMED: "true",
+    AWS_BEARER_TOKEN_BEDROCK: "bedrock-token",
+    AWS_BEDROCK_REGION: "ap-northeast-1",
+  }, { messages: [{ role: "user", content: "hi" }] }, {
     logger: null,
     fetch: async (url, init) => {
-      if (url.includes("openrouter")) {
-        paidBody = JSON.parse(init.body);
-        return openAiSuccess("paid");
-      }
-      return fail(503);
+      calls.push(String(url));
+      if (String(url).includes("generativelanguage") || String(url).includes("groq.com")) return fail(503);
+      return ok({ output: { message: { role: "assistant", content: [{ text: "Bedrock fallback" }] } }, stopReason: "end_turn" });
     },
   });
-  assert.equal(result.provider, "openrouter");
+  assert.equal(result.provider, "aws-bedrock");
+  assert.equal(result.model, "aws/nova-micro");
   assert.equal(result.paid, true);
-  assert.equal(paidBody.model, "anthropic/claude-haiku-5.5");
-  assert.equal(paidBody.max_tokens, 768);
+  assert.equal(result.costClass, "credit_backed");
+  assert.equal(result.text, "Bedrock fallback");
+  assert.ok(calls.slice(0, -1).every((url) => url.includes("generativelanguage") || url.includes("groq.com")));
+  assert.ok(calls.at(-1).includes("bedrock-runtime.ap-northeast-1.amazonaws.com"));
 });
 
-test("private Vault content never reaches Groq without confirmed ZDR or paid OpenRouter", async () => {
+test("Qwen3 Next uses the Flex service tier for its Tokyo Bedrock pricing", async () => {
+  let body;
+  await chat({ AWS_BEARER_TOKEN_BEDROCK: "bedrock-token" }, {
+    messages: [{ role: "user", content: "Explain this." }],
+  }, {
+    modelId: "aws/qwen3-next-80b", logger: null,
+    fetch: async (_url, init) => {
+      body = JSON.parse(init.body);
+      return ok({ output: { message: { content: [{ text: "Qwen response" }] } }, stopReason: "end_turn" });
+    },
+  });
+  assert.deepEqual(body.serviceTier, { type: "flex" });
+});
+
+test("private Vault content never reaches Groq without confirmed ZDR", async () => {
   const calls = [];
   await assert.rejects(
-    chat({ GEMINI_API_KEY_205: "g", GROQ_API_KEY: "r", OPENROUTER_API_KEY: "o", ALLOW_PAID: "true" }, {
+    chat({ GEMINI_API_KEY_205: "g", GROQ_API_KEY: "r" }, {
       messages: [{ role: "user", content: "private vault text" }],
     }, {
       dataClass: "private", logger: null,
@@ -110,7 +120,6 @@ test("private Vault content never reaches Groq without confirmed ZDR or paid Ope
     /groq_zdr_not_confirmed/,
   );
   assert.ok(calls.every((url) => url.includes("generativelanguage")));
-  assert.equal(calls.some((url) => url.includes("openrouter")), false);
 });
 
 test("missing credentials cause no provider calls and unique model/account attempts", async () => {
@@ -122,7 +131,7 @@ test("missing credentials cause no provider calls and unique model/account attem
     /All Nodus model routes failed/,
   );
   assert.equal(calls, 0);
-  assert.equal(routerModels.chat.google.length + routerModels.chat.groq.length,
+  assert.equal(routerModels.chat.google.length + routerModels.chat.groq.length + routerModels.chat.awsBedrock.length,
     new Set([...routerModels.chat.google, ...routerModels.chat.groq]).size);
 });
 
@@ -162,7 +171,7 @@ test("embedding fallback returns model identity and fixed 768 dimensions", async
 
 test("embedding returns unavailable rather than using paid or non-Google providers", async () => {
   const calls = [];
-  const result = await embed({ GEMINI_API_KEY_208: "g", OPENROUTER_API_KEY: "o" }, "text", {
+  const result = await embed({ GEMINI_API_KEY_208: "g" }, "text", {
     logger: null,
     fetch: async (url) => { calls.push(url); return fail(503); },
   });
