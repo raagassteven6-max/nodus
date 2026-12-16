@@ -112,3 +112,51 @@ test("embedding key pool fails over between accounts without changing vector mod
   assert.equal(result.vector.length, 768);
   assert.equal(result.account, "account-4");
 });
+
+
+test("manual model selection calls only the chosen Groq model when ZDR is confirmed", async () => {
+  const calls = [];
+  const result = await chat({ GROQ_API_KEY: "groq-key", GROQ_ZDR_CONFIRMED: "true" }, {
+    messages: [{ role: "user", content: "Hello there." }],
+  }, {
+    modelId: "openai/gpt-oss-20b", logger: null,
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), body: JSON.parse(init.body) });
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "chosen model" } }] });
+    },
+  });
+  assert.equal(result.provider, "groq");
+  assert.equal(result.model, "openai/gpt-oss-20b");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.model, "openai/gpt-oss-20b");
+});
+
+test("manual model selection never silently falls back after a provider rate limit", async () => {
+  const calls = [];
+  await assert.rejects(() => chat({
+    GEMINI_API_KEY: "google-key", GROQ_API_KEY: "groq-key", GROQ_ZDR_CONFIRMED: "true",
+  }, { messages: [{ role: "user", content: "Hello there." }] }, {
+    modelId: "openai/gpt-oss-20b", logger: null,
+    fetch: async (url) => { calls.push(String(url)); return new Response("limited", { status: 429 }); },
+  }), (error) => error.code === "selected_model_rate_limited");
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes("groq.com"));
+});
+
+test("private chat model catalog includes only providers with credentials and policy eligibility", async () => {
+  const models = availableChatModels({
+    GEMINI_API_KEY: "google-key", GROQ_API_KEY: "groq-key",
+    GROQ_ZDR_CONFIRMED: "true", OPENROUTER_API_KEY: "router-key", ALLOW_PAID: "false",
+  }, { dataClass: "private" });
+  assert.ok(models.some((model) => model.provider === "google"));
+  assert.ok(models.some((model) => model.provider === "groq"));
+  assert.equal(models.some((model) => model.provider === "openrouter"), false);
+});
+
+test("manual model selection rejects unknown or policy-ineligible models", async () => {
+  const input = { messages: [{ role: "user", content: "Hello there." }] };
+  await assert.rejects(() => chat({}, input, { modelId: "not-a-model", logger: null }), (error) => error.code === "selected_model_unknown");
+  await assert.rejects(() => chat({ OPENROUTER_API_KEY: "router-key", ALLOW_PAID: "false" }, input, {
+    modelId: "anthropic/claude-haiku-5.5", dataClass: "private", logger: null,
+  }), (error) => error.code === "selected_model_unavailable");
+});
