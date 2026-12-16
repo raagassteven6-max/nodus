@@ -218,3 +218,59 @@ test("Groq secondary key is tried when the primary key is rate-limited", async (
   assert.deepEqual(keys, ["Bearer primary", "Bearer secondary"]);
   assert.equal(result.account, "groq-secondary");
 });
+
+
+test("Research is a dedicated task with free-tier candidates ahead of any credit-backed models", () => {
+  const selected = selectModel({ messages: [{ role: "user", content: "Investigate the question and synthesize the source material." }] }, { task: "research" });
+  assert.equal(selected.task, "research");
+  assert.ok(selected.candidates.length >= 3);
+  assert.ok(selected.candidates.every(item => item.provider !== "aws-bedrock"));
+  assert.equal(selected.candidates[0].model, "gemini-3.8-flash");
+});
+
+test("Research explicitly disables credit-backed fallback even when AWS credentials exist", async () => {
+  const calls = [];
+  const result = await chat({
+    GEMINI_API_KEY_99: "google-key",
+    AWS_BEARER_TOKEN_BEDROCK: "bedrock-token",
+    GROQ_API_KEY: "groq-key",
+    GROQ_ZDR_CONFIRMED: "true",
+  }, {
+    system: "Research system.",
+    generationConfig: { maxOutputTokens: 2048, temperature: 0.2 },
+    messages: [{ role: "user", content: "Investigate this question." }],
+  }, {
+    task: "research", dataClass: "private", allowPaidFallback: false, logger: null,
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), body: JSON.parse(init.body) });
+      if (String(url).includes("generativelanguage")) return okGoogle("Research completed.");
+      throw new Error("paid_or_unexpected_provider_must_not_run");
+    },
+  });
+  assert.equal(result.provider, "google");
+  assert.equal(result.costClass, "free_tier");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.generationConfig.maxOutputTokens, 2048);
+  assert.equal(calls.some(call => call.url.includes("bedrock-runtime") || call.url.includes("groq.com")), false);
+});
+
+
+test("Research fails closed instead of using Bedrock when no eligible free provider remains", async () => {
+  const calls = [];
+  await assert.rejects(() => chat({
+    GEMINI_API_KEY_98: "google-key",
+    GROQ_API_KEY: "groq-key",
+    GROQ_ZDR_CONFIRMED: "false",
+    AWS_BEARER_TOKEN_BEDROCK: "bedrock-token",
+  }, {
+    messages: [{ role: "user", content: "Investigate this question." }],
+  }, {
+    task: "research", dataClass: "private", allowPaidFallback: false, logger: null,
+    fetch: async (url) => {
+      calls.push(String(url));
+      return new Response("temporarily unavailable", { status: 503 });
+    },
+  }), /All Nodus model routes failed/);
+  assert.ok(calls.some(url => url.includes("generativelanguage.googleapis.com")));
+  assert.equal(calls.some(url => url.includes("groq.com") || url.includes("bedrock-runtime")), false);
+});

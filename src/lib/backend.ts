@@ -15,6 +15,23 @@ export type ForgetReview = { id: string; message_id: string; action: string; ori
 export type Conversation = { id: string; title: string | null; workspace_id: string | null; created_at: string; last_activity_at?: string; former_workspace_name?: string | null; workspace_deleted_at?: string | null };
 export type Message = { id: string; role: "user" | "assistant"; content: string; status: string; created_at: string; provider?: string | null; model?: string | null; citations?: Citation[] };
 export type ChatModel = { id: string; provider: string; name?: string; paid?: boolean; costClass?: "free_tier" | "credit_backed"; price?: string; tasks: string[]; available?: boolean; unavailableReason?: string };
+export type ResearchRequest = {
+  instruction: string; scope: "vault" | "workspace"; workspaceId?: string | null;
+  format?: "analytical_report" | "briefing" | "timeline" | "comparison" | "dossier";
+  length?: "concise" | "standard" | "long"; audience?: string; tone?: string; includeSuggestions?: boolean;
+};
+export type ResearchSource = {
+  citation: number; documentId: string; documentTitle: string; chunkId: string;
+  pageStart: number | null; pageEnd: number | null; headingPath: string | null;
+  sourceType: "retrieved_chunk" | "approved_ril_evidence";
+};
+export type ResearchResult = {
+  status: "completed"; report: string; partial?: boolean; sources: ResearchSource[];
+  model: string; provider: string; costClass: string; scope: "vault" | "workspace";
+  workspaceId: string | null; promptVersion: string;
+  retrieval: { strategy: string; maxEvidence: number; retrievedCount: number };
+  rilContextCount: number; warnings: string[];
+};
 export type Citation = { citation: number; documentId: string; chunkId: string; pageStart: number | null; pageEnd: number | null; headingPath: string | null; documentTitle?: string; originalFilename?: string };
 
 export async function requireClient() {
@@ -73,6 +90,7 @@ export const backend = {
   extractRilCandidates: (request: RilExtractionRequest, key: string) => apiPost<RilExtractionResult>("/v1/ril/extract", request, key),
   reviewRilCandidates: (decisions: Array<{kind:RilCandidate["kind"];id:string;action:RilReviewAction}>) =>
     apiPost<{status:"completed";results:Array<{kind:string;id:string;action:string;status:string}>}>("/v1/ril/review", { decisions }),
+  runResearch: (request: ResearchRequest) => apiPost<ResearchResult>("/v1/research", request),
   health: async () => { const r = await fetch(`${api}/health`); if (!r.ok) throw new Error("API unavailable"); return r.json(); }
 };
 export async function listDocuments() { const {client}=await requireClient(); const {data,error}=await client.from("documents").select("id,title,original_filename,file_size,status,status_detail,created_at,mime_type").is("deleted_at",null).order("created_at",{ascending:false}); if(error) throw error; return (data??[]) as DocumentRecord[]; }

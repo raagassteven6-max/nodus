@@ -1053,3 +1053,151 @@ test("RIL extraction refuses implicit Vault-wide scope before database access", 
     assert.equal(calls, 1);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("Research returns a scoped report, sanitizes invalid citations, and never calls credit-backed providers", async () => {
+  const original = globalThis.fetch;
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ url: String(url), method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname.includes("/models/gemini-embedding-2:embedContent")) {
+      return Response.json({ embedding: { values: Array(768).fill(0.1) } });
+    }
+    if (parsed.pathname === "/rest/v1/rpc/search_chunks_vector") return Response.json([]);
+    if (parsed.pathname === "/rest/v1/rpc/search_chunks_keyword") return Response.json([]);
+    if (parsed.pathname === "/rest/v1/ril_entities" || parsed.pathname === "/rest/v1/ril_claims" || parsed.pathname === "/rest/v1/ril_relationships") return Response.json([]);
+    if (parsed.pathname.includes("/models/gemini-3.8-flash:generateContent")) {
+      const payload = JSON.parse(init.body);
+      assert.match(payload.systemInstruction.parts[0].text, /Source-established/);
+      assert.match(payload.systemInstruction.parts[0].text, /No approved RIL records/);
+      assert.equal(payload.generationConfig.maxOutputTokens, 1536);
+      return Response.json({ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: "## Source-established\\nNo selected source evidence was retrieved. [1, 9]\\n\\n## General context\\nBackground only." }] } }] });
+    }
+    throw new Error("unexpected_research_route_" + parsed.pathname);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/research", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ instruction: "Investigate how this subject developed.", scope: "vault", length: "standard" }),
+    }), { ...env, GEMINI_API_KEY: "google-key", AWS_BEARER_TOKEN_BEDROCK: "bedrock-token", GROQ_API_KEY: "groq-key", GROQ_ZDR_CONFIRMED: "true" });
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.status, "completed");
+    assert.equal(payload.provider, "google");
+    assert.equal(payload.costClass, "free_tier");
+    assert.equal(payload.partial, true);
+    assert.equal(payload.sources.length, 0);
+    assert.match(payload.report, /\\[citation unavailable\\]/);
+    assert.ok(payload.warnings.includes("no_source_evidence_retrieved"));
+    assert.ok(payload.warnings.includes("no_approved_ril_context"));
+    assert.ok(payload.warnings.includes("provider_output_limit_reached"));
+    assert.ok(payload.warnings.includes("missing_epistemic_sections"));
+    assert.match(payload.report, /## User-established/);
+    assert.match(payload.report, /## Cross-source inference/);
+    assert.match(payload.report, /## Unknown \/ unsupported/);
+    assert.equal(calls.some(call => call.url.includes("bedrock-runtime") || call.url.includes("groq.com")), false);
+    assert.ok(calls.some(call => call.url.includes("/rest/v1/rpc/search_chunks_vector")));
+    assert.ok(calls.some(call => call.url.includes("/rest/v1/rpc/search_chunks_keyword")));
+  } finally { globalThis.fetch = original; }
+});
+
+test("Research validates Workspace ownership before retrieval and never searches a foreign Workspace", async () => {
+  const original = globalThis.fetch;
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    const parsed = new URL(String(url));
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/workspaces") return Response.json([]);
+    throw new Error("research_must_not_retrieve_outside_workspace");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/research", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        instruction: "Investigate the subject.",
+        scope: "workspace",
+        workspaceId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      }),
+    }), env);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: "workspace_not_found" });
+    assert.equal(calls, 2);
+  } finally { globalThis.fetch = original; }
+});
+
+
+test("Research brings approved RIL evidence into the same-scope source ledger", async () => {
+  const original = globalThis.fetch;
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const entityId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const claimId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const documentId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const chunkId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ path: parsed.pathname, query: parsed.searchParams, body: init.body ? JSON.parse(init.body) : null });
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname.includes("/models/gemini-embedding-2:embedContent")) return Response.json({ embedding: { values: Array(768).fill(0.1) } });
+    if (parsed.pathname === "/rest/v1/rpc/search_chunks_vector" || parsed.pathname === "/rest/v1/rpc/search_chunks_keyword") return Response.json([]);
+    if (parsed.pathname === "/rest/v1/ril_entities") return Response.json([{
+      id: entityId, canonical_name: "Hedeki", entity_type: "person", description: "A hunter in the source notes.", confidence_class: "direct",
+    }]);
+    if (parsed.pathname === "/rest/v1/ril_claims") return Response.json([{
+      id: claimId, subject_entity_id: entityId, claim_text: "Hedeki founded the northern guild.", claim_type: "event", confidence_class: "direct",
+    }]);
+    if (parsed.pathname === "/rest/v1/ril_relationships") return Response.json([]);
+    if (parsed.pathname === "/rest/v1/ril_evidence") {
+      const kind = parsed.searchParams.get("target_kind");
+      if (kind === "eq.entity") return Response.json([{
+        id: "ffffffff-ffff-4fff-8fff-ffffffffffff", target_kind: "entity", entity_id: entityId,
+        evidence_kind: "mention", origin: "document_source", document_id: documentId, chunk_id: chunkId,
+        excerpt: "Hedeki was the first hunter of the northern pass.",
+      }]);
+      if (kind === "eq.claim") return Response.json([{
+        id: "99999999-9999-4999-8999-999999999999", target_kind: "claim", claim_id: claimId,
+        evidence_kind: "supports", origin: "user_confirmed", user_assertion: "I confirmed the guild was founded by Hedeki.",
+      }]);
+      return Response.json([]);
+    }
+    if (parsed.pathname === "/rest/v1/documents") return Response.json([{
+      id: documentId, title: "Northern pass notes", status: "ready", deleted_at: null,
+    }]);
+    if (parsed.pathname === "/rest/v1/chunks") return Response.json([{
+      id: chunkId, document_id: documentId, page_start: 3, page_end: 3, heading_path: "Northern pass", content: "Hedeki was the first hunter of the northern pass.",
+    }]);
+    if (parsed.pathname.includes("/models/gemini-3.8-flash:generateContent")) {
+      const prompt = JSON.parse(init.body).systemInstruction.parts[0].text;
+      assert.match(prompt, /Approved entity: Hedeki/);
+      assert.match(prompt, /User-confirmed context: I confirmed the guild was founded by Hedeki/);
+      assert.match(prompt, /Evidence excerpt from Northern pass notes/);
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "## Source-established\\nHedeki appears in the source notes. [1]\\n\\n## User-established\\nThe user confirmed the guild founding." }] } }] });
+    }
+    throw new Error("unexpected_ril_research_route_" + parsed.pathname);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/research", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ instruction: "Research Hedeki and the northern guild.", scope: "vault" }),
+    }), { ...env, GEMINI_API_KEY: "google-key" });
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.rilContextCount, 2);
+    assert.equal(payload.sources.length, 1);
+    assert.equal(payload.sources[0].sourceType, "approved_ril_evidence");
+    assert.equal(payload.sources[0].documentId, documentId);
+    assert.equal(payload.sources[0].chunkId, chunkId);
+    const scopeQueries = calls.filter(call => ["/rest/v1/ril_entities", "/rest/v1/ril_claims", "/rest/v1/ril_relationships", "/rest/v1/ril_evidence"].includes(call.path));
+    assert.ok(scopeQueries.every(call => call.query.get("owner_id") === `eq.${ownerId}`));
+    assert.ok(scopeQueries.every(call => call.query.get("scope_type") === "eq.vault"));
+    assert.ok(scopeQueries.every(call => call.query.get("workspace_id") === "is.null"));
+  } finally { globalThis.fetch = original; }
+});
