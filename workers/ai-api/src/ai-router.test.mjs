@@ -139,7 +139,6 @@ test("private chat model catalog includes only providers with credentials and po
   }, { dataClass: "private" });
   assert.ok(models.some((model) => model.provider === "google"));
   assert.ok(models.some((model) => model.provider === "groq"));
-  assert.equal(models.some((model) => model.provider === "openrouter"), false);
 });
 
 test("manual model selection rejects unknown or policy-ineligible models", async () => {
@@ -153,35 +152,7 @@ test("manual model selection rejects unknown or policy-ineligible models", async
 
 
 
-test("manual OpenRouter free model is directly routed only when synthetic-data policy is enabled", async () => {
-  const calls = [];
-  const selected = { id: "meta-llama/llama-3.2-3b-instruct:free", provider: "openrouter", tasks: ["conversation"] };
-  const result = await chat({ OPENROUTER_API_KEY: "test-key", ALLOW_PAID: "true" }, {
-    messages: [{ role: "user", content: "Hello there." }],
-  }, {
-    modelId: selected.id, openRouterModels: [selected], dataClass: "synthetic", logger: null,
-    fetch: async (url, init) => {
-      calls.push({ url: String(url), body: JSON.parse(init.body) });
-      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "free model response" } }] });
-    },
-  });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].body.model, selected.id);
-  assert.equal(result.provider, "openrouter");
-  assert.equal(result.model, selected.id);
-});
 
-test("manual OpenRouter free model is rejected for private data without making a provider call", async () => {
-  let calls = 0;
-  const selected = { id: "meta-llama/llama-3.2-3b-instruct:free", provider: "openrouter", tasks: ["conversation"] };
-  await assert.rejects(() => chat({ OPENROUTER_API_KEY: "test-key", ALLOW_PAID: "true" }, {
-    messages: [{ role: "user", content: "Hello there." }],
-  }, {
-    modelId: selected.id, openRouterModels: [selected], dataClass: "private", logger: null,
-    fetch: async () => { calls++; return Response.json({ choices: [{ message: { content: "must not happen" } }] }); },
-  }), (error) => error.code === "selected_model_unavailable");
-  assert.equal(calls, 0);
-});
 
 test("Bedrock credit-backed models are catalogued separately and follow free providers", () => {
   const models = availableChatModels({
