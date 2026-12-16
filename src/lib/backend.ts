@@ -16,7 +16,7 @@ export type Conversation = { id: string; title: string | null; workspace_id: str
 export type Message = { id: string; role: "user" | "assistant"; content: string; status: string; created_at: string; provider?: string | null; model?: string | null; citations?: Citation[] };
 export type ChatModel = { id: string; provider: string; name?: string; paid?: boolean; costClass?: "free_tier" | "credit_backed"; price?: string; tasks: string[]; available?: boolean; unavailableReason?: string };
 export type ResearchRequest = {
-  instruction: string; scope: "vault" | "workspace"; workspaceId?: string | null;
+  instruction: string; modelId: string; scope: "vault" | "workspace"; workspaceId?: string | null;
   format?: "analytical_report" | "briefing" | "timeline" | "comparison" | "dossier";
   length?: "concise" | "standard" | "long"; audience?: string; tone?: string; includeSuggestions?: boolean;
 };

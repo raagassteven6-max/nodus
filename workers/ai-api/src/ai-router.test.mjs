@@ -224,7 +224,8 @@ test("Research is a dedicated task with free-tier candidates ahead of any credit
   const selected = selectModel({ messages: [{ role: "user", content: "Investigate the question and synthesize the source material." }] }, { task: "research" });
   assert.equal(selected.task, "research");
   assert.ok(selected.candidates.length >= 3);
-  assert.ok(selected.candidates.every(item => item.provider !== "aws-bedrock"));
+  assert.ok(selected.candidates.some(item => item.provider === "aws-bedrock" && item.paid));
+  assert.ok(selected.candidates.findIndex(item => item.provider === "aws-bedrock") > selected.candidates.findIndex(item => item.provider === "google"));
   assert.equal(selected.candidates[0].model, "gemini-3.8-flash");
 });
 

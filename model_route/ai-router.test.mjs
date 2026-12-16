@@ -234,3 +234,45 @@ test("timeout setting is bounded", async () => {
     /timeoutMs/,
   );
 });
+
+
+test("Research manually selected Bedrock model runs directly with credit-backed labeling and requested output depth", async () => {
+  let call;
+  const result = await chat({
+    AWS_BEARER_TOKEN_BEDROCK: "bedrock-token",
+    AWS_BEDROCK_REGION: "ap-northeast-1",
+  }, {
+    system: "Research system.",
+    generationConfig: { maxOutputTokens: 2048, temperature: 0.2 },
+    messages: [{ role: "user", content: "Investigate this question." }],
+  }, {
+    task: "research", dataClass: "private", modelId: "aws/nova-micro",
+    allowPaidFallback: true, logger: null,
+    fetch: async (url, init) => {
+      call = { url: String(url), headers: init.headers, body: JSON.parse(init.body) };
+      return ok({ output: { message: { content: [{ text: "Bedrock research report" }] } }, stopReason: "end_turn" });
+    },
+  });
+  assert.ok(call.url.includes("/model/apac.amazon.nova-micro-v1:0/converse"));
+  assert.equal(call.headers.authorization, "Bearer bedrock-token");
+  assert.equal(call.body.inferenceConfig.maxTokens, 2048);
+  assert.equal(result.provider, "aws-bedrock");
+  assert.equal(result.model, "aws/nova-micro");
+  assert.equal(result.costClass, "credit_backed");
+  assert.equal(result.text, "Bedrock research report");
+});
+
+test("manual Research model failure never falls back to another provider", async () => {
+  const calls = [];
+  await assert.rejects(chat({
+    AWS_BEARER_TOKEN_BEDROCK: "bedrock-token",
+    GEMINI_API_KEY_214: "google-key",
+    GROQ_API_KEY: "groq-key",
+    GROQ_ZDR_CONFIRMED: "true",
+  }, { messages: [{ role: "user", content: "Investigate this." }] }, {
+    task: "research", modelId: "aws/nova-micro", allowPaidFallback: true, logger: null,
+    fetch: async url => { calls.push(String(url)); return fail(503); },
+  }), error => error?.code === "selected_model_failed");
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes("bedrock-runtime"));
+});

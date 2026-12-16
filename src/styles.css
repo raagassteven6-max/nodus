@@ -131,7 +131,7 @@
 .research-form{padding:20px 22px;margin-bottom:24px}
 .research-instruction textarea{width:100%;min-height:150px;resize:vertical;background:#0c1520;border:1px solid #2a3b50;border-radius:7px;padding:13px;color:#e2eaf4;outline:none;font:inherit;font-size:13px;line-height:1.65}
 .research-instruction textarea:focus{border-color:#4776ac}
-.research-controls{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.research-controls{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .research-controls .workspace-field{min-width:0}
 .research-controls select,.research-controls input:not([type=checkbox]){width:100%;min-width:0;background:#0c1520;border:1px solid #2a3b50;border-radius:7px;padding:10px 11px;color:#e2eaf4;outline:none;font-size:11px}
 .research-controls select:focus,.research-controls input:focus{border-color:#4776ac}
