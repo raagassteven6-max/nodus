@@ -120,7 +120,7 @@ export function ResearchPage() {
         <div>
           <div className="eyebrow">INSTRUCTION-DRIVEN INVESTIGATION</div>
           <h1>Research</h1>
-          <p>Give Nodus an assignment. It will investigate your selected knowledge scope and show what the material does—and does not—establish.</p>
+          <p>Set a research question, choose the exact provider and model, and define which knowledge Nodus may examine.</p>
         </div>
         <div className="research-mark"><BookOpen size={19}/><span>MANUAL PROVIDER · MODEL SELECTION</span></div>
       </div>
@@ -133,19 +133,52 @@ export function ResearchPage() {
             onChange={e => setInstruction(e.target.value)}
             maxLength={12000}
             rows={7}
-            placeholder="Investigate the subject, connect relevant details across my sources, explain what is established, and identify what remains uncertain…"
+            placeholder="Investigate this subject across my sources. Explain what the evidence establishes, connect relevant details, and identify what remains uncertain…"
             required
           />
           <small>Be specific about the question, purpose, and what a useful result should cover. {instruction.length.toLocaleString()} / 12,000</small>
         </label>
 
-        <div className="research-controls">\n          <label className="workspace-field">\n            <span>Provider</span>\n            <select value={provider} onChange={e => { const next = e.target.value; const nextModel = modelCatalog.find(model => model.provider === next)?.id || ""; setProvider(next); setModelId(nextModel); localStorage.setItem("nodus.researchProvider", next); if (nextModel) localStorage.setItem("nodus.researchModel", nextModel); }}>\n              {[...new Set(modelCatalog.map(model => model.provider))].map(value => <option key={value} value={value}>{value === "google" ? "Google · Free tier" : value === "groq" ? "Groq · Free tier" : "AWS Bedrock · Credit-backed"}</option>)}\n            </select>\n          </label>\n          <label className="workspace-field">\n            <span>Model</span>\n            <select value={modelId} onChange={e => { setModelId(e.target.value); localStorage.setItem("nodus.researchModel", e.target.value); }} disabled={!modelCatalog.some(model => model.provider === provider)}>\n              {modelCatalog.filter(model => model.provider === provider).map(model => <option key={model.id} value={model.id}>{model.name || model.id}{model.costClass === "credit_backed" ? " · billed to AWS credits" : " · free tier"}</option>)}\n            </select>\n            {modelCatalog.find(model => model.id === modelId)?.price && <small>{modelCatalog.find(model => model.id === modelId)?.price}</small>}\n          </label>
+        <div className="research-controls">
+          <label className="workspace-field">
+            <span>Provider</span>
+            <select value={provider} onChange={e => {
+              const next = e.target.value;
+              const nextModel = modelCatalog.find(model => model.provider === next)?.id || "";
+              setProvider(next);
+              setModelId(nextModel);
+              localStorage.setItem("nodus.researchProvider", next);
+              if (nextModel) localStorage.setItem("nodus.researchModel", nextModel);
+            }}>
+              {[...new Set(modelCatalog.map(model => model.provider))].map(value => (
+                <option key={value} value={value}>
+                  {value === "google" ? "Google · Free tier" : value === "groq" ? "Groq · Free tier" : "AWS Bedrock · Credit-backed"}
+                </option>
+              ))}
+            </select>
+            <small>Choose the provider that will run this investigation.</small>
+          </label>
+          <label className="workspace-field">
+            <span>Model</span>
+            <select value={modelId} onChange={e => {
+              setModelId(e.target.value);
+              localStorage.setItem("nodus.researchModel", e.target.value);
+            }} disabled={!modelCatalog.some(model => model.provider === provider)}>
+              {modelCatalog.filter(model => model.provider === provider).map(model => (
+                <option key={model.id} value={model.id}>
+                  {model.name || model.id}{model.costClass === "credit_backed" ? " · AWS-billed" : " · Free tier"}
+                </option>
+              ))}
+            </select>
+            <small>{modelCatalog.find(model => model.id === modelId)?.price || "Select a model available for Research."}</small>
+          </label>
           <label className="workspace-field">
             <span>Knowledge scope</span>
             <select value={scope} onChange={e => setScope(e.target.value as "vault" | "workspace")}>
               <option value="vault">Entire Vault</option>
               <option value="workspace">One Workspace</option>
             </select>
+            <small>Limit retrieval to your Vault or a single Workspace.</small>
           </label>
           {scope === "workspace" && (
             <label className="workspace-field">
@@ -166,6 +199,7 @@ export function ResearchPage() {
               <option value="comparison">Comparison</option>
               <option value="dossier">Dossier</option>
             </select>
+            <small>Choose the structure best suited to the investigation.</small>
           </label>
           <label className="workspace-field">
             <span>Depth</span>
@@ -174,6 +208,7 @@ export function ResearchPage() {
               <option value="standard">Standard</option>
               <option value="long">Long</option>
             </select>
+            <small>Set how much detail the report should contain.</small>
           </label>
         </div>
 
@@ -193,7 +228,7 @@ export function ResearchPage() {
         </div>
 
         <div className="research-submit-row">
-          <p>The selected model is used exactly as chosen. No automatic routing or provider fallback. AWS Bedrock usage is billable and draws from your AWS account/credits; Google and Groq use their configured free-tier routes.</p>
+          <p>Nodus uses only the provider and model you select—there is no automatic routing or fallback. Google and Groq use their configured free-tier routes. AWS Bedrock is billable; eligible AWS credits may offset charges, and any uncovered usage is billed to your AWS account.</p>
           <button className="primary-btn" type="submit" disabled={busy || !instruction.trim() || !modelId || (scope === "workspace" && !workspaceId)}>
             {busy ? <><LoaderCircle className="spin" size={15}/> Researching…</> : <><Sparkles size={15}/> Start research</>}
           </button>
