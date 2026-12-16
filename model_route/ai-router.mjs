@@ -66,12 +66,34 @@ function safeReason(error) {
   if (error?.name === "AbortError" || error?.name === "TimeoutError") return "timeout";
   return String(error?.message ?? "request_failed").slice(0, 180);
 }
+function safeProviderErrorDetail(raw) {
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { parsed = null; }
+  const code = parsed && typeof parsed === "object"
+    ? (parsed.code ?? parsed.__type ?? parsed.Code ?? parsed.error?.code)
+    : null;
+  const message = parsed && typeof parsed === "object"
+    ? (parsed.message ?? parsed.Message ?? parsed.error?.message)
+    : null;
+  const safeCode = typeof code === "string" ? code.replace(/[^A-Za-z0-9_.#:-]/g, "").slice(0, 72) : "";
+  const safeMessage = typeof message === "string"
+    ? message.replace(/Bearer\s+[^\s,"]+/gi, "Bearer [redacted]")
+      .replace(/(?:AKIA|ASIA)[A-Z0-9]{16}/g, "[redacted]")
+      .replace(/[A-Za-z0-9_+/=-]{40,}/g, "[redacted]")
+      .replace(/\s+/g, " ").trim().slice(0, 220)
+    : "";
+  return [safeCode, safeMessage].filter(Boolean).join(":");
+}
 async function requestJson(fetchImpl, url, init, ms) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort("provider timeout"), ms);
   try {
     const response = await fetchImpl(url, { ...init, signal: controller.signal });
-    if (!response?.ok) throw new Error(`http_${response?.status ?? "no_response"}`);
+    if (!response?.ok) {
+      const raw = await response?.text?.().catch(() => "") ?? "";
+      const detail = safeProviderErrorDetail(raw);
+      throw new Error(`http_${response?.status ?? "no_response"}${detail ? `:${detail}` : ""}`);
+    }
     try { return await response.json(); } catch { throw new Error("invalid_json"); }
   } finally { clearTimeout(timer); }
 }
