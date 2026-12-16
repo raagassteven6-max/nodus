@@ -74,7 +74,7 @@ jobs:
           let base = process.env.VITE_SUPABASE_URL?.trim();
           while (base?.endsWith("/")) base = base.slice(0, -1);
           const key = process.env.VITE_SUPABASE_ANON_KEY?.trim();
-          const origin = "https://nodus.stevenedwardraagas.workers.dev";
+          const origin = "https://nodus-staging.stevenedwardraagas.workers.dev";
           const keyKind = key?.startsWith("sb_publishable_") ? "publishable" : key?.startsWith("eyJ") ? "legacy-jwt" : "unknown";
           let jwtClaims = null;
           if (keyKind === "legacy-jwt") {
