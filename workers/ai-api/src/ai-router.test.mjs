@@ -185,7 +185,7 @@ test("Bedrock Converse adapter uses the configured API key and regional model in
   assert.equal(result.text, "Nova response");
   assert.equal(calls.length, 1);
   assert.ok(calls[0].url.includes("bedrock-runtime.ap-northeast-1.amazonaws.com"));
-  assert.ok(calls[0].url.includes("apac.amazon.nova-micro-v1%3A0"));
+  assert.ok(calls[0].url.includes("apac.amazon.nova-micro-v1:0"));
   assert.equal(calls[0].headers.get("authorization"), "Bearer bedrock-token");
   assert.equal(calls[0].body.system[0].text, "You are Nodus.");
   assert.equal(calls[0].body.messages[0].content[0].text, "Hello.");
