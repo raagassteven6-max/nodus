@@ -253,3 +253,24 @@ test("Research explicitly disables credit-backed fallback even when AWS credenti
   assert.equal(calls[0].body.generationConfig.maxOutputTokens, 2048);
   assert.equal(calls.some(call => call.url.includes("bedrock-runtime") || call.url.includes("groq.com")), false);
 });
+
+
+test("Research fails closed instead of using Bedrock when no eligible free provider remains", async () => {
+  const calls = [];
+  await assert.rejects(() => chat({
+    GEMINI_API_KEY_98: "google-key",
+    GROQ_API_KEY: "groq-key",
+    GROQ_ZDR_CONFIRMED: "false",
+    AWS_BEARER_TOKEN_BEDROCK: "bedrock-token",
+  }, {
+    messages: [{ role: "user", content: "Investigate this question." }],
+  }, {
+    task: "research", dataClass: "private", allowPaidFallback: false, logger: null,
+    fetch: async (url) => {
+      calls.push(String(url));
+      return new Response("temporarily unavailable", { status: 503 });
+    },
+  }), /All Nodus model routes failed/);
+  assert.ok(calls.some(url => url.includes("generativelanguage.googleapis.com")));
+  assert.equal(calls.some(url => url.includes("groq.com") || url.includes("bedrock-runtime")), false);
+});
