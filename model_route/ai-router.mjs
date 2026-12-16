@@ -217,7 +217,9 @@ export async function chat(env, input, options = {}) {
   if (manual && !selected.tasks.includes(routing.task)) throw Object.assign(new Error("selected_model_not_supported_for_task"), { code: "selected_model_not_supported_for_task" });
   const candidates = manual ? [{ model: selected.id, provider: selected.provider, ...(selected.paid ? { paid: true } : {}) }] : routing.candidates;
   for (const candidate of candidates) {
-    if (!providerEligible(env, MODEL_REGISTRY.find((m) => m.id === candidate.model), options)) {
+    const candidateModel = MODEL_REGISTRY.find((model) => model.id === candidate.model) ??
+      (options.openRouterModels ?? []).find((model) => model.id === candidate.model);
+    if (!providerEligible(env, candidateModel, options)) {
       if (manual) throw Object.assign(new Error("selected_model_unavailable_policy"), { code: "selected_model_unavailable" });
       skipped.push({ model: candidate.model, reason: candidate.provider === "groq" ? "groq_zdr_not_confirmed" : "paid_fallback_disabled" });
       continue;
