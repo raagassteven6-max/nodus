@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chat, selectModel, embed, routerModels, availableChatModels } from "../../../model_route/ai-router.mjs";
+import { chat, selectModel, embed, routerModels, availableChatModels, fetchOpenRouterFreeModels } from "../../../model_route/ai-router.mjs";
 
 const okGoogle = (text = "ok") => Response.json({
   candidates: [{ finishReason: "STOP", content: { parts: [{ text }] } }],
