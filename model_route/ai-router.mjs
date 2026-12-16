@@ -175,12 +175,12 @@ export async function fetchOpenRouterFreeModels(env, options = {}) {
         const description = String(item?.description ?? "").toLowerCase();
         const promptPrice = Number(item?.pricing?.prompt);
         const completionPrice = Number(item?.pricing?.completion);
-        return id.endsWith(":free") && input.includes("text") && output.includes("text") &&
+        return id.length > 0 && input.includes("text") && output.includes("text") &&
           promptPrice === 0 && completionPrice === 0 &&
-          !/(decision model|rerank|embedding|transcri|text.to.speech|only returns the tool call|never generates text)/i.test(description);
+          !/(decision model|behavior scoring|scoring model|probabilit(y|ies)|rerank|embedding|transcri|text.to.speech|only returns the tool call|never generates text)/i.test(description);
       })
       .map((item) => ({
-        id: item.id, provider: "openrouter", paid: false,
+        id: item.id, provider: "openrouter", paid: false, freeTier: item.id.endsWith(":free"),
         name: typeof item.name === "string" ? item.name : item.id,
         contextLength: Number.isFinite(item.context_length) ? item.context_length : null,
         tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"],
