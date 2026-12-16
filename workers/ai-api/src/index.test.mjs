@@ -1053,3 +1053,75 @@ test("RIL extraction refuses implicit Vault-wide scope before database access", 
     assert.equal(calls, 1);
   } finally { globalThis.fetch = original; }
 });
+
+
+test("Research returns a scoped report, sanitizes invalid citations, and never calls credit-backed providers", async () => {
+  const original = globalThis.fetch;
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ url: String(url), method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname.includes("/models/gemini-embedding-2:embedContent")) {
+      return Response.json({ embedding: { values: Array(768).fill(0.1) } });
+    }
+    if (parsed.pathname === "/rest/v1/rpc/search_chunks_vector") return Response.json([]);
+    if (parsed.pathname === "/rest/v1/rpc/search_chunks_keyword") return Response.json([]);
+    if (parsed.pathname === "/rest/v1/ril_entities" || parsed.pathname === "/rest/v1/ril_claims" || parsed.pathname === "/rest/v1/ril_relationships") return Response.json([]);
+    if (parsed.pathname.includes("/models/gemini-3.8-flash:generateContent")) {
+      const payload = JSON.parse(init.body);
+      assert.match(payload.systemInstruction.parts[0].text, /Source-established/);
+      assert.match(payload.systemInstruction.parts[0].text, /No approved RIL records/);
+      assert.equal(payload.generationConfig.maxOutputTokens, 1536);
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "## Source-established\\nNo selected source evidence was retrieved. [9]\\n\\n## General context\\nBackground only." }] } }] });
+    }
+    throw new Error("unexpected_research_route_" + parsed.pathname);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/research", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({ instruction: "Investigate how this subject developed.", scope: "vault", length: "standard" }),
+    }), { ...env, GEMINI_API_KEY: "google-key", AWS_BEARER_TOKEN_BEDROCK: "bedrock-token", GROQ_API_KEY: "groq-key", GROQ_ZDR_CONFIRMED: "true" });
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.status, "completed");
+    assert.equal(payload.provider, "google");
+    assert.equal(payload.costClass, "free_tier");
+    assert.equal(payload.sources.length, 0);
+    assert.match(payload.report, /\\[citation unavailable\\]/);
+    assert.ok(payload.warnings.includes("no_source_evidence_retrieved"));
+    assert.ok(payload.warnings.includes("no_approved_ril_context"));
+    assert.equal(calls.some(call => call.url.includes("bedrock-runtime") || call.url.includes("groq.com")), false);
+    assert.ok(calls.some(call => call.url.includes("/rest/v1/rpc/search_chunks_vector")));
+    assert.ok(calls.some(call => call.url.includes("/rest/v1/rpc/search_chunks_keyword")));
+  } finally { globalThis.fetch = original; }
+});
+
+test("Research validates Workspace ownership before retrieval and never searches a foreign Workspace", async () => {
+  const original = globalThis.fetch;
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    const parsed = new URL(String(url));
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/workspaces") return Response.json([]);
+    throw new Error("research_must_not_retrieve_outside_workspace");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/research", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        instruction: "Investigate the subject.",
+        scope: "workspace",
+        workspaceId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      }),
+    }), env);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: "workspace_not_found" });
+    assert.equal(calls, 2);
+  } finally { globalThis.fetch = original; }
+});
