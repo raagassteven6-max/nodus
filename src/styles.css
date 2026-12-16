@@ -115,3 +115,11 @@
  .ril-candidate .section-head{flex-direction:column}
  .ril-review-actions>*{flex:1}
 }
+
+
+/* Compact chat model control */
+.composer-model{display:flex;align-items:center;gap:9px;padding:0 0 9px;border-bottom:1px solid #223044;margin-bottom:9px}
+.composer-model label{font-size:10px;color:#8295ad;white-space:nowrap}
+.composer-model select{max-width:min(100%,340px);min-width:0;background:#101b29;color:#dbe7f5;border:1px solid #2a3b50;border-radius:7px;padding:7px 10px;font-size:11px;outline:none}
+.composer-model select:focus{border-color:#4776ac}
+@media(max-width:760px){.composer-model select{flex:1;max-width:none}}
