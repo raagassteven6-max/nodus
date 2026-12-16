@@ -26,7 +26,7 @@ export type ResearchSource = {
   sourceType: "retrieved_chunk" | "approved_ril_evidence";
 };
 export type ResearchResult = {
-  status: "completed"; report: string; sources: ResearchSource[];
+  status: "completed"; report: string; partial?: boolean; sources: ResearchSource[];
   model: string; provider: string; costClass: string; scope: "vault" | "workspace";
   workspaceId: string | null; promptVersion: string;
   retrieval: { strategy: string; maxEvidence: number; retrievedCount: number };
