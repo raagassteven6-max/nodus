@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { ArrowDownToLine, BookOpen, Check, Clipboard, LoaderCircle, Sparkles } from "lucide-react";
 import { backend, listWorkspaces, type ResearchResult, type Workspace } from "../lib/backend";
 import { MessageMarkdown } from "./MessageMarkdown";
+import { formatModelDisplayName } from "../lib/model-label";
 
 export function ResearchPage() {
   const [instruction, setInstruction] = useState("");
@@ -163,6 +164,20 @@ export function ResearchPage() {
             </select>
             <small>Choose the provider that will run this investigation.</small>
           </label>
+          {provider === "groq" && (
+            <label className="workspace-field groq-account-field">
+              <span>Groq API Account</span>
+              <select value={groqAccountId} onChange={e => {
+                setGroqAccountId(e.target.value as "GQ-KEY1" | "GQ-KEY2" | "GQ-KEY3");
+                localStorage.setItem("nodus.researchGroqAccount", e.target.value);
+              }}>
+                <option value="GQ-KEY1">GQ-KEY1 — Original Key</option>
+                <option value="GQ-KEY2">GQ-KEY2 — Second Account</option>
+                <option value="GQ-KEY3">GQ-KEY3 — Third Account</option>
+              </select>
+              <small>Choose the API account independently of the Groq model. Only this account is used; no rotation or provider fallback.</small>
+            </label>
+          )}
           <label className="workspace-field">
             <span>Model</span>
             <select value={modelId} onChange={e => {
@@ -171,26 +186,12 @@ export function ResearchPage() {
             }} disabled={!modelCatalog.some(model => model.provider === provider)}>
               {modelCatalog.filter(model => model.provider === provider).map(model => (
                 <option key={model.id} value={model.id}>
-                  {model.name || model.id}{model.costClass === "credit_backed" ? " · AWS-billed" : " · Free tier"}
+                  {formatModelDisplayName(model.id, model.name)}{model.costClass === "credit_backed" ? " · AWS-Billed" : " · Free Tier"}
                 </option>
               ))}
             </select>
             <small>{modelCatalog.find(model => model.id === modelId)?.price || "Select a model available for Research."}</small>
           </label>
-          {provider === "groq" && (
-            <label className="workspace-field">
-              <span>Groq API account</span>
-              <select value={groqAccountId} onChange={e => {
-                setGroqAccountId(e.target.value as "GQ-KEY1" | "GQ-KEY2" | "GQ-KEY3");
-                localStorage.setItem("nodus.researchGroqAccount", e.target.value);
-              }}>
-                <option value="GQ-KEY1">GQ-KEY1 · Original key</option>
-                <option value="GQ-KEY2">GQ-KEY2 · Second account</option>
-                <option value="GQ-KEY3">GQ-KEY3 · Third account</option>
-              </select>
-              <small>Selected account is used exactly as chosen. No key rotation or fallback.</small>
-            </label>
-          )}
           <label className="workspace-field">
             <span>Knowledge scope</span>
             <select value={scope} onChange={e => setScope(e.target.value as "vault" | "workspace")}>
