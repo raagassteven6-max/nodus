@@ -1,0 +1,175 @@
+# Nodus Frontend Component Audit — UI Redesign Safety Reference
+
+**Repository:** `raagassteven6-max/nodus`  
+**Branch reviewed:** `main`  
+**Audit date:** 2026-12-17  
+**Purpose:** Pre-redesign component and dependency audit to reduce regressions, broken navigation, orphaned handlers, and dead functionality while moving UI sections.  
+**Status:** Working reference for Phase One; not a final architecture or visual specification.  
+**Owner signature:** Steven R.
+
+---
+
+## 1. Audit boundary and confidence
+
+This is a source-level inspection of the current repository frontend structure and its visible imports, routes, component responsibilities, styling, and backend boundary. It is intended as a migration safety map.
+
+It is **not** a claim that every route has been runtime-tested or that a formal unused-code analyzer has completed. Before implementation, refresh this audit against the exact current branch and run the repository's actual typecheck, build, and tests. Re-audit any files changed since this snapshot.
+
+## 2. Current frontend structure observed
+
+| Path | Observed role | Redesign handling |
+|---|---|---|
+| `src/App.tsx` | Main app shell, route table, navigation/sidebar, shared page helpers, and multiple page-level components; currently a large single file (~56 KB) | Highest-risk refactor target. Extract/reorganize incrementally; preserve route and behavior contracts |
+| `src/styles.css` | Main global styling and layout rules (~41 KB); current dark/navy/blue theme and responsive styles | Keep theme initially. Establish CSS variables/tokens and migrate styles in small, verified steps |
+| `src/main.tsx` | React application entry point | Keep stable unless mounting/provider structure requires a change |
+| `src/components/MessageMarkdown.tsx` | Markdown rendering for chat messages | Reuse; do not replace during shell/page restructuring |
+| `src/components/MessageMarkdown.test.tsx` | Tests for message Markdown component | Preserve and run |
+| `src/components/ResearchPage.tsx` | Research/RIL page implementation separated from App.tsx | Treat as existing feature integration; preserve props, callbacks, API calls, and behavior |
+| `src/components/ui/button.tsx` | Existing reusable button primitive | Review and reuse where compatible; do not create parallel button systems casually |
+| `src/lib/backend.ts` | Frontend backend/API operations, data types, and Supabase/Worker boundary (~26 KB) | Treat as protected behavior layer; UI work should call existing operations rather than duplicate them |
+| `src/lib/model-label.ts` | Model display-label utility | Preserve; shared with model UI |
+| `src/lib/cn.ts` | Class-name utility | Preserve and reuse where appropriate |
+| `src/lib/storage-fetch.ts` | Storage-fetch utility | Avoid altering unless a verified UI integration defect requires it |
+| `src/lib/*.test.ts` | Backend, model-label, storage-fetch tests | Preserve; run relevant suites after changes |
+| `package.json` | React 19, React Router 7, Vite, TypeScript, Vitest, Tailwind v4, lucide-react and related dependencies | Existing stack is sufficient for Phase One; avoid adding a new styling/UI framework without a concrete need |
+
+### Existing route map observed in App.tsx
+
+- `/` → redirects to `/home`
+- `/home` → HomePage
+- `/conversations` → ConversationsPage
+- `/conversations/:id` → ChatPage (new conversation uses the existing `new` route convention)
+- `/vault` → VaultPage
+- `/vault/:documentId` → DocumentPage
+- `/workspaces/:id` → WorkspacePage
+- `/research` → ResearchPage
+- `/second-brain` → BrainPage
+- `/settings` → SettingsPage
+- Unknown routes → redirect to `/home`
+
+**Do not silently remove or break routes** during the new Vault / Chat / Lab navigation. Route migration, redirects, and feature availability must be explicitly mapped and tested.
+
+## 3. Current App.tsx responsibilities and migration map
+
+App.tsx currently combines the application frame with many page implementations. Before splitting it, trace each component's state, data loading, route params, callbacks, and backend operations.
+
+| Current element / page | Responsibilities to preserve |
+|---|---|
+| `App` | Auth session state, mobile navigation open/close, sidebar/topbar, current route, page rendering |
+| `useData` | Shared asynchronous loading, busy/error state, refresh, and data setter behavior |
+| `pageName` | Route-aware breadcrumb/page label |
+| `Heading` | Shared page title, eyebrow, subtitle, optional action layout |
+| `State` | Loading/error/empty/content states and retry behavior |
+| `HomePage` | Document/conversation/workspace counts, recent conversation links, new-chat navigation |
+| `ConversationsPage` | Conversation listing, empty/loading/error states, opening and creating conversations |
+| `ChatPage` | Conversation fetch/history, workspace association, retrieval scope, model catalog, manual model choice, Groq account selection, send/retry/error states, citations, message Markdown, mobile thread list |
+| `VaultPage` | Document listing/search/upload/status, forget-review workflow and related controls |
+| `DocumentPage` | Document detail and existing document operations |
+| `WorkspacePage` | Workspace detail, source membership, workspace operations and conversations |
+| `BrainPage` | Existing Second Brain/RIL entry and page functionality; investigate exact behavior before moving |
+| `SettingsPage` | Existing settings/auth/configuration functionality |
+
+This table is a responsibility map, not a proposal to extract every component in one pass. Keep component names or add a documented compatibility mapping while routes and layouts are moved.
+
+## 4. Critical behavior contracts to protect
+
+### Chat
+- Conversation IDs and `/conversations/:id` route handling must remain stable.
+- New conversation creation must preserve the current `new` route/navigation behavior.
+- Existing conversations retain their stored workspace relationship and history.
+- Retrieval scope values and backend arguments must not be changed just to match new UI labels.
+- Preserve current model catalog loading, manual model selection, and persisted selection.
+- Preserve independent Groq account selection and local preference key behavior.
+- Preserve no-silent-model-switch / provider-fallback error handling for manual selections.
+- Preserve retry/idempotency key behavior for message send.
+- Preserve loading guards, send disabled states, notices, source citations, and message rendering.
+
+### Vault and documents
+- Master document ownership and upload flow stay in Vault/Sources.
+- Existing upload stages, processing states, search/filter behavior, detail links, and error/retry states must not be dropped.
+- Existing Forget / review flows are not ordinary document deletion; preserve their explicit review controls and backend semantics.
+- Document removal from a workspace must remain distinct from deleting the Vault document.
+
+### Workspaces
+- Preserve workspace IDs and route parameters.
+- Preserve create/update/delete and document membership operations.
+- Preserve conversation associations and detached/deleted-workspace history behavior.
+- Do not implement a second upload/library model inside Workspace pages.
+
+### Research / RIL / Second Brain
+- ResearchPage is already separate; do not rewrite it as a visual shell placeholder.
+- Trace its calls and data expectations before moving it under Lab.
+- Second Brain is a separate existing route/page; its current feature state and relationship to RIL must be checked before any consolidation or redirect.
+- Avoid representing a prototype as complete or silently disabling an existing page.
+
+### Authentication and app shell
+- Preserve Supabase session initialization and auth-state subscription cleanup.
+- Preserve signed-in/signed-out states and sign-out behavior.
+- Keep mobile menu open/close and scrim accessibility behavior.
+- Preserve route fallback and page breadcrumbs during navigation changes.
+
+## 5. UI and CSS risk notes
+
+1. **Large App.tsx is a coupling risk.** It mixes routing, page composition, data orchestration, and feature logic. Extracting components can change hook lifecycles, state ownership, and effect timing if done carelessly.
+2. **Global CSS is large and selector-driven.** Moving markup or renaming classes can break styles without TypeScript errors. Keep a class mapping and verify responsive behavior after each extraction.
+3. **Existing theme is provisional.** Keep colors and visual treatment for now. Centralize tokens through CSS custom properties before broad polish; avoid mixing final branding decisions into structural work.
+4. **Tailwind v4 is installed alongside handwritten global CSS.** Do not assume the app is already fully Tailwind-componentized or convert all styles to a new system as part of Phase One.
+5. **The existing UI primitive inventory is small.** There is a button primitive, but most current UI is authored directly in App.tsx/CSS. Introduce shared primitives only where repeated use is real and behavior remains identical.
+6. **Route-based state and page-local state are coupled.** Preserve deep links, refresh behavior, back/forward navigation, and direct access to document/workspace/conversation routes.
+7. **Responsive CSS must be checked at narrow widths.** Current desktop sidebar, topbar, chat rail, document grid, modals, menus, and page padding may have specific mobile behavior. Do not assume changing the primary nav automatically solves mobile layouts.
+8. **Avoid visual-only dead controls.** Every button, card, menu item, tab, selector, and placeholder must either navigate, call a real operation, change actual state, or be clearly marked Coming Soon and disabled/non-interactive.
+9. **Do not duplicate backend behavior in UI.** Keep API/data transformations in existing backend/lib layer unless a reviewed refactor intentionally relocates and tests them.
+10. **No speculative deletion.** A function, route, CSS selector, or state variable should not be removed merely because it appears unrelated to the new three-tab layout. Prove unused status through reference tracing, build/typecheck, tests, and targeted runtime checks.
+
+## 6. Dead-function and orphan-control prevention checklist
+
+Before deleting, renaming, or moving any function/component/style:
+
+- [ ] Search all imports, direct references, JSX references, route registrations, and callback references.
+- [ ] Check whether it is referenced by tests, lazy/effect callbacks, route parameters, or dynamic lookup.
+- [ ] Check whether its CSS class is applied by markup, conditional states, or responsive variants.
+- [ ] Trace any backend operation it invokes and preserve the operation's call contract.
+- [ ] Verify whether the UI is an existing entry point to a feature even if that feature is prototype/unfinished.
+- [ ] Run TypeScript typecheck and production build.
+- [ ] Run all relevant Vitest tests.
+- [ ] Test direct URL load, in-app navigation, refresh, browser back/forward, and sign-in state.
+- [ ] Test mobile and desktop; include loading, empty, error, disabled, and success states.
+- [ ] Confirm no visible control is dead and no existing feature has become unreachable.
+- [ ] Record any intentionally removed/deprecated behavior and the replacement route/control.
+
+## 7. Recommended Phase One refactor order
+
+1. Reconfirm branch and working tree; read this document and `FRONTEND_UI_DIRECTION.md`.
+2. Establish baseline: typecheck, build, tests, route inventory, and current staging behavior. Record failures that predate redesign.
+3. Add shared CSS tokens and small layout primitives without changing page behavior.
+4. Introduce the new app shell/navigation while keeping legacy routes reachable and mapped.
+5. Move or compose Vault/Sources and Workspace screens incrementally; keep backend calls in place.
+6. Reorganize Chat shell and scope affordance while protecting all current chat state and model/provider/account logic.
+7. Add Lab landing structure and route Research/ResearchPage into it without breaking direct access; connect Written Content only to its existing flow or clearly label it not yet implemented.
+8. Add explicit redirects/aliases only after route-by-route parity is verified.
+9. Run regression checks, inspect mobile and desktop staging, and review the final diff for unused imports, unreachable controls, and accidental feature removals.
+
+## 8. Baseline test commands
+
+Use the repo's scripts (from package.json):
+
+- `npm run typecheck`
+- `npm run build`
+- `npm test`
+
+If dependency installation or execution is unavailable in the working environment, record that as **not run**, not as a passing check. Add targeted tests for newly extracted components and critical route/interaction behavior where coverage is currently missing.
+
+## 9. Audit limitations / items to verify during scheduled work
+
+- This document does not assert formal whole-repository dead-code analysis or complete runtime coverage.
+- Confirm exact App.tsx component boundaries and all page operations from the latest branch before extraction; the file is large and can change after this audit.
+- Inspect the remaining CSS and feature-specific page sections for selector collisions and stateful modal/control behavior as each area is touched.
+- Inspect ResearchPage and BrainPage end-to-end before their new Lab placement is implemented.
+- Determine whether any existing Home/Conversations/Workspace/Second Brain routes need compatibility links after the new navigation is introduced.
+- Verify current tests and build on the live checkout before claiming a clean baseline.
+
+---
+
+**Working rule:** Move presentation in small, reversible steps. Keep existing functions and feature paths alive until the replacement is connected, tested, and verified.
+
+**Signed:** Steven R.
