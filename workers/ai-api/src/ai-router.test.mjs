@@ -206,7 +206,7 @@ test("Groq secondary key is tried when the primary key is rate-limited", async (
   const result = await chat({ GROQ_API_KEY: "primary", GROQ_API_KEY_2: "secondary", GROQ_ZDR_CONFIRMED: "true" }, {
     messages: [{ role: "user", content: "Hello there." }],
   }, {
-    modelId: "openai/gpt-oss-20b", logger: null,
+    modelId: "meta-models/muse-spark-open", logger: null,
     fetch: async (_url, init) => {
       keys.push(new Headers(init.headers).get("authorization"));
       if (keys.length === 1) return new Response("rate limited", { status: 429 });
@@ -214,6 +214,7 @@ test("Groq secondary key is tried when the primary key is rate-limited", async (
     },
   });
   assert.equal(result.text, "secondary worked");
+  assert.equal(result.model, "meta-models/muse-spark-open");
   assert.deepEqual(keys, ["Bearer primary", "Bearer secondary"]);
   assert.equal(result.account, "groq-secondary");
 });
