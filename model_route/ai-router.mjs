@@ -122,9 +122,25 @@ function geminiAccounts(env) {
       return an - bn;
     });
 }
-function accountFor(env, provider) {
+function accountFor(env, provider, selectedAccount) {
   if (provider === "google") return geminiAccounts(env);
-  if (provider === "groq") return ["GROQ_API_KEY", "GROQ_API_KEY_2"].filter((name) => typeof env[name] === "string" && env[name].trim()).map((name, index) => ({ name, key: env[name].trim(), alias: index === 0 ? "groq-primary" : "groq-secondary" }));
+  if (provider === "groq") {
+    const bindings = {
+      "GQ-KEY1": { name: "GROQ_API_KEY", alias: "GQ-KEY1" },
+      "GQ-KEY2": { name: "GROQ_API_KEY_2", alias: "GQ-KEY2" },
+      "GQ-KEY3": { name: "GROQ_API_KEY_3", alias: "GQ-KEY3" },
+    };
+    if (selectedAccount !== undefined) {
+      const selected = bindings[selectedAccount];
+      if (!selected) return [];
+      const key = env[selected.name];
+      return typeof key === "string" && key.trim() ? [{ ...selected, key: key.trim() }] : [];
+    }
+    return [
+      { name: "GROQ_API_KEY", key: env.GROQ_API_KEY, alias: "groq-primary" },
+      { name: "GROQ_API_KEY_2", key: env.GROQ_API_KEY_2, alias: "groq-secondary" },
+    ].filter(item => typeof item.key === "string" && item.key.trim());
+  }
   if (provider === "aws-bedrock") return typeof env.AWS_BEARER_TOKEN_BEDROCK === "string" && env.AWS_BEARER_TOKEN_BEDROCK.trim()
     ? [{ name: "AWS_BEARER_TOKEN_BEDROCK", key: env.AWS_BEARER_TOKEN_BEDROCK.trim(), alias: "aws-bedrock-api-key" }] : [];
   return [];
@@ -236,8 +252,11 @@ export async function chat(env, input, options = {}) {
       skipped.push({ model: candidate.model, reason: candidate.provider === "groq" ? "groq_zdr_not_confirmed" : "aws_paid_fallback_disabled" });
       continue;
     }
-    const accounts = accountFor(env, candidate.provider);
+    const accounts = accountFor(env, candidate.provider, candidate.provider === "groq" ? options.groqAccountId : undefined);
     if (!accounts.length) {
+      if (manual && candidate.provider === "groq" && options.groqAccountId !== undefined) {
+        throw Object.assign(new Error("selected_groq_account_unavailable"), { code: "selected_account_unavailable" });
+      }
       if (manual) throw Object.assign(new Error("selected_model_provider_unavailable"), { code: "selected_model_unavailable" });
       skipped.push({ model: candidate.model, reason: "provider_credentials_missing" });
       continue;

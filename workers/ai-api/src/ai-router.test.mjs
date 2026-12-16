@@ -283,6 +283,46 @@ test("Groq secondary key is tried when the primary key is rate-limited", async (
 });
 
 
+
+test("Research manual Groq account selection maps each selector to its exact secret and honors the selected model", async () => {
+  const cases = [
+    ["GQ-KEY1", "primary-test"],
+    ["GQ-KEY2", "secondary-test"],
+    ["GQ-KEY3", "tertiary-test"],
+  ];
+  for (const [groqAccountId, expectedKey] of cases) {
+    const calls = [];
+    const result = await chat({
+      GROQ_API_KEY: "primary-test", GROQ_API_KEY_2: "secondary-test",
+      GROQ_API_KEY_3: "tertiary-test", GROQ_ZDR_CONFIRMED: "true",
+    }, { messages: [{ role: "user", content: "Research this." }] }, {
+      task: "research", modelId: "openai/gpt-oss-20b", groqAccountId, logger: null,
+      fetch: async (url, init) => {
+        calls.push({ url: String(url), auth: new Headers(init.headers).get("authorization"), body: JSON.parse(init.body) });
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: "selected" } }] });
+      },
+    });
+    assert.equal(result.model, "openai/gpt-oss-20b");
+    assert.equal(result.account, groqAccountId);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].auth, `Bearer ${expectedKey}`);
+    assert.equal(calls[0].body.model, "openai/gpt-oss-20b");
+    assert.equal(calls[0].url, "https://api.groq.com/openai/v1/chat/completions");
+  }
+});
+
+test("Research missing selected Groq key fails closed without trying another account or provider", async () => {
+  const calls = [];
+  await assert.rejects(() => chat({
+    GROQ_API_KEY: "primary-test", GROQ_API_KEY_3: "tertiary-test",
+    GEMINI_API_KEY: "google-test", GROQ_ZDR_CONFIRMED: "true",
+  }, { messages: [{ role: "user", content: "Research this." }] }, {
+    task: "research", modelId: "openai/gpt-oss-20b", groqAccountId: "GQ-KEY2", logger: null,
+    fetch: async url => { calls.push(String(url)); return new Response("unexpected"); },
+  }), error => error.code === "selected_account_unavailable");
+  assert.deepEqual(calls, []);
+});
+
 test("Research is a dedicated task with free-tier candidates ahead of any credit-backed models", () => {
   const selected = selectModel({ messages: [{ role: "user", content: "Investigate the question and synthesize the source material." }] }, { task: "research" });
   assert.equal(selected.task, "research");
