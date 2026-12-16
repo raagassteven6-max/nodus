@@ -805,6 +805,21 @@ function validateResearchCitations(report, sourceCount) {
   return { text, invalid };
 }
 
+const RESEARCH_EPISTEMIC_SECTIONS = [
+  "Source-established", "User-established", "Cross-source inference",
+  "Analytical interpretation", "General context", "Hypothesis", "Unknown / unsupported",
+];
+
+function validateResearchSections(report) {
+  const normalized = report.toLocaleLowerCase();
+  const missing = RESEARCH_EPISTEMIC_SECTIONS.filter((label) => !normalized.includes(label.toLocaleLowerCase()));
+  if (!missing.length) return { text: report, missing: [] };
+  const additions = missing.map((label) =>
+    `## ${label}\nThis category was not explicitly addressed in the generated report. Treat it as unresolved rather than assuming the category has no relevant material.`
+  );
+  return { text: `${report.trim()}\n\n${additions.join("\n\n")}`, missing };
+}
+
 async function handleResearch(request, env, user) {
   const body = await readJson(request);
   const instruction = body.instruction;
@@ -887,11 +902,13 @@ async function handleResearch(request, env, user) {
     if (error?.code === "selected_model_rate_limited") throw new HttpError(429, "research_provider_rate_limited");
     throw new HttpError(503, "research_free_provider_unavailable");
   }
-  const checked = validateResearchCitations(generated.text, sources.length);
+  const sections = validateResearchSections(generated.text);
+  const checked = validateResearchCitations(sections.text, sources.length);
   const warnings = [...ril.warnings];
   if (!sources.length) warnings.push("no_source_evidence_retrieved");
   if (!ril.recordCount) warnings.push("no_approved_ril_context");
   if (checked.invalid) warnings.push("invalid_citations_removed");
+  if (sections.missing.length) warnings.push("missing_epistemic_sections");
   if (generated.partial) warnings.push("provider_output_limit_reached");
   return json({
     status: "completed", report: checked.text, partial: generated.partial === true,
