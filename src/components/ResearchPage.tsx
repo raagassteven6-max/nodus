@@ -191,6 +191,7 @@ export function ResearchPage() {
               <button className="quiet-btn" type="button" onClick={exportReport}><ArrowDownToLine size={14}/> Export .md</button>
             </div>
           </div>
+          {result.partial && <div className="inline-alert research-alert">The provider reached its output limit. This report is partial; do not treat it as a complete investigation.</div>}
           {result.warnings.length > 0 && <div className="research-warnings">{result.warnings.map(w => <span key={w}>{w.replaceAll("_", " ")}</span>)}</div>}
           <article className="research-report detail-panel"><MessageMarkdown content={result.report}/></article>
           <div className="research-ledger">
