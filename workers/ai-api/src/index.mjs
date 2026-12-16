@@ -831,6 +831,7 @@ async function handleResearch(request, env, user) {
   const audience = typeof body.audience === "string" ? body.audience.trim().slice(0, 120) : "";
   const tone = typeof body.tone === "string" ? body.tone.trim().slice(0, 120) : "";
   const includeSuggestions = body.includeSuggestions === true;
+  const modelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
   if (typeof instruction !== "string" || !instruction.trim() || instruction.length > RESEARCH_MAX_INSTRUCTION_CHARS) {
     throw new HttpError(400, "invalid_research_instruction");
   }
@@ -839,6 +840,7 @@ async function handleResearch(request, env, user) {
   if (scope === "workspace" && !uuid(workspaceId)) throw new HttpError(400, "workspace_required");
   if (!RESEARCH_FORMATS.has(format)) throw new HttpError(400, "invalid_research_format");
   if (!RESEARCH_LENGTHS.has(length)) throw new HttpError(400, "invalid_research_length");
+  if (!modelId || modelId === "auto") throw new HttpError(400, "research_model_required");
   if (scope === "workspace") {
     const workspaceQuery = new URLSearchParams({
       select: "id", id: `eq.${workspaceId}`, owner_id: `eq.${user.id}`, limit: "1",
@@ -897,11 +899,15 @@ async function handleResearch(request, env, user) {
       messages: [{ role: "user", content: instruction.trim() }],
     }, {
       timeoutMs: 30000, dataClass: "private", task: "research",
-      allowPaidFallback: false,
+      modelId, allowPaidFallback: true,
     });
   } catch (error) {
     if (error?.code === "selected_model_rate_limited") throw new HttpError(429, "research_provider_rate_limited");
-    throw new HttpError(503, "research_free_provider_unavailable");
+    if (error?.code === "selected_model_unknown") throw new HttpError(400, "research_model_unknown");
+    if (error?.code === "selected_model_not_supported_for_task") throw new HttpError(400, "research_model_not_supported");
+    if (error?.code === "selected_model_unavailable") throw new HttpError(503, "research_model_unavailable");
+    if (error?.code === "selected_model_failed") throw new HttpError(502, "research_model_request_failed");
+    throw new HttpError(503, "research_model_unavailable");
   }
   const sections = validateResearchSections(generated.text);
   const checked = validateResearchCitations(sections.text, sources.length);
