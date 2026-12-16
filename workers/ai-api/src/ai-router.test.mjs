@@ -191,6 +191,69 @@ test("Bedrock Converse adapter uses the configured API key and regional model in
   assert.equal(calls[0].body.messages[0].content[0].text, "Hello.");
 });
 
+test("all configured AWS Research models use the documented Converse request contract", async () => {
+  const cases = [
+    ["aws/nova-micro", "apac.amazon.nova-micro-v1:0", null],
+    ["aws/nova-lite", "apac.amazon.nova-lite-v1:0", null],
+    ["aws/nemotron-nano-3-30b", "nvidia.nemotron-nano-3-30b", null],
+    ["aws/gpt-oss-20b", "openai.gpt-oss-20b-1:0", null],
+    ["aws/glm-4.7-flash", "zai.glm-4.7-flash", null],
+    ["aws/ministral-14b", "mistral.ministral-3-14b-instruct", null],
+    ["aws/qwen3-next-80b", "qwen.qwen3-next-80b-a3b", "flex"],
+  ];
+  for (const [appModel, bedrockModelId, serviceTier] of cases) {
+    const calls = [];
+    const result = await chat({
+      AWS_BEARER_TOKEN_BEDROCK: "bedrock-test-token",
+      AWS_BEDROCK_REGION: "ap-northeast-1",
+    }, {
+      system: "Research system.",
+      generationConfig: { maxOutputTokens: 1536, temperature: 0.2 },
+      messages: [{ role: "user", content: "Research this test question." }],
+    }, {
+      task: "research", modelId: appModel, allowPaidFallback: true, logger: null,
+      fetch: async (url, init) => {
+        calls.push({ url: String(url), headers: new Headers(init.headers), body: JSON.parse(init.body) });
+        return Response.json({
+          output: { message: { role: "assistant", content: [{ text: "Verified response." }] } },
+          stopReason: "end_turn",
+        });
+      },
+    });
+    assert.equal(result.model, appModel);
+    assert.equal(result.provider, "aws-bedrock");
+    assert.equal(result.text, "Verified response.");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, `https://bedrock-runtime.ap-northeast-1.amazonaws.com/model/${bedrockModelId}/converse`);
+    assert.equal(calls[0].headers.get("authorization"), "Bearer bedrock-test-token");
+    assert.equal(calls[0].body.messages[0].role, "user");
+    assert.equal(calls[0].body.messages[0].content[0].text, "Research this test question.");
+    assert.equal(calls[0].body.inferenceConfig.maxTokens, 1536);
+    if (serviceTier) assert.deepEqual(calls[0].body.serviceTier, { type: serviceTier });
+    else assert.equal(calls[0].body.serviceTier, undefined);
+  }
+});
+
+test("Bedrock HTTP errors preserve safe AWS error codes and messages without credentials", async () => {
+  const warnings = [];
+  await assert.rejects(() => chat({
+    AWS_BEARER_TOKEN_BEDROCK: "bedrock-test-token",
+    AWS_BEDROCK_REGION: "ap-northeast-1",
+  }, {
+    messages: [{ role: "user", content: "Test." }],
+  }, {
+    task: "research", modelId: "aws/nemotron-nano-3-30b", allowPaidFallback: true,
+    logger: { warn: (...args) => warnings.push(args) },
+    fetch: async () => new Response(JSON.stringify({
+      code: "ValidationException",
+      message: "Invalid inference parameter. Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    }), { status: 400, headers: { "content-type": "application/json" } }),
+  }), (error) => error.code === "selected_model_failed");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0][1].reason, /http_400:ValidationException:Invalid inference parameter/);
+  assert.doesNotMatch(warnings[0][1].reason, /abcdefghijklmnopqrstuvwxyz0123456789/);
+});
+
 test("Bedrock paid fallback can be explicitly disabled without affecting free providers", async () => {
   const models = availableChatModels({
     GEMINI_API_KEY: "google-key",
