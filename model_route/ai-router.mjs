@@ -155,7 +155,7 @@ function bedrockText(body) {
   const text = Array.isArray(message?.content) ? message.content.filter((part) => typeof part?.text === "string").map((part) => part.text).join("") : "";
   if (body?.stopReason === "guardrail_intervened" || body?.stopReason === "content_filtered") throw new Error("blocked_response");
   if (!text.trim()) throw new Error("empty_response");
-  return text;
+  return { text, partial: body?.stopReason === "max_tokens" };
 }
 async function callBedrockConverse(account, model, input, fetchImpl, ms, env) {
   const region = typeof env.AWS_BEDROCK_REGION === "string" && env.AWS_BEDROCK_REGION.trim() ? env.AWS_BEDROCK_REGION.trim() : "ap-northeast-1";
