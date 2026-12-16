@@ -220,3 +220,10 @@ Do not invent repository structure, database fields, or API contracts. Do not ma
 ---
 
 **Steven R.**
+
+
+## Phase One implementation update — 2026-12-17
+
+Branch `feat/ui-phase-one` introduces the mobile-responsive primary product tab strip (Vault / Chat / Lab), routes `/` to the existing new-chat route, and adds a Lab landing page with Research and Workspace-linked Written Content entry points plus non-interactive Coming Soon cards for Audio Overview, Slide Deck, and Mind Map. Existing route handlers, ChatPage model/provider/Groq-account controls, backend imports and ResearchPage integration are retained. The existing Vault and Workspace pages remain the underlying sources/workspace destinations; no duplicate storage or backend contract was introduced. Theme remains provisional and new layout styling uses CSS variables/pure CSS.
+
+**Validation status:** source changes committed to the feature branch; automated typecheck/build, runtime route/interaction checks, and staging deployment must be confirmed by CI/deployment before this phase is considered shipped. Do not interpret this note as a successful runtime test or deployment claim.
