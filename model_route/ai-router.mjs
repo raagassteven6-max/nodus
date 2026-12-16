@@ -162,7 +162,7 @@ async function callBedrockConverse(account, model, input, fetchImpl, ms, env) {
   }));
   const body = {
     messages,
-    inferenceConfig: { maxTokens: PAID_MAX_TOKENS, temperature: 0.2 },
+    inferenceConfig: { maxTokens: PAID_MAX_TOKENS },
     ...(model.serviceTier ? { serviceTier: { type: model.serviceTier } } : {}),
     ...(typeof input.system === "string" && input.system.trim() ? { system: [{ text: input.system }] } : {}),
   };
