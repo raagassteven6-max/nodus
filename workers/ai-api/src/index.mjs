@@ -892,8 +892,9 @@ async function handleResearch(request, env, user) {
   if (!sources.length) warnings.push("no_source_evidence_retrieved");
   if (!ril.recordCount) warnings.push("no_approved_ril_context");
   if (checked.invalid) warnings.push("invalid_citations_removed");
+  if (generated.partial) warnings.push("provider_output_limit_reached");
   return json({
-    status: "completed", report: checked.text,
+    status: "completed", report: checked.text, partial: generated.partial === true,
     sources: sources.map((source, index) => ({
       citation: index + 1, documentId: source.document_id,
       documentTitle: source.document_title ?? source.document_id,
