@@ -1,4 +1,4 @@
-import { chat, embed, embedBatch } from "../../../model_route/ai-router.mjs";
+import { chat, embed, embedBatch, availableChatModels } from "../../../model_route/ai-router.mjs";
 import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
 import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
@@ -680,6 +680,8 @@ async function handleChat(request, env, user) {
   const body = await readJson(request);
   const conversationId = body.conversationId;
   const prompt = body.message;
+  const modelId = body.modelId ?? "auto";
+  if (typeof modelId !== "string" || modelId.length > 120) throw new HttpError(400, "invalid_model_id");
   const scope = body.scope ?? "vault";
   const workspaceId = body.workspaceId ?? null;
   const idempotencyKey = request.headers.get("idempotency-key") ?? body.idempotencyKey;
@@ -827,8 +829,11 @@ async function handleChat(request, env, user) {
           ...history.slice(-12).map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content })),
           { role: "user", content: prompt },
         ],
-      }, { timeoutMs: 15000, dataClass: "private", ...(sources.length ? { task: "document_analysis" } : {}) });
-    } catch {
+      }, { timeoutMs: 15000, dataClass: "private", modelId, ...(sources.length ? { task: "document_analysis" } : {}) });
+    } catch (error) {
+      if (error?.code === "selected_model_rate_limited") throw new HttpError(429, "selected_model_rate_limited_retry_later");
+      if (error?.code === "selected_model_unavailable" || error?.code === "selected_model_unknown" || error?.code === "selected_model_not_supported_for_task") throw new HttpError(422, error.code);
+      if (error?.code === "selected_model_failed") throw new HttpError(502, "selected_model_request_failed");
       throw new HttpError(503, "ai_provider_unavailable");
     }
 
@@ -1165,6 +1170,7 @@ async function handle(request, env) {
   if (url.pathname === "/v1/documents/forget-status") return handleForgetStatus(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/conversations") return handleConversation(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/chat") return handleChat(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/models") return json({ models: availableChatModels(env, { dataClass: "private" }) }, 200, headers);
   if (url.pathname === "/v1/ril/extract") return handleRilExtract(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/ril/review") return handleRilReview(request, env, user).then((r) => addHeaders(r, headers));
   throw new HttpError(404, "route_not_found");
