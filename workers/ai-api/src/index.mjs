@@ -832,6 +832,10 @@ async function handleResearch(request, env, user) {
   const tone = typeof body.tone === "string" ? body.tone.trim().slice(0, 120) : "";
   const includeSuggestions = body.includeSuggestions === true;
   const modelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
+  const groqAccountId = body.groqAccountId;
+  const isGroqModel = modelId.startsWith("openai/") || modelId.startsWith("qwen/") || modelId.startsWith("meta-models/") || modelId.startsWith("minimaxai/");
+  if (isGroqModel && !["GQ-KEY1", "GQ-KEY2", "GQ-KEY3"].includes(groqAccountId)) throw new HttpError(400, "research_groq_account_required");
+  if (!isGroqModel && groqAccountId !== undefined) throw new HttpError(400, "research_groq_account_not_applicable");
   if (typeof instruction !== "string" || !instruction.trim() || instruction.length > RESEARCH_MAX_INSTRUCTION_CHARS) {
     throw new HttpError(400, "invalid_research_instruction");
   }
@@ -900,12 +904,14 @@ async function handleResearch(request, env, user) {
     }, {
       timeoutMs: 30000, dataClass: "private", task: "research",
       modelId, allowPaidFallback: true,
+      ...(groqAccountId ? { groqAccountId } : {}),
     });
   } catch (error) {
     if (error?.code === "selected_model_rate_limited") throw new HttpError(429, "research_provider_rate_limited");
     if (error?.code === "selected_model_unknown") throw new HttpError(400, "research_model_unknown");
     if (error?.code === "selected_model_not_supported_for_task") throw new HttpError(400, "research_model_not_supported");
     if (error?.code === "selected_model_unavailable") throw new HttpError(503, "research_model_unavailable");
+    if (error?.code === "selected_account_unavailable") throw new HttpError(503, "research_groq_account_unavailable");
     if (error?.code === "selected_model_failed") throw new HttpError(502, "research_model_request_failed");
     throw new HttpError(503, "research_model_unavailable");
   }

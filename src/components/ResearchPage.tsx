@@ -9,6 +9,7 @@ export function ResearchPage() {
   const [modelCatalog, setModelCatalog] = useState<Array<{id:string;provider:string;name?:string;costClass?:string;price?:string;tasks:string[]}>>([]);
   const [provider, setProvider] = useState(() => localStorage.getItem("nodus.researchProvider") || "google");
   const [modelId, setModelId] = useState(() => localStorage.getItem("nodus.researchModel") || "");
+  const [groqAccountId, setGroqAccountId] = useState(() => localStorage.getItem("nodus.researchGroqAccount") || "GQ-KEY1");
   const [scope, setScope] = useState<"vault" | "workspace">("vault");
   const [workspaceId, setWorkspaceId] = useState("");
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -68,6 +69,7 @@ export function ResearchPage() {
       const response = await backend.runResearch({
         instruction: instruction.trim(),
         modelId,
+        ...(provider === "groq" ? { groqAccountId } : {}),
         scope,
         workspaceId: scope === "workspace" ? workspaceId : null,
         format,
@@ -172,6 +174,20 @@ export function ResearchPage() {
             </select>
             <small>{modelCatalog.find(model => model.id === modelId)?.price || "Select a model available for Research."}</small>
           </label>
+          {provider === "groq" && (
+            <label className="workspace-field">
+              <span>Groq API account</span>
+              <select value={groqAccountId} onChange={e => {
+                setGroqAccountId(e.target.value);
+                localStorage.setItem("nodus.researchGroqAccount", e.target.value);
+              }}>
+                <option value="GQ-KEY1">GQ-KEY1 · Original key</option>
+                <option value="GQ-KEY2">GQ-KEY2 · Second account</option>
+                <option value="GQ-KEY3">GQ-KEY3 · Third account</option>
+              </select>
+              <small>Exact account selection. No key rotation or account fallback.</small>
+            </label>
+          )}
           <label className="workspace-field">
             <span>Knowledge scope</span>
             <select value={scope} onChange={e => setScope(e.target.value as "vault" | "workspace")}>

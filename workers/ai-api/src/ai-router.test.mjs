@@ -264,24 +264,45 @@ test("Bedrock paid fallback can be explicitly disabled without affecting free pr
   assert.equal(models.some((model) => model.provider === "aws-bedrock"), false);
 });
 
-test("Groq secondary key is tried when the primary key is rate-limited", async () => {
-  const keys = [];
-  const result = await chat({ GROQ_API_KEY: "primary", GROQ_API_KEY_2: "secondary", GROQ_ZDR_CONFIRMED: "true" }, {
-    messages: [{ role: "user", content: "Hello there." }],
-  }, {
-    modelId: "meta-models/muse-spark-open", logger: null,
-    fetch: async (_url, init) => {
-      keys.push(new Headers(init.headers).get("authorization"));
-      if (keys.length === 1) return new Response("rate limited", { status: 429 });
-      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "secondary worked" } }] });
-    },
-  });
-  assert.equal(result.text, "secondary worked");
-  assert.equal(result.model, "meta-models/muse-spark-open");
-  assert.deepEqual(keys, ["Bearer primary", "Bearer secondary"]);
-  assert.equal(result.account, "groq-secondary");
+test("manual Groq account selection maps each selector to its exact secret and honors the model", async () => {
+  const cases = [
+    ["GQ-KEY1", "primary-test", "GROQ_API_KEY"],
+    ["GQ-KEY2", "secondary-test", "GROQ_API_KEY_2"],
+    ["GQ-KEY3", "tertiary-test", "GROQ_API_KEY_3"],
+  ];
+  for (const [groqAccountId, expectedKey, binding] of cases) {
+    const calls = [];
+    const result = await chat({
+      GROQ_API_KEY: "primary-test", GROQ_API_KEY_2: "secondary-test",
+      GROQ_API_KEY_3: "tertiary-test", GROQ_ZDR_CONFIRMED: "true",
+    }, { messages: [{ role: "user", content: "Research this." }] }, {
+      task: "research", modelId: "openai/gpt-oss-20b", groqAccountId, logger: null,
+      fetch: async (url, init) => {
+        calls.push({ url: String(url), auth: new Headers(init.headers).get("authorization"), body: JSON.parse(init.body) });
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: "selected" } }] });
+      },
+    });
+    assert.equal(result.model, "openai/gpt-oss-20b");
+    assert.equal(result.account, groqAccountId);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].auth, `Bearer ${expectedKey}`);
+    assert.equal(calls[0].body.model, "openai/gpt-oss-20b");
+    assert.equal(calls[0].url, "https://api.groq.com/openai/v1/chat/completions");
+    assert.ok(["GROQ_API_KEY", "GROQ_API_KEY_2", "GROQ_API_KEY_3"].includes(binding));
+  }
 });
 
+test("missing selected Groq account fails closed without trying another key or provider", async () => {
+  const calls = [];
+  await assert.rejects(() => chat({
+    GROQ_API_KEY: "primary-test", GROQ_API_KEY_3: "tertiary-test",
+    GEMINI_API_KEY: "google-test", GROQ_ZDR_CONFIRMED: "true",
+  }, { messages: [{ role: "user", content: "Research this." }] }, {
+    task: "research", modelId: "openai/gpt-oss-20b", groqAccountId: "GQ-KEY2", logger: null,
+    fetch: async url => { calls.push(String(url)); return new Response("unexpected"); },
+  }), error => error.code === "selected_account_unavailable");
+  assert.deepEqual(calls, []);
+});
 
 test("Research is a dedicated task with free-tier candidates ahead of any credit-backed models", () => {
   const selected = selectModel({ messages: [{ role: "user", content: "Investigate the question and synthesize the source material." }] }, { task: "research" });
