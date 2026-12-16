@@ -231,7 +231,7 @@ test("Research is a dedicated task with free-tier candidates ahead of any credit
 test("Research explicitly disables credit-backed fallback even when AWS credentials exist", async () => {
   const calls = [];
   const result = await chat({
-    GEMINI_API_KEY: "google-key",
+    GEMINI_API_KEY_99: "google-key",
     AWS_BEARER_TOKEN_BEDROCK: "bedrock-token",
     GROQ_API_KEY: "groq-key",
     GROQ_ZDR_CONFIRMED: "true",
