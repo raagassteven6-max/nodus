@@ -197,7 +197,7 @@ export function availableChatModels(env, options = {}) {
   const fixed = MODEL_REGISTRY.filter((model) => providerEligible(env, model, options) && accountFor(env, model.provider).length > 0)
     .map(({ id, provider, paid = false, tasks }) => ({ id, provider, paid, tasks, available: true }));
   const dynamic = (options.openRouterModels ?? []).map((model) => ({
-    id: model.id, provider: "openrouter", paid: false, tasks: model.tasks,
+    id: model.id, provider: "openrouter", paid: false, name: model.name, freeTier: model.freeTier, tasks: model.tasks,
     available: providerEligible(env, model, options) && accountFor(env, "openrouter").length > 0,
     unavailableReason: options.dataClass === "private" ? "OpenRouter is restricted to synthetic data by the current privacy policy." : undefined,
   }));
