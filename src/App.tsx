@@ -277,7 +277,7 @@ function WorkspacePage(){
     </form>}
     <State busy={data.busy} error={data.error} onRetry={data.refresh} isEmpty={!data.data?.length} empty="No workspaces yet. Create your first project room to group Vault sources and keep its conversations together.">
       <div className="workspace-layout">
-        <div className="workspace-list">{(data.data??[]).map(w=><Link to={"/workspaces/"+w.id} key={w.id} className={"workspace-choice "+(selected?.id===w.id?"selected":"")}><FolderKanban size={17}/><span>{w.name}</span><ArrowUpRight size={14}/></Link>)}</div>
+        <Link to="/vault/workspaces" className="workspace-back-link"><ArrowLeft size={15}/> All Workspaces</Link>
         {selected?<div className="workspace-detail">
           <div className="workspace-overview-head"><div><div className="eyebrow">PROJECT ROOM</div><h2>{selected.name}</h2><p>{selected.description||"A focused space for connected sources and conversations."}</p></div><button className="quiet-btn" onClick={()=>void newConversation()} disabled={saving}><Plus size={15}/> New conversation</button></div>
           <form className="workspace-edit-form" onSubmit={save}>
@@ -300,7 +300,7 @@ function WorkspacePage(){
           <div className="workspace-danger">
             {!confirmDelete?<button className="quiet-btn" onClick={()=>setConfirmDelete(true)}>Delete workspace</button>:<div className="inline-alert" role="alert"><b>Delete “{selected.name}”?</b><p>Its document links will be removed. Vault documents remain untouched. Conversations and their messages are preserved and detached into your global conversation history, labelled with this workspace's former name. This does not run Forget.</p><div className="workspace-actions"><button className="quiet-btn" disabled={saving} onClick={()=>setConfirmDelete(false)}>Cancel</button><button className="primary-btn" disabled={saving} onClick={()=>void removeWorkspace()}>{saving?"Deleting…":"Confirm delete"}</button></div></div>}
           </div>
-        </div>:<div className="workspace-detail"><div className="empty-state">Choose a workspace from the list, or create a new one.</div></div>}
+        </div>:<div className="workspace-detail"><div className="empty-state">This Workspace could not be found. Return to the Workspaces list to choose another.</div><Link className="quiet-btn" to="/vault/workspaces">Back to Workspaces</Link></div>}
       </div>
     </State>
   </>;

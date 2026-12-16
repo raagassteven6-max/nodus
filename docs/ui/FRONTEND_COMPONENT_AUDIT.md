@@ -206,3 +206,23 @@ Refreshed against main after PR #47 and checked the Vault route/page responsibil
 ### Validation
 
 Source-level route ordering, references, and existing operation call sites reviewed. Automated typecheck, production build, tests, browser/mobile interaction inspection, and staging deployment must be checked through the repository workflow before this change is marked shipped.
+
+
+## Workspace detail isolation correction — 2026-12-17
+
+Reviewed the current UI direction §3.3 and this audit's Workspace responsibilities before editing. The Workspaces index is the sole place that displays the full collection of Workspace choices. Opening a Workspace detail must show only that selected room, not a sibling Workspace switcher/list embedded in the detail page.
+
+### Change map
+
+- `/vault/workspaces` remains the complete Workspace list and create entry point (`WorkspaceIndexPage`).
+- `/workspaces/:id` remains the direct/deep-link route to one selected Workspace (`WorkspacePage`).
+- Removed the sibling Workspace list from the `WorkspacePage` render tree. Replaced it with an “All Workspaces” return link to the index.
+- A missing/invalid Workspace ID now presents a clear not-found state and a real return link, rather than asking the user to choose from a removed in-page list.
+- Removed the now-orphaned `.workspace-list` and `.workspace-choice` styling and their responsive variants. Workspace index cards continue to use their own `.vault-workspace-card` classes.
+- Kept `listWorkspaces` in `WorkspacePage` because the current function still uses its data to resolve the requested `:id` to a Workspace; it is not dead code.
+- Preserved selected Workspace create/edit/delete, source linking/removal, conversation listing/creation, and their existing backend calls. No backend or database behavior changed.
+- The Workspaces index remains the only surface where sibling Workspace cards are shown; direct detail URLs and browser navigation remain supported.
+
+### Validation required for release
+
+Review route rendering, typecheck/build/tests, direct Workspace deep link, return-to-index navigation, mobile/desktop layout, and source membership/delete/conversation interactions. Do not claim deployment until the staging workflow and HTTP verification complete.
