@@ -81,14 +81,14 @@ function googleText(body) {
   if (finish && !["STOP", "MAX_TOKENS"].includes(finish)) throw new Error(`blocked_or_incomplete_${String(finish).toLowerCase()}`);
   const text = candidate?.content?.parts?.filter((part) => typeof part.text === "string").map((part) => part.text).join("");
   if (typeof text !== "string" || !text.trim()) throw new Error("empty_response");
-  return text;
+  return { text, partial: finish === "MAX_TOKENS" };
 }
 function openAiText(body) {
   const choice = body?.choices?.[0];
   if (choice?.finish_reason === "content_filter") throw new Error("blocked_response");
   const text = choice?.message?.content;
   if (typeof text !== "string" || !text.trim()) throw new Error("empty_response");
-  return text;
+  return { text, partial: choice?.finish_reason === "length" };
 }
 function geminiAccounts(env) {
   return Object.keys(env ?? {})
@@ -230,14 +230,15 @@ export async function chat(env, input, options = {}) {
       if (attempted.has(attemptId)) continue;
       attempted.add(attemptId);
       try {
-        const text = candidate.provider === "google"
+        const generated = candidate.provider === "google"
           ? await callGoogleChat(account, candidate.model, input, fetchImpl, ms)
           : candidate.provider === "groq"
             ? await callOpenAiCompatible(GROQ_CHAT_URL, account, candidate.model, input, fetchImpl, ms)
             : await callBedrockConverse(account, candidateModel, input, fetchImpl, ms, env);
         return {
-          text, provider: candidate.provider, model: candidate.model, task: routing.task,
+          text: generated.text, provider: candidate.provider, model: candidate.model, task: routing.task,
           account: account.alias, skipped,
+          ...(generated.partial ? { partial: true } : {}),
           ...(candidate.paid ? { paid: true, costClass: candidateModel.costClass ?? "paid" } : { costClass: "free_tier" }),
         };
       } catch (error) {
