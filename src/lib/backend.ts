@@ -83,7 +83,7 @@ async function apiPost<T>(path: string, body: unknown, idempotencyKey?: string):
 export const backend = {
   createConversation: (workspaceId: string | null, title?: string) => apiPost<{conversationId:string}>("/v1/conversations", { workspaceId, title }),
   models: () => apiPost<{models:ChatModel[]}>("/v1/models", {}),
-  chat: (conversationId: string, message: string, scope: "vault" | "workspace" | "workspace_plus_vault", workspaceId: string | null, key: string, modelId = "auto") => apiPost<{answer:string;messageId:string;sources:Citation[];provider:string;model:string}>("/v1/chat", { conversationId, message, scope, workspaceId, modelId }, key),
+  chat: (conversationId: string, message: string, scope: "vault" | "workspace" | "workspace_plus_vault", workspaceId: string | null, key: string, modelId = "auto", groqAccountId?: "GQ-KEY1" | "GQ-KEY2" | "GQ-KEY3") => apiPost<{answer:string;messageId:string;sources:Citation[];provider:string;model:string}>("/v1/chat", { conversationId, message, scope, workspaceId, modelId, ...(groqAccountId ? { groqAccountId } : {}) }, key),
   ingest: (documentId: string) => apiPost<{documentId:string;status:string}>("/v1/documents/ingest", { documentId }),
   forgetDocument: (documentId: string) => apiPost<ForgetStatus>("/v1/documents/forget", { documentId }),
   forgetStatus: (documentId: string) => apiPost<ForgetStatus>("/v1/documents/forget-status", { documentId }),

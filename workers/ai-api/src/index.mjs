@@ -943,7 +943,11 @@ async function handleChat(request, env, user) {
   const conversationId = body.conversationId;
   const prompt = body.message;
   const modelId = body.modelId ?? "auto";
+  const groqAccountId = body.groqAccountId;
+  const groqModels = new Set(["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "minimaxai/minimax-m2.7", "meta-models/muse-spark-open"]);
   if (typeof modelId !== "string" || modelId.length > 120) throw new HttpError(400, "invalid_model_id");
+  if (groqModels.has(modelId) && !["GQ-KEY1", "GQ-KEY2", "GQ-KEY3"].includes(groqAccountId)) throw new HttpError(400, "chat_groq_account_required");
+  if (!groqModels.has(modelId) && groqAccountId !== undefined) throw new HttpError(400, "chat_groq_account_not_applicable");
   const scope = body.scope ?? "vault";
   const workspaceId = body.workspaceId ?? null;
   const idempotencyKey = request.headers.get("idempotency-key") ?? body.idempotencyKey;
@@ -1091,9 +1095,10 @@ async function handleChat(request, env, user) {
           ...history.slice(-12).map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content })),
           { role: "user", content: prompt },
         ],
-      }, { timeoutMs: 15000, dataClass: "private", modelId, ...(sources.length ? { task: "document_analysis" } : {}) });
+      }, { timeoutMs: 15000, dataClass: "private", modelId, ...(groqModels.has(modelId) ? { groqAccountId } : {}), ...(sources.length ? { task: "document_analysis" } : {}) });
     } catch (error) {
       if (error?.code === "selected_model_rate_limited") throw new HttpError(429, "selected_model_rate_limited_retry_later");
+      if (error?.code === "selected_account_unavailable") throw new HttpError(503, "chat_groq_account_unavailable");
       if (error?.code === "selected_model_unavailable" || error?.code === "selected_model_unknown" || error?.code === "selected_model_not_supported_for_task") throw new HttpError(422, error.code);
       if (error?.code === "selected_model_failed") throw new HttpError(502, "selected_model_request_failed");
       throw new HttpError(503, "ai_provider_unavailable");

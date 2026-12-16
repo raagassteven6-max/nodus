@@ -378,3 +378,43 @@ test("Research fails closed instead of using Bedrock when no eligible free provi
   assert.ok(calls.some(url => url.includes("generativelanguage.googleapis.com")));
   assert.equal(calls.some(url => url.includes("groq.com") || url.includes("bedrock-runtime")), false);
 });
+
+
+test("Chat manual Groq account selection uses the exact selected binding and model independently", async () => {
+  const cases = [
+    ["GQ-KEY1", "primary-chat-test", "openai/gpt-oss-20b"],
+    ["GQ-KEY2", "secondary-chat-test", "openai/gpt-oss-120b"],
+    ["GQ-KEY3", "tertiary-chat-test", "qwen/qwen3.8-27b"],
+  ];
+  for (const [groqAccountId, expectedKey, modelId] of cases) {
+    const calls = [];
+    const result = await chat({
+      GROQ_API_KEY: "primary-chat-test", GROQ_API_KEY_2: "secondary-chat-test",
+      GROQ_API_KEY_3: "tertiary-chat-test", GROQ_ZDR_CONFIRMED: "true",
+    }, { messages: [{ role: "user", content: "What is a manual model selection?" }] }, {
+      modelId, groqAccountId, logger: null,
+      fetch: async (url, init) => {
+        calls.push({ url: String(url), auth: new Headers(init.headers).get("authorization"), body: JSON.parse(init.body) });
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: "chat selected" } }] });
+      },
+    });
+    assert.equal(result.provider, "groq");
+    assert.equal(result.model, modelId);
+    assert.equal(result.account, groqAccountId);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].auth, "Bearer " + expectedKey);
+    assert.equal(calls[0].body.model, modelId);
+  }
+});
+
+test("Chat missing selected Groq account fails closed without another account or provider", async () => {
+  const calls = [];
+  await assert.rejects(() => chat({
+    GROQ_API_KEY: "primary-chat-test", GROQ_API_KEY_3: "tertiary-chat-test",
+    GEMINI_API_KEY: "google-chat-test", GROQ_ZDR_CONFIRMED: "true",
+  }, { messages: [{ role: "user", content: "Hello." }] }, {
+    modelId: "openai/gpt-oss-20b", groqAccountId: "GQ-KEY2", logger: null,
+    fetch: async url => { calls.push(String(url)); return new Response("unexpected"); },
+  }), error => error.code === "selected_account_unavailable");
+  assert.deepEqual(calls, []);
+});
