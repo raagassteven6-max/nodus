@@ -12,6 +12,7 @@
 const GOOGLE_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
+const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models?output_modalities=text&input_modalities=text";
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 30_000;
 const EMBEDDING_DIMENSIONS = 768;
@@ -152,9 +153,55 @@ export function selectModel(input, options = {}) {
   return { task, candidates: rankedModels(task, options).map(({ id, provider, paid = false }) => ({ model: id, provider, ...(paid ? { paid: true } : {}) })) };
 }
 
+export async function fetchOpenRouterFreeModels(env, options = {}) {
+  const account = accountFor(env, "openrouter")[0];
+  if (!account) return [];
+  const fetchImpl = options.fetch ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("OpenRouter catalog timeout"), options.timeoutMs ?? 7000);
+  try {
+    const response = await fetchImpl(OPENROUTER_MODELS_URL, {
+      method: "GET",
+      headers: { authorization: `Bearer ${account.key}`, accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!response?.ok) return [];
+    const payload = await response.json();
+    return (Array.isArray(payload?.data) ? payload.data : [])
+      .filter((item) => {
+        const id = typeof item?.id === "string" ? item.id : "";
+        const input = item?.architecture?.input_modalities ?? [];
+        const output = item?.architecture?.output_modalities ?? [];
+        const description = String(item?.description ?? "").toLowerCase();
+        const promptPrice = Number(item?.pricing?.prompt);
+        const completionPrice = Number(item?.pricing?.completion);
+        return id.endsWith(":free") && input.includes("text") && output.includes("text") &&
+          promptPrice === 0 && completionPrice === 0 &&
+          !/(decision model|rerank|embedding|transcri|text.to.speech|only returns the tool call|never generates text)/i.test(description);
+      })
+      .map((item) => ({
+        id: item.id, provider: "openrouter", paid: false,
+        name: typeof item.name === "string" ? item.name : item.id,
+        contextLength: Number.isFinite(item.context_length) ? item.context_length : null,
+        tasks: ["conversation", "qa", "reasoning", "document_analysis", "summarization", "extraction"],
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function availableChatModels(env, options = {}) {
-  return MODEL_REGISTRY.filter((model) => providerEligible(env, model, options) && accountFor(env, model.provider).length > 0)
-    .map(({ id, provider, paid = false, tasks }) => ({ id, provider, paid, tasks }));
+  const fixed = MODEL_REGISTRY.filter((model) => providerEligible(env, model, options) && accountFor(env, model.provider).length > 0)
+    .map(({ id, provider, paid = false, tasks }) => ({ id, provider, paid, tasks, available: true }));
+  const dynamic = (options.openRouterModels ?? []).map((model) => ({
+    id: model.id, provider: "openrouter", paid: false, tasks: model.tasks,
+    available: providerEligible(env, model, options) && accountFor(env, "openrouter").length > 0,
+    unavailableReason: options.dataClass === "private" ? "OpenRouter is restricted to synthetic data by the current privacy policy." : undefined,
+  }));
+  return [...fixed, ...dynamic];
 }
 
 export async function chat(env, input, options = {}) {
@@ -165,7 +212,7 @@ export async function chat(env, input, options = {}) {
   const skipped = [];
   const attempted = new Set();
   const manual = typeof options.modelId === "string" && options.modelId !== "auto";
-  const selected = manual ? MODEL_REGISTRY.find((item) => item.id === options.modelId) : null;
+  const selected = manual ? (MODEL_REGISTRY.find((item) => item.id === options.modelId) ?? (options.openRouterModels ?? []).find((item) => item.id === options.modelId)) : null;
   if (manual && !selected) throw Object.assign(new Error("selected_model_unknown"), { code: "selected_model_unknown" });
   if (manual && !selected.tasks.includes(routing.task)) throw Object.assign(new Error("selected_model_not_supported_for_task"), { code: "selected_model_not_supported_for_task" });
   const candidates = manual ? [{ model: selected.id, provider: selected.provider, ...(selected.paid ? { paid: true } : {}) }] : routing.candidates;
