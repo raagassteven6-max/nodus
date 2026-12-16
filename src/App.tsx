@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { Activity, ArrowLeft, ArrowUpRight, Brain, Check, ChevronDown, CircleHelp, FileText, FolderKanban, Home, Layers3, LoaderCircle, LogOut, Menu, MessageSquare, Plus, Search, Send, Settings as SettingsIcon, ShieldCheck, Sparkles, Upload, X } from "lucide-react";
 import { addWorkspaceDocument, backend, configured, createWorkspace, deleteWorkspace, getConversation, getDocumentById, getMessages, listConversations, listDocuments, listForgetReviews, listRilCandidates, listWorkspaceConversations, listWorkspaceDocumentIds, listWorkspaces, removeWorkspaceDocument, resolveForgetReview, supabase, updateWorkspace, uploadDocument, type DocumentRecord, type ForgetReview, type ForgetStatus, type Message, type RilCandidate, type RilReviewAction, type RilScope, type UploadStage } from "./lib/backend";
@@ -25,6 +25,7 @@ function ChatPage(){
   useEffect(()=>{backend.models().then(result=>setModelCatalog(result.models)).catch(()=>setModelCatalog([]))},[]);
   function chooseModel(value:string){setModelId(value);localStorage.setItem("nodus.chatModel",value)}
   const [sending,setSending]=useState(false);
+  const retryRequest=useRef<{message:string;key:string}|null>(null);
   const [notice,setNotice]=useState("");
   const [showMobileThreads,setShowMobileThreads]=useState(false);
   const convos=useData(listConversations);
@@ -44,7 +45,10 @@ function ChatPage(){
       let cid=activeId;
       if(!cid){const created=await backend.createConversation(null,draft.slice(0,70));cid=created.conversationId;setActiveId(cid);nav("/conversations/"+cid,{replace:true})}
       const effectiveScope=workspaceId?scope:"vault";
-      await backend.chat(cid,draft.trim(),effectiveScope,workspaceId,crypto.randomUUID(),modelId);
+      const message=draft.trim();
+      if(!retryRequest.current||retryRequest.current.message!==message)retryRequest.current={message,key:crypto.randomUUID()};
+      await backend.chat(cid,message,effectiveScope,workspaceId,retryRequest.current.key,modelId);
+      retryRequest.current=null;
       setDraft("");messages.setData(await getMessages(cid));await convos.refresh();
     }catch(e){const code=e instanceof Error?e.message:"";setNotice(code==="selected_model_rate_limited_retry_later"?"That model is rate-limited right now. Wait a moment and retry; Nodus will not switch models for a manual selection.":code==="selected_model_unavailable"||code==="selected_model_unavailable_policy"?"That selected model is unavailable under the current provider or privacy settings. Choose another model or Auto.":code==="selected_model_request_failed"?"The selected model failed. Nodus did not switch models; retry or choose another model.":code||"Could not send message.")}
     finally{setSending(false)}
