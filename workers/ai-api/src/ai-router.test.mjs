@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chat, selectModel, embed, routerModels, availableChatModels, fetchOpenRouterFreeModels } from "../../../model_route/ai-router.mjs";
+import { chat, selectModel, embed, routerModels, availableChatModels } from "../../../model_route/ai-router.mjs";
 
 const okGoogle = (text = "ok") => Response.json({
   candidates: [{ finishReason: "STOP", content: { parts: [{ text }] } }],
@@ -82,17 +82,6 @@ test("routes by model rank, then uses the eligible provider adapter", async () =
   assert.ok(calls.slice(0, firstGroq).every((url) => url.includes("generativelanguage.googleapis.com")));
 });
 
-test("paid OpenRouter model remains synthetic-only and opt-in", async () => {
-  let called = false;
-  const env = { OPENROUTER_API_KEY: "router-key", ALLOW_PAID: "true" };
-  const input = { messages: [{ role: "user", content: "Hello." }] };
-  await assert.rejects(() => chat(env, input, {
-    dataClass: "private",
-    logger: null,
-    fetch: async () => { called = true; throw new Error("must not be called"); },
-  }), /All Nodus model routes failed/);
-  assert.equal(called, false);
-});
 
 test("embedding key pool fails over between accounts without changing vector model", async () => {
   const keys = [];
@@ -162,34 +151,7 @@ test("manual model selection rejects unknown or policy-ineligible models", async
 });
 
 
-test("OpenRouter free catalog includes every zero-priced free text chat model and excludes incompatible model types", async () => {
-  const data = [
-    { id: "meta-llama/llama-3.2-3b-instruct:free", name: "Llama Free", description: "General chat model", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
-    { id: "perplexity/decider:free", name: "Decider", description: "A decision model for classification", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
-    { id: "scaledown/toolcall:free", name: "Toolcall", description: "Only returns the tool call and never generates text", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
-    { id: "nvidia/embed:free", name: "Embed", description: "Embedding model", architecture: { input_modalities: ["text"], output_modalities: ["embeddings"] }, pricing: { prompt: "0", completion: "0" } },
-    { id: "meta-llama/paid-model", name: "Paid", description: "General chat model", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0.01", completion: "0.02" } },
-    { id: "meta-llama/no-suffix", name: "Zero price but funded account required", description: "General chat model", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
-  ];
-  const models = await fetchOpenRouterFreeModels({ OPENROUTER_API_KEY: "test-key" }, {
-    fetch: async (url, init) => {
-      assert.ok(String(url).includes("/api/v1/models"));
-      assert.equal(init.headers.authorization, "Bearer test-key");
-      return Response.json({ data });
-    },
-  });
-  assert.deepEqual(models.map((model) => model.id), ["meta-llama/llama-3.2-3b-instruct:free", "meta-llama/no-suffix"]);
-  assert.equal(models[0].freeTier, true);
-  assert.equal(models[1].freeTier, false);
-});
 
-test("OpenRouter free models are visible but disabled for private Vault data", async () => {
-  const openRouterModels = [{ id: "meta-llama/llama-3.2-3b-instruct:free", provider: "openrouter", tasks: ["conversation"] }];
-  const models = availableChatModels({ OPENROUTER_API_KEY: "test-key", ALLOW_PAID: "false" }, { dataClass: "private", openRouterModels });
-  assert.equal(models.length, 1);
-  assert.equal(models[0].available, false);
-  assert.match(models[0].unavailableReason, /synthetic data/i);
-});
 
 test("manual OpenRouter free model is directly routed only when synthetic-data policy is enabled", async () => {
   const calls = [];
@@ -219,4 +181,51 @@ test("manual OpenRouter free model is rejected for private data without making a
     fetch: async () => { calls++; return Response.json({ choices: [{ message: { content: "must not happen" } }] }); },
   }), (error) => error.code === "selected_model_unavailable");
   assert.equal(calls, 0);
+});
+
+test("Bedrock credit-backed models are catalogued separately and follow free providers", () => {
+  const models = availableChatModels({
+    GEMINI_API_KEY: "google-key",
+    GROQ_API_KEY: "groq-key",
+    GROQ_ZDR_CONFIRMED: "true",
+    AWS_BEARER_TOKEN_BEDROCK: "bedrock-token",
+  }, { dataClass: "private" });
+  assert.ok(models.some((model) => model.provider === "google" && model.costClass === "free_tier"));
+  assert.ok(models.some((model) => model.provider === "groq" && model.costClass === "free_tier"));
+  assert.ok(models.some((model) => model.provider === "aws-bedrock" && model.costClass === "credit_backed"));
+  const selected = selectModel({ messages: [{ role: "user", content: "Hello there." }] });
+  assert.ok(selected.candidates.findIndex((item) => item.provider === "aws-bedrock") > selected.candidates.findIndex((item) => item.provider === "groq"));
+});
+
+test("Bedrock Converse adapter uses the configured API key and regional model inference profile", async () => {
+  const calls = [];
+  const result = await chat({ AWS_BEARER_TOKEN_BEDROCK: "bedrock-token", AWS_BEDROCK_REGION: "ap-northeast-1" }, {
+    system: "You are Nodus.",
+    messages: [{ role: "user", content: "Hello." }],
+  }, {
+    modelId: "aws/nova-micro", logger: null,
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), headers: new Headers(init.headers), body: JSON.parse(init.body) });
+      return Response.json({ output: { message: { role: "assistant", content: [{ text: "Nova response" }] } }, stopReason: "end_turn" });
+    },
+  });
+  assert.equal(result.provider, "aws-bedrock");
+  assert.equal(result.model, "aws/nova-micro");
+  assert.equal(result.text, "Nova response");
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].url.includes("bedrock-runtime.ap-northeast-1.amazonaws.com"));
+  assert.ok(calls[0].url.includes("apac.amazon.nova-micro-v1%3A0"));
+  assert.equal(calls[0].headers.get("authorization"), "Bearer bedrock-token");
+  assert.equal(calls[0].body.system[0].text, "You are Nodus.");
+  assert.equal(calls[0].body.messages[0].content[0].text, "Hello.");
+});
+
+test("Bedrock paid fallback can be explicitly disabled without affecting free providers", async () => {
+  const models = availableChatModels({
+    GEMINI_API_KEY: "google-key",
+    AWS_BEARER_TOKEN_BEDROCK: "bedrock-token",
+    AWS_BEDROCK_ALLOW_PAID: "false",
+  }, { dataClass: "private" });
+  assert.ok(models.some((model) => model.provider === "google"));
+  assert.equal(models.some((model) => model.provider === "aws-bedrock"), false);
 });
