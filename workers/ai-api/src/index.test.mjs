@@ -1303,3 +1303,11 @@ test("Saved Written Content rejects invalid Workspace before insert", async () =
     assert.equal(response.status,404);
   } finally {globalThis.fetch=original;}
 });
+
+
+test("Saved Written Content retrieval is authenticated and owner-filtered", async () => {
+  const original=globalThis.fetch; const queries=[];
+  globalThis.fetch=async url=>{const u=new URL(String(url));queries.push(u);if(u.pathname==="/auth/v1/user")return Response.json({id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"});if(u.pathname==="/rest/v1/saved_written_content")return Response.json([{id:"dddddddd-dddd-4ddd-8ddd-dddddddddddd",title:"Saved",content:"# preserved\\n\\nbody",content_format:"markdown",owner_id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}]);throw new Error("unexpected_fetch");};
+  try {const response=await worker.fetch(new Request("https://api.example.test/v1/written-content/saved/dddddddd-dddd-4ddd-8ddd-dddddddddddd",{headers:{authorization:"Bearer user-jwt"}}),env);assert.equal(response.status,200);const payload=await response.json();assert.equal(payload.saved.content,"# preserved\\n\\nbody");assert.equal(queries.at(-1).searchParams.get("owner_id"),"eq.aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");}
+  finally {globalThis.fetch=original;}
+});
