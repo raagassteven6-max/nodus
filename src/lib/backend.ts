@@ -80,6 +80,8 @@ async function apiPost<T>(path: string, body: unknown, idempotencyKey?: string):
   if (!response.ok) throw new Error((path.startsWith("/v1/ril/") ? formatRilErrorMessage(payload.error) : null) ?? payload.error ?? `Request failed (${response.status})`);
   return payload;
 }
+export type WrittenContentRequest = { workspaceId:string; contentType:"Article"|"Blog Post"|"Academic Writing"|"Report"|"Journalism / News"|"Custom Content"; instruction:string; modelId:string; groqAccountId?:"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3" };
+export type WrittenContentResult = { status:"completed"; draft:string; partial?:boolean; sources:ResearchSource[]; provider:string; model:string; costClass:string; workspaceId:string; contentType:WrittenContentRequest["contentType"]; promptVersion:string; retrieval:{strategy:string;queryCount:number;candidateCount:number;selectedCount:number}; warnings:string[] };
 export const backend = {
   createConversation: (workspaceId: string | null, title?: string) => apiPost<{conversationId:string}>("/v1/conversations", { workspaceId, title }),
   models: () => apiPost<{models:ChatModel[]}>("/v1/models", {}),
@@ -91,6 +93,7 @@ export const backend = {
   reviewRilCandidates: (decisions: Array<{kind:RilCandidate["kind"];id:string;action:RilReviewAction}>) =>
     apiPost<{status:"completed";results:Array<{kind:string;id:string;action:string;status:string}>}>("/v1/ril/review", { decisions }),
   runResearch: (request: ResearchRequest) => apiPost<ResearchResult>("/v1/research", request),
+  runWrittenContent: (request: WrittenContentRequest) => apiPost<WrittenContentResult>("/v1/written-content", request),
   health: async () => { const r = await fetch(`${api}/health`); if (!r.ok) throw new Error("API unavailable"); return r.json(); }
 };
 export async function listDocuments() { const {client}=await requireClient(); const {data,error}=await client.from("documents").select("id,title,original_filename,file_size,status,status_detail,created_at,mime_type").is("deleted_at",null).order("created_at",{ascending:false}); if(error) throw error; return (data??[]) as DocumentRecord[]; }

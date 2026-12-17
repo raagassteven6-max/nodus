@@ -1257,3 +1257,16 @@ test("Research rejects missing or Auto model selection instead of choosing autom
     }
   } finally { globalThis.fetch = original; }
 });
+
+
+test("Written Content rejects unauthenticated requests before touching the database", async () => {
+  const original=globalThis.fetch; let calls=0; globalThis.fetch=async()=>{calls++;throw new Error("unexpected_fetch")};
+  try { const response=await worker.fetch(new Request("https://api.example.test/v1/written-content",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",contentType:"Article",instruction:"Write",modelId:"gemini-3.8-flash"})}),env); assert.equal(response.status,401); assert.deepEqual(await response.json(),{error:"authentication_required"}); assert.equal(calls,0); }
+  finally {globalThis.fetch=original;}
+});
+
+test("Written Content requires explicit Workspace, valid format, instruction and manual model", async()=>{
+  const original=globalThis.fetch; globalThis.fetch=async url=>String(url).endsWith("/auth/v1/user")?Response.json({id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}):Response.json([]);
+  try { for(const body of [{contentType:"Article",instruction:"Write",modelId:"gemini-3.8-flash"},{workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",contentType:"Unknown",instruction:"Write",modelId:"gemini-3.8-flash"},{workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",contentType:"Article",instruction:"",modelId:"gemini-3.8-flash"},{workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",contentType:"Article",instruction:"Write",modelId:"auto"}]){const response=await worker.fetch(new Request("https://api.example.test/v1/written-content",{method:"POST",headers:{authorization:"Bearer user-jwt","content-type":"application/json"},body:JSON.stringify(body)}),env);assert.equal(response.status,400);} }
+  finally {globalThis.fetch=original;}
+});

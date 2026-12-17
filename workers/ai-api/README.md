@@ -4,7 +4,7 @@ This is a dedicated Cloudflare Worker, separate from nodus-forget-worker. It mus
 
 ## Responsibilities
 
-- Authenticated API: GET /health, POST /v1/conversations, POST /v1/chat, POST /v1/documents/ingest.
+- Authenticated API: GET /health, POST /v1/conversations, POST /v1/chat, POST /v1/documents/ingest, POST /v1/research, POST /v1/written-content.
 - User identity is verified through Supabase Auth. Privileged database access is scoped by the verified owner ID and workspace.
 - JSON request bodies are read as streams and capped at 64 KiB. The private Vault upload limit remains 25 MiB.
 - Supported ingestion: PDF, DOCX, TXT and Markdown. DOCX ZIP structure, local/central header agreement, path safety, expansion size/ratio, decompressed size and CRC32 are checked before extraction.
@@ -72,7 +72,7 @@ Headers: Authorization: Bearer <Supabase access token>.
 
 Body: {"documentId":"uuid"}. The original file must already exist in the private vault bucket at <owner>/original/<document>.<extension>.
 
-## Release gates
+## Written Content API (v1)\n\nPOST /v1/written-content accepts an explicit owner Workspace, one of Article / Blog Post / Academic Writing / Report / Journalism-News / Custom Content, the original writing instruction, and a manually selected model ID (plus Groq account alias when applicable). It reuses Workspace-scoped hybrid retrieval and the shared provider adapter. Retrieval uses a bounded three-query planner, RRF and deduplication, validates live owner documents, then returns the draft with verified document/chunk/page/heading lineage and warnings. Paid fallback is disabled for the request. See [implementation notes](../../docs/features/WRITTEN_CONTENT_BACKEND_IMPLEMENTATION.md). This synchronous v1 does not yet persist standalone draft records.\n\n## Release gates
 
 - Live provider calls require the Gemini key. Groq remains off until account-level ZDR is confirmed; paid OpenRouter remains off for private data.
 - Live authenticated upload, storage, extraction, chunking, embedding, retrieval, citation, cross-user, retry and expired-lease tests are still required after staging deployment.
