@@ -31,6 +31,8 @@ create index saved_written_content_owner_saved_idx
   on public.saved_written_content (owner_id, saved_at desc);
 
 alter table public.saved_written_content enable row level security;
+-- Saved-content Worker routes must use the authenticated user JWT (PostgREST role: authenticated),
+-- not the service-role credential. Keep service_role revoked and let RLS enforce owner_id.
 revoke all on public.saved_written_content from anon, authenticated, service_role;
 grant select, insert on public.saved_written_content to authenticated;
 
