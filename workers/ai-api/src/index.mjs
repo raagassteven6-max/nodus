@@ -871,6 +871,38 @@ async function handleWrittenContent(request, env, user) {
   return json({status:"completed",draft:checked.text,partial:generated.partial===true,sources:sources.map(s=>({citation:s.citation,documentId:s.document_id,documentTitle:s.document_title,chunkId:s.chunk_id,pageStart:s.page_start??null,pageEnd:s.page_end??null,headingPath:s.heading_path??null})),provider:generated.provider,model:generated.model,costClass:generated.costClass??"unknown",workspaceId,contentType,promptVersion:WRITTEN_PROMPT_VERSION,retrieval:{strategy:"bounded-query-planning+rrf+dedup",queryCount:queries.length,candidateCount:ranks.size,selectedCount:sources.length},warnings});
 }
 
+async function handleSaveWrittenContent(request, env, user) {
+  const body = await readJson(request);
+  const { workspaceId, title, content, contentType, sources = [], provider, model, promptVersion } = body;
+  if (!uuid(workspaceId)) throw new HttpError(400, "saved_workspace_required");
+  if (typeof title !== "string" || !title.trim() || title.length > 300) throw new HttpError(400, "saved_title_invalid");
+  if (typeof content !== "string" || !content.trim() || content.length > 500000) throw new HttpError(400, "saved_content_invalid");
+  if (!WRITTEN_TYPES.has(contentType)) throw new HttpError(400, "saved_content_type_invalid");
+  if (!Array.isArray(sources) || sources.length > 100) throw new HttpError(400, "saved_sources_invalid");
+  const wq = new URLSearchParams({select:"id,name",id:`eq.${workspaceId}`,owner_id:`eq.${user.id}`,limit:"1"});
+  const workspace = rows(await rest(env,`/rest/v1/workspaces?${wq}`,{token:user.token}))[0];
+  if (!workspace) throw new HttpError(404,"workspace_not_found");
+  const sourceIds=[...new Set(sources.map(s=>s?.documentId).filter(uuid))];
+  let docs=[];
+  if(sourceIds.length){const dq=new URLSearchParams({select:"id,title,original_filename",owner_id:`eq.${user.id}`,id:`in.(${sourceIds.join(",")})`,deleted_at:"is.null",limit:"100"});docs=rows(await rest(env,`/rest/v1/documents?${dq}`,{token:user.token}));}
+  const docMap=new Map(docs.map(d=>[d.id,d]));
+  const snapshots=sources.map(s=>({citation:s.citation,documentId:s.documentId,documentTitle:docMap.get(s.documentId)?.title??String(s.documentTitle??"Source unavailable"),originalFilename:docMap.get(s.documentId)?.original_filename??null,chunkId:s.chunkId??null,pageStart:s.pageStart??null,pageEnd:s.pageEnd??null,headingPath:s.headingPath??null}));
+  const saved=rows(await rest(env,"/rest/v1/saved_written_content",{method:"POST",prefer:"return=representation",body:{owner_id:user.id,title:title.trim(),content,content_format:"markdown",content_type:contentType,workspace_id:workspaceId,workspace_name_snapshot:workspace.name,source_snapshots:snapshots,provider:typeof provider==="string"?provider.slice(0,80):null,model:typeof model==="string"?model.slice(0,120):null,prompt_version:typeof promptVersion==="string"?promptVersion.slice(0,120):null}}))[0];
+  if(!saved)throw new HttpError(503,"saved_content_insert_failed");
+  return json({saved});
+}
+async function handleListSavedContent(request, env, user) {
+  const q=new URLSearchParams({select:"id,content_id,title,content_type,workspace_name_snapshot,saved_at,provider,model",owner_id:`eq.${user.id}`,order:"saved_at.desc",limit:"100"});
+  return json({items:rows(await rest(env,`/rest/v1/saved_written_content?${q}`,{token:user.token}))});
+}
+async function handleGetSavedContent(request, env, user, id) {
+  if(!uuid(id))throw new HttpError(400,"saved_content_id_invalid");
+  const q=new URLSearchParams({select:"id,content_id,title,content,content_format,content_type,workspace_name_snapshot,source_snapshots,saved_at,provider,model,prompt_version",owner_id:`eq.${user.id}`,id:`eq.${id}`,limit:"1"});
+  const saved=rows(await rest(env,`/rest/v1/saved_written_content?${q}`,{token:user.token}))[0];
+  if(!saved)throw new HttpError(404,"saved_content_not_found");
+  return json({saved});
+}
+
 async function handleResearch(request, env, user) {
   const body = await readJson(request);
   const instruction = body.instruction;
@@ -1494,6 +1526,10 @@ async function handle(request, env) {
   if (url.pathname === "/v1/ril/review") return handleRilReview(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/research") return handleResearch(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/written-content") return handleWrittenContent(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/written-content/save" && request.method === "POST") return handleSaveWrittenContent(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/written-content/saved" && request.method === "GET") return handleListSavedContent(request, env, user).then((r) => addHeaders(r, headers));
+  const savedMatch = /^\\/v1\\/written-content\\/saved\\/([0-9a-f-]+)$/i.exec(url.pathname);
+  if (savedMatch && request.method === "GET") return handleGetSavedContent(request, env, user, savedMatch[1]).then((r) => addHeaders(r, headers));
   throw new HttpError(404, "route_not_found");
 }
 function addHeaders(response, headers) {
