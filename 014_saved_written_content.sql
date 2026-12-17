@@ -11,7 +11,7 @@ begin;
 
 -- Fail before DDL if expected core/Auth dependencies are missing or this target
 -- already exists. Transaction rollback protects against partial migration state.
-do $
+do $$
 begin
   if to_regclass('public.workspaces') is null
      or to_regclass('public.documents') is null
@@ -25,7 +25,7 @@ begin
     raise exception 'saved_written_content already exists; verify migration ledger and schema drift';
   end if;
 end
-$;
+$$;
 
 create table public.saved_written_content (
   id uuid primary key default gen_random_uuid(),
