@@ -11,6 +11,7 @@ create table public.saved_written_content (
   owner_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
   title text not null check (char_length(title) between 1 and 300),
   content text not null check (char_length(content) > 0),
+  content_format text not null default 'markdown' check (content_format in ('markdown','plain_text')),
   content_type text not null check (content_type in (
     'Article','Blog Post','Academic Writing','Report','Journalism / News','Custom Content'
   )),
