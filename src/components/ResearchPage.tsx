@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { ArrowDownToLine, BookOpen, Check, Clipboard, LoaderCircle, Sparkles } from "lucide-react";
 import { backend, listWorkspaces, type ResearchResult, type Workspace } from "../lib/backend";
 import { MessageMarkdown } from "./MessageMarkdown";
+import { CustomPicker } from "./CustomPicker";
 import { formatModelDisplayName } from "../lib/model-label";
 
 export function ResearchPage() {
@@ -148,86 +149,53 @@ export function ResearchPage() {
         <div className="research-controls">
           <label className="workspace-field">
             <span>Provider</span>
-            <select value={provider} onChange={e => {
-              const next = e.target.value;
+            <CustomPicker label="Research provider" value={provider} onChange={next => {
               const nextModel = modelCatalog.find(model => model.provider === next)?.id || "";
               setProvider(next);
               setModelId(nextModel);
               localStorage.setItem("nodus.researchProvider", next);
               if (nextModel) localStorage.setItem("nodus.researchModel", nextModel);
-            }}>
-              {[...new Set(modelCatalog.map(model => model.provider))].map(value => (
-                <option key={value} value={value}>
-                  {value === "google" ? "Google · Free tier" : value === "groq" ? "Groq · Free tier" : "AWS Bedrock · Credit-backed"}
-                </option>
-              ))}
-            </select>
+            }} options={[...new Set(modelCatalog.map(model => model.provider))].map(value => ({value,label:value==="google"?"Google · Free tier":value==="groq"?"Groq · Free tier":"AWS Bedrock · Credit-backed"}))}/> 
             <small>Choose the provider that will run this investigation.</small>
           </label>
           {provider === "groq" && (
             <label className="workspace-field groq-account-field">
               <span>Groq API Account</span>
-              <select value={groqAccountId} onChange={e => {
-                setGroqAccountId(e.target.value as "GQ-KEY1" | "GQ-KEY2" | "GQ-KEY3");
-                localStorage.setItem("nodus.researchGroqAccount", e.target.value);
-              }}>
-                <option value="GQ-KEY1">GQ-KEY1 — Original Key</option>
-                <option value="GQ-KEY2">GQ-KEY2 — Second Account</option>
-                <option value="GQ-KEY3">GQ-KEY3 — Third Account</option>
-              </select>
+              <CustomPicker label="Research Groq API account" value={groqAccountId} onChange={value => {
+                setGroqAccountId(value as "GQ-KEY1" | "GQ-KEY2" | "GQ-KEY3");
+                localStorage.setItem("nodus.researchGroqAccount", value);
+              }} options={[{value:"GQ-KEY1",label:"GQ-KEY1 — Original Key"},{value:"GQ-KEY2",label:"GQ-KEY2 — Second Account"},{value:"GQ-KEY3",label:"GQ-KEY3 — Third Account"}]}/>
               <small>Choose the API account independently of the Groq model. Only this account is used; no rotation or provider fallback.</small>
             </label>
           )}
           <label className="workspace-field">
             <span>Model</span>
-            <select value={modelId} onChange={e => {
-              setModelId(e.target.value);
-              localStorage.setItem("nodus.researchModel", e.target.value);
-            }} disabled={!modelCatalog.some(model => model.provider === provider)}>
-              {modelCatalog.filter(model => model.provider === provider).map(model => (
-                <option key={model.id} value={model.id}>
-                  {formatModelDisplayName(model.id, model.name)}{model.costClass === "credit_backed" ? " · AWS-Billed" : " · Free Tier"}
-                </option>
-              ))}
-            </select>
+            <CustomPicker label="Research model" value={modelId} disabled={!modelCatalog.some(model => model.provider === provider)} onChange={value => {
+              setModelId(value);
+              localStorage.setItem("nodus.researchModel", value);
+            }} options={modelCatalog.filter(model => model.provider === provider).map(model => ({value:model.id,label:formatModelDisplayName(model.id,model.name),description:model.costClass==="credit_backed"?"AWS-Billed":"Free Tier"}))}/>
             <small>{modelCatalog.find(model => model.id === modelId)?.price || "Select a model available for Research."}</small>
           </label>
           <label className="workspace-field">
             <span>Knowledge scope</span>
-            <select value={scope} onChange={e => setScope(e.target.value as "vault" | "workspace")}>
-              <option value="vault">Entire Vault</option>
-              <option value="workspace">One Workspace</option>
-            </select>
+            <CustomPicker label="Research retrieval scope" value={scope} onChange={value=>setScope(value as "vault" | "workspace")} options={[{value:"vault",label:"Entire Vault"},{value:"workspace",label:"One Workspace"}]}/>
             <small>Limit retrieval to your Vault or a single Workspace.</small>
           </label>
           {scope === "workspace" && (
             <label className="workspace-field">
               <span>Workspace</span>
-              <select value={workspaceId} onChange={e => setWorkspaceId(e.target.value)} disabled={!workspaces.length}>
-                <option value="">{workspaces.length ? "Choose a Workspace" : "No Workspaces available"}</option>
-                {workspaces.map(space => <option key={space.id} value={space.id}>{space.name}</option>)}
-              </select>
+              <CustomPicker label="Research workspace" value={workspaceId} disabled={!workspaces.length} onChange={setWorkspaceId} placeholder={workspaces.length?"Choose a Workspace":"No Workspaces available"} options={[{value:"",label:workspaces.length?"Choose a Workspace":"No Workspaces available"},...workspaces.map(space=>({value:space.id,label:space.name}))]}/>
               {workspaceError && <small>{workspaceError}</small>}
             </label>
           )}
           <label className="workspace-field">
             <span>Output format</span>
-            <select value={format} onChange={e => setFormat(e.target.value as typeof format)}>
-              <option value="analytical_report">Analytical report</option>
-              <option value="briefing">Briefing</option>
-              <option value="timeline">Timeline</option>
-              <option value="comparison">Comparison</option>
-              <option value="dossier">Dossier</option>
-            </select>
+            <CustomPicker label="Research output format" value={format} onChange={value=>setFormat(value as typeof format)} options={[{value:"analytical_report",label:"Analytical report"},{value:"briefing",label:"Briefing"},{value:"timeline",label:"Timeline"},{value:"comparison",label:"Comparison"},{value:"dossier",label:"Dossier"}]}/>
             <small>Choose the structure best suited to the investigation.</small>
           </label>
           <label className="workspace-field">
             <span>Depth</span>
-            <select value={length} onChange={e => setLength(e.target.value as typeof length)}>
-              <option value="concise">Concise</option>
-              <option value="standard">Standard</option>
-              <option value="long">Long</option>
-            </select>
+            <CustomPicker label="Research output length" value={length} onChange={value=>setLength(value as typeof length)} options={[{value:"concise",label:"Concise"},{value:"standard",label:"Standard"},{value:"long",label:"Long"}]}/>
             <small>Set how much detail the report should contain.</small>
           </label>
         </div>
