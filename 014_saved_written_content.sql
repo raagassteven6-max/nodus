@@ -23,7 +23,6 @@ create table public.saved_written_content (
   model text,
   prompt_version text,
   saved_at timestamptz not null default now(),
-  constraint saved_written_content_id_owner_uq unique (id, owner_id),
   constraint saved_written_content_content_id_owner_uq unique (content_id, owner_id)
 );
 
