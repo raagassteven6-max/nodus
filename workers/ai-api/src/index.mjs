@@ -4,6 +4,7 @@ import { extractDocument } from "./extract.mjs";
 import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
 
 const MAX_BODY = 64 * 1024;
+const MAX_SAVED_CONTENT_REQUEST_BYTES = 1024 * 1024;
 const MAX_CHUNKS = 1200;
 const CHUNK_CHARS = 2200;
 const EMBED_BATCH = 32;
@@ -107,11 +108,11 @@ function originHeaders(request, env) {
     vary: "Origin",
   };
 }
-async function readJson(request) {
+async function readJson(request, maxBytes = MAX_BODY) {
   const declared = request.headers.get("content-length");
   if (declared !== null) {
     if (!/^\d+$/.test(declared)) throw new HttpError(400, "invalid_content_length");
-    if (Number(declared) > MAX_BODY) throw new HttpError(413, "request_too_large");
+    if (Number(declared) > maxBytes) throw new HttpError(413, "request_too_large");
   }
   if (!request.body) throw new HttpError(400, "invalid_json");
   const reader = request.body.getReader();
@@ -123,7 +124,7 @@ async function readJson(request) {
       const { value, done } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_BODY) {
+      if (size > maxBytes) {
         await reader.cancel("request_too_large").catch(() => {});
         throw new HttpError(413, "request_too_large");
       }
@@ -868,7 +869,69 @@ async function handleWrittenContent(request, env, user) {
   catch(error){if(error?.code==="selected_model_rate_limited")throw new HttpError(429,"written_provider_rate_limited");if(error?.code==="selected_model_unknown")throw new HttpError(400,"written_model_unknown");if(error?.code==="selected_model_not_supported_for_task")throw new HttpError(400,"written_model_not_supported");if(error?.code==="selected_account_unavailable")throw new HttpError(503,"written_account_unavailable");throw new HttpError(502,"written_generation_failed");}
   const checked=validateResearchCitations(generated.text,sources.length);
   const warnings=[];if(!sources.length)warnings.push("no_workspace_evidence");if(checked.invalid)warnings.push("invalid_citations_removed");if(generated.partial)warnings.push("provider_output_limit_reached");const mayBeIncomplete=writtenDraftMayBeIncomplete(checked.text);if(mayBeIncomplete&&!warnings.includes("provider_output_limit_reached"))warnings.push("draft_may_be_incomplete");
-  return json({status:"completed",draft:checked.text,partial:generated.partial===true,sources:sources.map(s=>({citation:s.citation,documentId:s.document_id,documentTitle:s.document_title,chunkId:s.chunk_id,pageStart:s.page_start??null,pageEnd:s.page_end??null,headingPath:s.heading_path??null})),provider:generated.provider,model:generated.model,costClass:generated.costClass??"unknown",workspaceId,contentType,promptVersion:WRITTEN_PROMPT_VERSION,retrieval:{strategy:"bounded-query-planning+rrf+dedup",queryCount:queries.length,candidateCount:ranks.size,selectedCount:sources.length},warnings});
+  return json({status:"completed",draft:checked.text,partial:generated.partial===true,sources:sources.map(s=>({citation:s.citation,documentId:s.document_id,documentTitle:s.document_title,chunkId:s.chunk_id,pageStart:s.page_start??null,pageEnd:s.page_end??null,headingPath:s.heading_path??null,sourceType:"retrieved_chunk"})),provider:generated.provider,model:generated.model,costClass:generated.costClass??"unknown",workspaceId,contentType,promptVersion:WRITTEN_PROMPT_VERSION,retrieval:{strategy:"bounded-query-planning+rrf+dedup",queryCount:queries.length,candidateCount:ranks.size,selectedCount:sources.length},warnings});
+}
+
+async function handleSaveWrittenContent(request, env, user) {
+  // Save accepts larger drafts than the default API request budget, but remains
+  // strictly stream-bounded to 1 MiB before JSON parsing or database access.
+  const body = await readJson(request, MAX_SAVED_CONTENT_REQUEST_BYTES);
+  const { workspaceId, title, content, contentType, sources = [], provider, model, promptVersion } = body;
+  if (!uuid(workspaceId)) throw new HttpError(400, "saved_workspace_required");
+  if (typeof title !== "string" || !title.trim() || title.length > 300) throw new HttpError(400, "saved_title_invalid");
+  if (typeof content !== "string" || !content.trim() || content.length > 500000) throw new HttpError(400, "saved_content_invalid");
+  if (!WRITTEN_TYPES.has(contentType)) throw new HttpError(400, "saved_content_type_invalid");
+  if (!Array.isArray(sources) || sources.length > 100) throw new HttpError(400, "saved_sources_invalid");
+  const wq = new URLSearchParams({select:"id,name",id:`eq.${workspaceId}`,owner_id:`eq.${user.id}`,limit:"1"});
+  const workspace = rows(await rest(env,`/rest/v1/workspaces?${wq}`,{token:user.token}))[0];
+  if (!workspace) throw new HttpError(404,"workspace_not_found");
+
+  // Reject malformed or duplicate citation records; never silently preserve
+  // client-provided fallback titles, chunk IDs, page numbers, or headings.
+  const citationSet = new Set();
+  const sourceRefs = [];
+  for (const source of sources) {
+    if (!source || !uuid(source.documentId) || !uuid(source.chunkId) ||
+        !Number.isInteger(source.citation) || source.citation < 1 || source.citation > 100 ||
+        citationSet.has(source.citation)) throw new HttpError(400,"saved_source_reference_invalid");
+    citationSet.add(source.citation);
+    sourceRefs.push({documentId:source.documentId,chunkId:source.chunkId,citation:source.citation});
+  }
+  const documentIds=[...new Set(sourceRefs.map(s=>s.documentId))];
+  const chunkIds=[...new Set(sourceRefs.map(s=>s.chunkId))];
+  let docs=[], chunks=[], memberships=[];
+  if(documentIds.length) {
+    const dq=new URLSearchParams({select:"id,title,original_filename,status,deleted_at",owner_id:`eq.${user.id}`,id:`in.(${documentIds.join(",")})`,deleted_at:"is.null",status:"in.(ready,ready_keyword_only)",limit:"100"});
+    docs=rows(await rest(env,`/rest/v1/documents?${dq}`,{token:user.token}));
+    const cq=new URLSearchParams({select:"id,document_id,page_start,page_end,heading_path",owner_id:`eq.${user.id}`,id:`in.(${chunkIds.join(",")})`,document_id:`in.(${documentIds.join(",")})`,limit:"100"});
+    chunks=rows(await rest(env,`/rest/v1/chunks?${cq}`,{token:user.token}));
+    const mq=new URLSearchParams({select:"document_id",owner_id:`eq.${user.id}`,workspace_id:`eq.${workspaceId}`,document_id:`in.(${documentIds.join(",")})`,limit:"100"});
+    memberships=rows(await rest(env,`/rest/v1/workspace_documents?${mq}`,{token:user.token}));
+  }
+  const docMap=new Map(docs.map(d=>[d.id,d]));
+  const chunkMap=new Map(chunks.map(ch=>[ch.id,ch]));
+  const memberSet=new Set(memberships.map(m=>m.document_id));
+  if(sourceRefs.some(s=>!docMap.has(s.documentId)||!memberSet.has(s.documentId)||!chunkMap.has(s.chunkId)||chunkMap.get(s.chunkId).document_id!==s.documentId)) {
+    throw new HttpError(400,"saved_source_reference_mismatch");
+  }
+  const snapshots=sourceRefs.map(s=>{
+    const doc=docMap.get(s.documentId), chunk=chunkMap.get(s.chunkId);
+    return {citation:s.citation,documentId:doc.id,documentTitle:doc.title,originalFilename:doc.original_filename,chunkId:chunk.id,pageStart:chunk.page_start??null,pageEnd:chunk.page_end??null,headingPath:chunk.heading_path??null,sourceType:"retrieved_chunk"};
+  });
+  const saved=rows(await rest(env,"/rest/v1/saved_written_content",{method:"POST",prefer:"return=representation",body:{owner_id:user.id,title:title.trim(),content,content_format:"markdown",content_type:contentType,workspace_id:workspaceId,workspace_name_snapshot:workspace.name,source_snapshots:snapshots,provider:typeof provider==="string"?provider.slice(0,80):null,model:typeof model==="string"?model.slice(0,120):null,prompt_version:typeof promptVersion==="string"?promptVersion.slice(0,120):null},token:user.token}))[0];
+  if(!saved)throw new HttpError(503,"saved_content_insert_failed");
+  return json({saved});
+}
+async function handleListSavedContent(request, env, user) {
+  const q=new URLSearchParams({select:"id,content_id,title,content_type,workspace_name_snapshot,saved_at,provider,model",owner_id:`eq.${user.id}`,order:"saved_at.desc",limit:"100"});
+  return json({items:rows(await rest(env,`/rest/v1/saved_written_content?${q}`,{token:user.token}))});
+}
+async function handleGetSavedContent(request, env, user, id) {
+  if(!uuid(id))throw new HttpError(400,"saved_content_id_invalid");
+  const q=new URLSearchParams({select:"id,content_id,title,content,content_format,content_type,workspace_name_snapshot,source_snapshots,saved_at,provider,model,prompt_version",owner_id:`eq.${user.id}`,id:`eq.${id}`,limit:"1"});
+  const saved=rows(await rest(env,`/rest/v1/saved_written_content?${q}`,{token:user.token}))[0];
+  if(!saved)throw new HttpError(404,"saved_content_not_found");
+  return json({saved});
 }
 
 async function handleResearch(request, env, user) {
@@ -1479,7 +1542,7 @@ async function handle(request, env) {
       return json({ ok: false, service: "nodus-ai-api", database: "unavailable" }, 503, headers);
     }
   }
-  if (request.method !== "POST") throw new HttpError(405, "method_not_allowed");
+  if (request.method !== "POST" && !(request.method === "GET" && url.pathname.startsWith("/v1/written-content/saved"))) throw new HttpError(405, "method_not_allowed");
   const user = await authenticate(request, env);
   if (url.pathname === "/v1/documents/upload") return handleUpload(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/documents/ingest") return handleIngest(request, env, user).then((r) => addHeaders(r, headers));
@@ -1494,6 +1557,10 @@ async function handle(request, env) {
   if (url.pathname === "/v1/ril/review") return handleRilReview(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/research") return handleResearch(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/written-content") return handleWrittenContent(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/written-content/save" && request.method === "POST") return handleSaveWrittenContent(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/written-content/saved" && request.method === "GET") return handleListSavedContent(request, env, user).then((r) => addHeaders(r, headers));
+  const savedMatch = /^\/v1\/written-content\/saved\/([0-9a-f-]+)$/i.exec(url.pathname);
+  if (savedMatch && request.method === "GET") return handleGetSavedContent(request, env, user, savedMatch[1]).then((r) => addHeaders(r, headers));
   throw new HttpError(404, "route_not_found");
 }
 function addHeaders(response, headers) {

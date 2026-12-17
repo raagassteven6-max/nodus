@@ -12,6 +12,8 @@ on:
       - "011_keyword_search_or_fallback.sql"
       - "012_ril_foundation.sql"
       - "013_ril_extraction_lease_renewal.sql"
+      - "014_saved_written_content.sql"
+      - "WRITTEN_CONTENT_SAVE_RELEASE.md"
       - "proposed_ril_foundation.sql"
       - ".github/workflows/ai-api-backend.yml"
       - ".github/workflows/ai-api-validation-tests.yml"
