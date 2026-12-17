@@ -3,7 +3,7 @@ import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
 import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
 
-const MAX_BODY = 64 * 1024;
+const MAX_BODY = 64 * 1024;\nconst MAX_SAVED_CONTENT_REQUEST_BYTES = 1024 * 1024;
 const MAX_CHUNKS = 1200;
 const CHUNK_CHARS = 2200;
 const EMBED_BATCH = 32;
@@ -107,11 +107,11 @@ function originHeaders(request, env) {
     vary: "Origin",
   };
 }
-async function readJson(request) {
+async function readJson(request, maxBytes = MAX_BODY) {
   const declared = request.headers.get("content-length");
   if (declared !== null) {
     if (!/^\d+$/.test(declared)) throw new HttpError(400, "invalid_content_length");
-    if (Number(declared) > MAX_BODY) throw new HttpError(413, "request_too_large");
+    if (Number(declared) > maxBytes) throw new HttpError(413, "request_too_large");
   }
   if (!request.body) throw new HttpError(400, "invalid_json");
   const reader = request.body.getReader();
@@ -123,7 +123,7 @@ async function readJson(request) {
       const { value, done } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_BODY) {
+      if (size > maxBytes) {
         await reader.cancel("request_too_large").catch(() => {});
         throw new HttpError(413, "request_too_large");
       }
@@ -872,7 +872,9 @@ async function handleWrittenContent(request, env, user) {
 }
 
 async function handleSaveWrittenContent(request, env, user) {
-  const body = await readJson(request);
+  // Save accepts larger drafts than the default API request budget, but remains
+  // strictly stream-bounded to 1 MiB before JSON parsing or database access.
+  const body = await readJson(request, MAX_SAVED_CONTENT_REQUEST_BYTES);
   const { workspaceId, title, content, contentType, sources = [], provider, model, promptVersion } = body;
   if (!uuid(workspaceId)) throw new HttpError(400, "saved_workspace_required");
   if (typeof title !== "string" || !title.trim() || title.length > 300) throw new HttpError(400, "saved_title_invalid");
@@ -882,11 +884,39 @@ async function handleSaveWrittenContent(request, env, user) {
   const wq = new URLSearchParams({select:"id,name",id:`eq.${workspaceId}`,owner_id:`eq.${user.id}`,limit:"1"});
   const workspace = rows(await rest(env,`/rest/v1/workspaces?${wq}`,{token:user.token}))[0];
   if (!workspace) throw new HttpError(404,"workspace_not_found");
-  const sourceIds=[...new Set(sources.map(s=>s?.documentId).filter(uuid))];
-  let docs=[];
-  if(sourceIds.length){const dq=new URLSearchParams({select:"id,title,original_filename",owner_id:`eq.${user.id}`,id:`in.(${sourceIds.join(",")})`,deleted_at:"is.null",limit:"100"});docs=rows(await rest(env,`/rest/v1/documents?${dq}`,{token:user.token}));}
+
+  // Reject malformed or duplicate citation records; never silently preserve
+  // client-provided fallback titles, chunk IDs, page numbers, or headings.
+  const citationSet = new Set();
+  const sourceRefs = [];
+  for (const source of sources) {
+    if (!source || !uuid(source.documentId) || !uuid(source.chunkId) ||
+        !Number.isInteger(source.citation) || source.citation < 1 || source.citation > 100 ||
+        citationSet.has(source.citation)) throw new HttpError(400,"saved_source_reference_invalid");
+    citationSet.add(source.citation);
+    sourceRefs.push({documentId:source.documentId,chunkId:source.chunkId,citation:source.citation});
+  }
+  const documentIds=[...new Set(sourceRefs.map(s=>s.documentId))];
+  const chunkIds=[...new Set(sourceRefs.map(s=>s.chunkId))];
+  let docs=[], chunks=[], memberships=[];
+  if(documentIds.length) {
+    const dq=new URLSearchParams({select:"id,title,original_filename,status,deleted_at",owner_id:`eq.${user.id}`,id:`in.(${documentIds.join(",")})`,deleted_at:"is.null",status:"in.(ready,ready_keyword_only)",limit:"100"});
+    docs=rows(await rest(env,`/rest/v1/documents?${dq}`,{token:user.token}));
+    const cq=new URLSearchParams({select:"id,document_id,page_start,page_end,heading_path",owner_id:`eq.${user.id}`,id:`in.(${chunkIds.join(",")})`,document_id:`in.(${documentIds.join(",")})`,limit:"100"});
+    chunks=rows(await rest(env,`/rest/v1/chunks?${cq}`,{token:user.token}));
+    const mq=new URLSearchParams({select:"document_id",owner_id:`eq.${user.id}`,workspace_id:`eq.${workspaceId}`,document_id:`in.(${documentIds.join(",")})`,limit:"100"});
+    memberships=rows(await rest(env,`/rest/v1/workspace_documents?${mq}`,{token:user.token}));
+  }
   const docMap=new Map(docs.map(d=>[d.id,d]));
-  const snapshots=sources.map(s=>({citation:s.citation,documentId:s.documentId,documentTitle:docMap.get(s.documentId)?.title??String(s.documentTitle??"Source unavailable"),originalFilename:docMap.get(s.documentId)?.original_filename??null,chunkId:s.chunkId??null,pageStart:s.pageStart??null,pageEnd:s.pageEnd??null,headingPath:s.headingPath??null}));
+  const chunkMap=new Map(chunks.map(ch=>[ch.id,ch]));
+  const memberSet=new Set(memberships.map(m=>m.document_id));
+  if(sourceRefs.some(s=>!docMap.has(s.documentId)||!memberSet.has(s.documentId)||!chunkMap.has(s.chunkId)||chunkMap.get(s.chunkId).document_id!==s.documentId)) {
+    throw new HttpError(400,"saved_source_reference_mismatch");
+  }
+  const snapshots=sourceRefs.map(s=>{
+    const doc=docMap.get(s.documentId), chunk=chunkMap.get(s.chunkId);
+    return {citation:s.citation,documentId:doc.id,documentTitle:doc.title,originalFilename:doc.original_filename,chunkId:chunk.id,pageStart:chunk.page_start??null,pageEnd:chunk.page_end??null,headingPath:chunk.heading_path??null,sourceType:"retrieved_chunk"};
+  });
   const saved=rows(await rest(env,"/rest/v1/saved_written_content",{method:"POST",prefer:"return=representation",body:{owner_id:user.id,title:title.trim(),content,content_format:"markdown",content_type:contentType,workspace_id:workspaceId,workspace_name_snapshot:workspace.name,source_snapshots:snapshots,provider:typeof provider==="string"?provider.slice(0,80):null,model:typeof model==="string"?model.slice(0,120):null,prompt_version:typeof promptVersion==="string"?promptVersion.slice(0,120):null},token:user.token}))[0];
   if(!saved)throw new HttpError(503,"saved_content_insert_failed");
   return json({saved});
