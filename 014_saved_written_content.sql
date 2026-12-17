@@ -1,5 +1,5 @@
 -- Nodus Written Content Save (migration 014)
--- Proposed migration only. Do not apply to a live database without explicit approval.
+-- Ordered one-time migration artifact; not applied to any live database by this PR.\n-- Matches the explicit BEGIN/COMMIT pattern used by migrations 001-013. Run through\n-- the repository's ordered migration process and record 014 only after COMMIT succeeds.\n-- Do not split statements across independent transactions or auto-apply on app deploy.\n-- A duplicate application intentionally fails fast instead of masking schema drift.
 -- Saved pieces are independent records: no FK to Workspace, documents, or chunks.
 -- Names and source lineage are snapshots so Workspace deletion / Vault Forget cannot erase them.
 
@@ -8,7 +8,7 @@ begin;
 create table public.saved_written_content (
   id uuid primary key default gen_random_uuid(),
   content_id text not null default ('WC-' || upper(substr(gen_random_uuid()::text, 1, 12))),
-  owner_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  -- Auth-user deletion cascades saved content intentionally; user account lifecycle is the retention boundary.\n  owner_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
   title text not null check (char_length(title) between 1 and 300),
   content text not null check (char_length(content) > 0),
   content_format text not null default 'markdown' check (content_format in ('markdown','plain_text')),
@@ -30,7 +30,7 @@ create index saved_written_content_owner_saved_idx
   on public.saved_written_content (owner_id, saved_at desc);
 
 alter table public.saved_written_content enable row level security;
--- Saved-content Worker routes must use the authenticated user JWT (PostgREST role: authenticated),
+-- The Worker routes use the authenticated user JWT (PostgREST role: authenticated),
 -- not the service-role credential. Keep service_role revoked and let RLS enforce owner_id.
 revoke all on public.saved_written_content from anon, authenticated, service_role;
 grant select, insert on public.saved_written_content to authenticated;
