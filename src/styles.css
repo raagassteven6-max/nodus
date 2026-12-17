@@ -526,3 +526,8 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 .custom-picker-menu::-webkit-scrollbar-thumb{border-radius:999px;background:#40556e}
 .custom-picker.wc-select{width:100%}
 @media(max-width:600px){.custom-picker-trigger{min-height:46px;font-size:16px}.custom-picker-menu{max-height:min(58vh,400px);width:max(100%,min(320px,calc(100vw - 24px)))}.custom-picker-option{min-height:46px}}
+
+
+/* Keep an opened custom picker above subsequent form controls and cards. */
+.custom-picker[open]{z-index:100}
+.custom-picker[open]>.custom-picker-menu{z-index:101}
