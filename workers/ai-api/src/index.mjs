@@ -881,7 +881,7 @@ async function handleWrittenContent(request, env, user) {
         {role:"user",content:"Continue the draft from its exact final words. Do not repeat any previous text, heading, paragraph, or citation. Complete the unfinished thought first, then continue the requested piece naturally. Preserve source grounding and citation numbering. If the draft is not yet complete, continue with the next section. Finish with a complete closing paragraph and a final sentence. Return only the continuation text."}
       ]},chatOptions);
       if(typeof next.text!=="string"||!next.text.trim())break;
-      draft=draft.trimEnd()+"\\n\\n"+next.text.trim();
+      draft=draft.trimEnd()+"\n\n"+next.text.trim();
       generated={...generated,partial:next.partial===true};
     }
   } catch(error){
