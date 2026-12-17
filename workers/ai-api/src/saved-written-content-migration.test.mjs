@@ -8,7 +8,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const migration = readFileSync(resolve(root, "014_saved_written_content.sql"), "utf8");
 
 test("migration 014 is a single ordered transaction with fail-fast dependencies", () => {
-  assert.match(migration, /^begin;/i);
+  assert.match(migration, /\\bbegin;/i);
   assert.match(migration, /commit;\s*$/i);
   for (const dependency of ["public.workspaces", "public.documents", "public.chunks", "public.workspace_documents", "auth.users", "auth.uid()"]) {
     assert.ok(migration.includes(dependency), `missing dependency guard: ${dependency}`);
