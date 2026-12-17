@@ -859,7 +859,8 @@ async function handleWrittenContent(request, env, user) {
   const warnings=[];if(!sources.length)warnings.push("no_workspace_evidence");if(checked.invalid)warnings.push("invalid_citations_removed");if(generated.partial)warnings.push("provider_output_limit_reached");
   return json({status:"completed",draft:checked.text,partial:generated.partial===true,sources:sources.map(s=>({citation:s.citation,documentId:s.document_id,documentTitle:s.document_title,chunkId:s.chunk_id,pageStart:s.page_start??null,pageEnd:s.page_end??null,headingPath:s.heading_path??null})),provider:generated.provider,model:generated.model,costClass:generated.costClass??"unknown",workspaceId,contentType,promptVersion:WRITTEN_PROMPT_VERSION,retrieval:{strategy:"bounded-query-planning+rrf+dedup",queryCount:queries.length,candidateCount:ranks.size,selectedCount:sources.length},warnings});
 }
-\nasync function handleResearch(request, env, user) {
+
+async function handleResearch(request, env, user) {
   const body = await readJson(request);
   const instruction = body.instruction;
   const scope = body.scope;
