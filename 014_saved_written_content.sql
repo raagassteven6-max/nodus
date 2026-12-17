@@ -9,6 +9,24 @@
 
 begin;
 
+-- Fail before DDL if expected core/Auth dependencies are missing or this target
+-- already exists. Transaction rollback protects against partial migration state.
+do $
+begin
+  if to_regclass('public.workspaces') is null
+     or to_regclass('public.documents') is null
+     or to_regclass('public.chunks') is null
+     or to_regclass('public.workspace_documents') is null
+     or to_regclass('auth.users') is null
+     or to_regprocedure('auth.uid()') is null then
+    raise exception 'saved_written_content requires Nodus migrations 001-013 and Supabase Auth';
+  end if;
+  if to_regclass('public.saved_written_content') is not null then
+    raise exception 'saved_written_content already exists; verify migration ledger and schema drift';
+  end if;
+end
+$;
+
 create table public.saved_written_content (
   id uuid primary key default gen_random_uuid(),
   content_id text not null default ('WC-' || upper(substr(gen_random_uuid()::text, 1, 12))),
