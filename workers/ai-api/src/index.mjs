@@ -826,13 +826,13 @@ const WRITTEN_TYPES = new Set(["Article","Blog Post","Academic Writing","Report"
 function writtenDraftMayBeIncomplete(text) {
   const draft = typeof text === "string" ? text.trim() : "";
   if (!draft) return true;
-  const lines = draft.split(/\\r?\\n/).map(line => line.trim()).filter(Boolean);
+  const lines = draft.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const last = lines.at(-1) ?? "";
   const fencedBlocks = (draft.match(/```/g) ?? []).length;
   if (fencedBlocks % 2 !== 0) return true;
-  if (/^(#{1,6}\\s+.+|[-*+]\\s*$|\\d+\\.\\s*$|>\\s*$)$/.test(last)) return true;
-  if (/(?:[,;:]|—|–|\\b(?:and|or|but|because|with|including|such as|for example))$/i.test(last)) return true;
-  return !/[.!?…]["'”’)}\\]]*$/.test(last) && !/\\[[0-9]+(?:\\s*,\\s*[0-9]+)*\\]$/.test(last);
+  if (/^(#{1,6}\s+.+|[-*+]\s*$|\d+\.\s*$|>\s*$)$/.test(last)) return true;
+  if (/(?:[,;:]|—|–|\b(?:and|or|but|because|with|including|such as|for example))$/i.test(last)) return true;
+  return !/[.!?…]["'”’)}\]]*$/.test(last) && !/\[[0-9]+(?:\s*,\s*[0-9]+)*\]$/.test(last);
 }
 const WRITTEN_PROMPT_VERSION = "written-content-v1";
 async function handleWrittenContent(request, env, user) {
