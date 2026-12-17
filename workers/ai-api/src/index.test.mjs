@@ -1286,7 +1286,7 @@ test("Saved Written Content snapshots Workspace and sources, preserves Markdown,
   try {
     const response=await worker.fetch(new Request("https://api.example.test/v1/written-content/save",{method:"POST",headers:{authorization:"Bearer user-jwt","content-type":"application/json"},body:JSON.stringify({workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",title:"Draft",content,contentType:"Article",sources:[{citation:1,documentId:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",documentTitle:"Old source label",chunkId:"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",pageStart:2}],provider:"google",model:"gemini-3.8-flash",promptVersion:"written-content-v1"})}),env);
     assert.equal(response.status,200);
-    const insert=calls.find(x=>x.url.pathname==="/rest/v1/saved_written_content").init.body;
+    const insert=JSON.parse(calls.find(x=>x.url.pathname==="/rest/v1/saved_written_content").init.body);
     assert.equal(insert.content,content);
     assert.equal(insert.owner_id,"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     assert.equal(insert.workspace_name_snapshot,"Research Space");
