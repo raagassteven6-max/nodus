@@ -868,7 +868,7 @@ async function handleWrittenContent(request, env, user) {
   catch(error){if(error?.code==="selected_model_rate_limited")throw new HttpError(429,"written_provider_rate_limited");if(error?.code==="selected_model_unknown")throw new HttpError(400,"written_model_unknown");if(error?.code==="selected_model_not_supported_for_task")throw new HttpError(400,"written_model_not_supported");if(error?.code==="selected_account_unavailable")throw new HttpError(503,"written_account_unavailable");throw new HttpError(502,"written_generation_failed");}
   const checked=validateResearchCitations(generated.text,sources.length);
   const warnings=[];if(!sources.length)warnings.push("no_workspace_evidence");if(checked.invalid)warnings.push("invalid_citations_removed");if(generated.partial)warnings.push("provider_output_limit_reached");const mayBeIncomplete=writtenDraftMayBeIncomplete(checked.text);if(mayBeIncomplete&&!warnings.includes("provider_output_limit_reached"))warnings.push("draft_may_be_incomplete");
-  return json({status:"completed",draft:checked.text,partial:generated.partial===true,sources:sources.map(s=>({citation:s.citation,documentId:s.document_id,documentTitle:s.document_title,chunkId:s.chunk_id,pageStart:s.page_start??null,pageEnd:s.page_end??null,headingPath:s.heading_path??null})),provider:generated.provider,model:generated.model,costClass:generated.costClass??"unknown",workspaceId,contentType,promptVersion:WRITTEN_PROMPT_VERSION,retrieval:{strategy:"bounded-query-planning+rrf+dedup",queryCount:queries.length,candidateCount:ranks.size,selectedCount:sources.length},warnings});
+  return json({status:"completed",draft:checked.text,partial:generated.partial===true,sources:sources.map(s=>({citation:s.citation,documentId:s.document_id,documentTitle:s.document_title,chunkId:s.chunk_id,pageStart:s.page_start??null,pageEnd:s.page_end??null,headingPath:s.heading_path??null,sourceType:"retrieved_chunk"})),provider:generated.provider,model:generated.model,costClass:generated.costClass??"unknown",workspaceId,contentType,promptVersion:WRITTEN_PROMPT_VERSION,retrieval:{strategy:"bounded-query-planning+rrf+dedup",queryCount:queries.length,candidateCount:ranks.size,selectedCount:sources.length},warnings});
 }
 
 async function handleSaveWrittenContent(request, env, user) {
@@ -887,7 +887,7 @@ async function handleSaveWrittenContent(request, env, user) {
   if(sourceIds.length){const dq=new URLSearchParams({select:"id,title,original_filename",owner_id:`eq.${user.id}`,id:`in.(${sourceIds.join(",")})`,deleted_at:"is.null",limit:"100"});docs=rows(await rest(env,`/rest/v1/documents?${dq}`,{token:user.token}));}
   const docMap=new Map(docs.map(d=>[d.id,d]));
   const snapshots=sources.map(s=>({citation:s.citation,documentId:s.documentId,documentTitle:docMap.get(s.documentId)?.title??String(s.documentTitle??"Source unavailable"),originalFilename:docMap.get(s.documentId)?.original_filename??null,chunkId:s.chunkId??null,pageStart:s.pageStart??null,pageEnd:s.pageEnd??null,headingPath:s.headingPath??null}));
-  const saved=rows(await rest(env,"/rest/v1/saved_written_content",{method:"POST",prefer:"return=representation",body:{owner_id:user.id,title:title.trim(),content,content_format:"markdown",content_type:contentType,workspace_id:workspaceId,workspace_name_snapshot:workspace.name,source_snapshots:snapshots,provider:typeof provider==="string"?provider.slice(0,80):null,model:typeof model==="string"?model.slice(0,120):null,prompt_version:typeof promptVersion==="string"?promptVersion.slice(0,120):null}}))[0];
+  const saved=rows(await rest(env,"/rest/v1/saved_written_content",{method:"POST",prefer:"return=representation",body:{owner_id:user.id,title:title.trim(),content,content_format:"markdown",content_type:contentType,workspace_id:workspaceId,workspace_name_snapshot:workspace.name,source_snapshots:snapshots,provider:typeof provider==="string"?provider.slice(0,80):null,model:typeof model==="string"?model.slice(0,120):null,prompt_version:typeof promptVersion==="string"?promptVersion.slice(0,120):null},token:user.token}))[0];
   if(!saved)throw new HttpError(503,"saved_content_insert_failed");
   return json({saved});
 }
@@ -1511,7 +1511,7 @@ async function handle(request, env) {
       return json({ ok: false, service: "nodus-ai-api", database: "unavailable" }, 503, headers);
     }
   }
-  if (request.method !== "POST") throw new HttpError(405, "method_not_allowed");
+  if (request.method !== "POST" && !(request.method === "GET" && url.pathname.startsWith("/v1/written-content/saved"))) throw new HttpError(405, "method_not_allowed");
   const user = await authenticate(request, env);
   if (url.pathname === "/v1/documents/upload") return handleUpload(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/documents/ingest") return handleIngest(request, env, user).then((r) => addHeaders(r, headers));
