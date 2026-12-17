@@ -7,7 +7,7 @@ begin;
 
 create table public.saved_written_content (
   id uuid primary key default gen_random_uuid(),
-  content_id text not null,
+  content_id text not null default ('WC-' || upper(substr(gen_random_uuid()::text, 1, 12))),
   owner_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
   title text not null check (char_length(title) between 1 and 300),
   content text not null check (char_length(content) > 0),
