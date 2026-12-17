@@ -379,3 +379,70 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 
 /* Original Nodus symbol artwork in the app header. */
 .nodus-header-mark img{display:block;width:32px;height:32px;object-fit:contain}
+
+
+/* Limelight-inspired compact floating navigation; retain the existing header footprint. */
+.product-tabs{
+  position:relative;
+  top:auto;
+  z-index:10;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:4px;
+  width:174px;
+  max-width:calc(100vw - 150px);
+  padding:4px;
+  border:1px solid #2b3a4f;
+  border-bottom:1px solid #2b3a4f;
+  border-radius:999px;
+  background:#151e2b;
+  box-shadow:0 5px 18px #0003;
+}
+.product-tabs a{
+  flex:1;
+  min-width:0;
+  min-height:40px;
+  padding:0;
+  border-radius:999px;
+  color:#91a0b3;
+  background:transparent;
+  transition:background .16s ease,color .16s ease,box-shadow .16s ease;
+}
+.product-tabs a:hover{background:#202d3e;color:#dbeafe}
+.product-tabs a.active{
+  color:#dbeafe;
+  background:#263b55;
+  box-shadow:inset 0 0 0 1px #3b5878;
+}
+.product-tabs a:focus-visible{outline:2px solid var(--accent,#60a5fa);outline-offset:2px}
+.product-tabs svg{flex-shrink:0}
+
+/* Provider-first model selector keeps the first menu view short and touch-friendly. */
+.chat-model-menu{
+  width:min(330px,calc(100vw - 32px));
+  max-height:min(60vh,420px);
+  padding:7px;
+  border-radius:16px;
+  background:#151e2b;
+  border-color:#34465d;
+  box-shadow:0 16px 42px #0009;
+}
+.model-menu-group{padding:5px 0 7px}
+.model-menu-group h3{margin:7px 10px 6px;font-size:10px}
+.model-menu-group>button{min-height:42px;padding:8px 10px;border-radius:10px}
+.model-menu-group>button small{font-size:10px;line-height:1.35}
+.model-menu-group>button .submenu-chevron{transform:rotate(-90deg);color:#91a0b3}
+.model-menu-group>button.submenu-back{
+  justify-content:flex-start;
+  min-height:34px;
+  margin-bottom:4px;
+  color:#91a8c4;
+  font-size:11px;
+}
+@media(max-width:650px){
+  .product-tabs{width:160px;max-width:calc(100vw - 132px);padding:4px;gap:3px}
+  .product-tabs a{min-height:38px;padding:0}
+  .chat-model-menu{width:min(320px,calc(100vw - 24px));max-height:58vh}
+  .model-menu-group>button{min-height:44px}
+}
