@@ -1,5 +1,9 @@
 -- Nodus Written Content Save (migration 014)
--- Ordered one-time migration artifact; not applied to any live database by this PR.\n-- Matches the explicit BEGIN/COMMIT pattern used by migrations 001-013. Run through\n-- the repository's ordered migration process and record 014 only after COMMIT succeeds.\n-- Do not split statements across independent transactions or auto-apply on app deploy.\n-- A duplicate application intentionally fails fast instead of masking schema drift.
+-- Ordered one-time migration artifact; not applied to any live database by this PR.
+-- Matches the explicit BEGIN/COMMIT pattern used by migrations 001-013. Run through
+-- the repository's ordered migration process and record 014 only after COMMIT succeeds.
+-- Do not split statements across independent transactions or auto-apply on app deploy.
+-- A duplicate application intentionally fails fast instead of masking schema drift.
 -- Saved pieces are independent records: no FK to Workspace, documents, or chunks.
 -- Names and source lineage are snapshots so Workspace deletion / Vault Forget cannot erase them.
 
@@ -8,7 +12,8 @@ begin;
 create table public.saved_written_content (
   id uuid primary key default gen_random_uuid(),
   content_id text not null default ('WC-' || upper(substr(gen_random_uuid()::text, 1, 12))),
-  -- Auth-user deletion cascades saved content intentionally; user account lifecycle is the retention boundary.\n  owner_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  -- Auth-user deletion cascades saved content intentionally; user account lifecycle is the retention boundary.
+  owner_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
   title text not null check (char_length(title) between 1 and 300),
   content text not null check (char_length(content) > 0),
   content_format text not null default 'markdown' check (content_format in ('markdown','plain_text')),
