@@ -427,7 +427,7 @@ function WrittenContentPage(){
  const [kind,setKind]=useState("Article");
  const [prompt,setPrompt]=useState("");
  const [provider,setProvider]=useState("google");
- const [model,setModel]=useState("");
+ const [model,setModel]=useState(""); const [groqAccount,setGroqAccount]=useState<"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3">(()=>{const v=localStorage.getItem("nodus.chatGroqAccount");return v==="GQ-KEY2"||v==="GQ-KEY3"?v:"GQ-KEY1"});
  const [catalog,setCatalog]=useState<Array<{id:string;provider:string;tasks:string[];name?:string;available?:boolean;unavailableReason?:string;costClass?:string}>>([]);
  useEffect(()=>{backend.models().then(r=>setCatalog(r.models)).catch(()=>setCatalog([]))},[]);
  const available=catalog.filter(m=>m.provider===provider&&m.available!==false);
