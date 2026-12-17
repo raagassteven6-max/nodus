@@ -229,6 +229,39 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 /* Chat model menu: provider-grouped, touch-friendly and keyboard-native via details/summary. */
 .composer-model{display:grid;gap:7px;min-width:0}.composer-model-label{font-size:11px;color:var(--muted);font-weight:650;letter-spacing:.04em}.chat-model-picker{position:relative;z-index:8}.chat-model-picker>summary{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;padding:0 13px;border:1px solid var(--line);border-radius:11px;background:var(--surface-2,var(--surface));color:var(--text);cursor:pointer}.chat-model-picker>summary::-webkit-details-marker{display:none}.chat-model-picker[open]>summary{border-color:var(--accent)}.chat-model-menu{position:absolute;bottom:calc(100% + 8px);left:0;width:min(440px,calc(100vw - 40px));max-height:min(68vh,560px);overflow:auto;padding:8px;border:1px solid var(--line);border-radius:14px;background:#151e2b;box-shadow:0 18px 48px #0009}.model-menu-group{padding:5px 0 8px;border-bottom:1px solid #ffffff12}.model-menu-group:last-child{border-bottom:0}.model-menu-group h3{margin:7px 9px 5px;color:#91a8c4;font-size:10px;font-weight:750;letter-spacing:.09em;text-transform:uppercase}.model-menu-group>button{display:flex;width:100%;min-height:42px;align-items:center;justify-content:space-between;gap:14px;padding:8px 10px;border:0;border-radius:8px;background:transparent;color:#e7edf6;text-align:left;font:inherit;cursor:pointer}.model-menu-group>button:hover,.model-menu-group>button.chosen{background:#26364a}.model-menu-group>button:focus-visible,.chat-model-picker>summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.model-menu-group>button:disabled{opacity:.45;cursor:not-allowed}.model-menu-group>button small{display:block;margin-top:3px;color:#91a0b3;font-size:10px}.account-group{margin-top:3px;padding-top:8px}.account-group>p{margin:7px 10px 3px;color:#91a0b3;font-size:11px;line-height:1.45}@media(max-width:600px){.chat-model-menu{width:min(360px,calc(100vw - 32px));max-height:62vh}.model-menu-group>button{min-height:46px}}
 
+/* Model chooser: keep the popup bounded and scroll long provider model lists inside it. */
+.chat-model-menu{
+  display:flex;
+  flex-direction:column;
+  max-height:min(68vh,560px);
+  overflow:hidden;
+  overscroll-behavior:contain;
+}
+.chat-model-menu>.model-menu-group{
+  min-height:0;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  scrollbar-width:thin;
+  scrollbar-color:#40556e transparent;
+}
+.chat-model-menu>.model-menu-group h3{
+  position:sticky;
+  top:0;
+  z-index:3;
+  padding:8px 10px;
+  margin:0 0 5px;
+  background:#111b29;
+}
+.chat-model-menu>.model-menu-group>.submenu-back{
+  position:sticky;
+  top:0;
+  z-index:4;
+  background:#111b29;
+}
+.chat-model-menu>.model-menu-group::-webkit-scrollbar{width:6px}
+.chat-model-menu>.model-menu-group::-webkit-scrollbar-thumb{border-radius:999px;background:#40556e}
+@media(max-width:600px){.chat-model-menu{max-height:min(62vh,480px)}}
+
 /* Make the independently selected Groq account easy to find on narrow screens. */
 .groq-account-field{grid-column:1/-1;padding:12px;border:1px solid #355174;border-radius:10px;background:#101d2c}
 .groq-account-field>span{color:#dbeafe!important;font-weight:700!important}
@@ -256,8 +289,8 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 @media(max-width:650px){.product-tabs{justify-content:stretch;padding:6px 10px}.product-tabs a{flex:1;padding:0 10px;min-height:46px}.lab-grid{grid-template-columns:minmax(0,1fr);gap:10px}.lab-card{padding:17px;gap:14px}.top-actions .connection{display:none}}
 
 
-/* Floating primary product navigation — pinned pill treatment */
-.product-tabs{
+/* Limelight navigation: keep its established centered floating position and named tabs. */
+.product-tabs.limelight-nav{
   position:fixed;
   top:74px;
   left:50%;
@@ -265,57 +298,80 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
   z-index:25;
   display:flex;
   align-items:center;
-  justify-content:center;
-  gap:4px;
-  width:max-content;
+  justify-content:stretch;
+  gap:0;
+  width:360px;
   max-width:calc(100vw - 36px);
-  padding:5px;
+  padding:6px;
   border:1px solid var(--product-tab-line);
   border-radius:999px;
-  background:color-mix(in srgb,var(--product-tab-bg) 88%,transparent);
+  background:#111b29;
   box-shadow:0 10px 30px #0005,0 2px 8px #0003;
-  backdrop-filter:blur(18px);
-  -webkit-backdrop-filter:blur(18px);
+  backdrop-filter:none;
+  -webkit-backdrop-filter:none;
+  isolation:isolate;
+  overflow:hidden;
 }
-.product-tabs a{
-  min-width:105px;
-  min-height:40px;
-  padding:0 22px;
+.product-tabs.limelight-nav a{
+  position:relative;
+  z-index:2;
+  display:flex;
+  flex:1 1 0;
+  min-width:0;
+  min-height:48px;
+  align-items:center;
+  justify-content:center;
+  padding:0 12px;
   border-radius:999px;
   color:var(--muted,#91a0b3);
-  font-size:13px;
-  transition:background .16s,color .16s;
+  font-size:14px;
+  font-weight:600;
+  text-decoration:none;
+  transition:color .2s ease,opacity .2s ease;
 }
-.product-tabs a.active{
-  color:var(--text,#e7edf6);
-  background:#26364a;
-  box-shadow:inset 0 0 0 1px #ffffff0c;
+.product-tabs.limelight-nav a:not(.active){opacity:.48}
+.product-tabs.limelight-nav a.active{color:var(--text,#e7edf6);background:transparent;box-shadow:none;opacity:1}
+.limelight-nav-light{
+  position:absolute;
+  z-index:1;
+  top:0;
+  left:calc(6px + (100% - 12px)/6 - 22px);
+  width:44px;
+  height:5px;
+  border-radius:0 0 999px 999px;
+  background:var(--product-tab-accent,#60a5fa);
+  box-shadow:0 0 9px 2px color-mix(in srgb,var(--product-tab-accent,#60a5fa) 70%,transparent),0 16px 34px 7px color-mix(in srgb,var(--product-tab-accent,#60a5fa) 45%,transparent);
+  transition:left .42s cubic-bezier(.22,1,.36,1);
+  pointer-events:none;
 }
+.limelight-nav-light::after{
+  content:"";
+  position:absolute;
+  left:50%;
+  top:0;
+  width:150px;
+  height:70px;
+  transform:translateX(-50%);
+  background:linear-gradient(to bottom,color-mix(in srgb,var(--product-tab-accent,#60a5fa) 26%,transparent),color-mix(in srgb,var(--product-tab-accent,#60a5fa) 9%,transparent) 24%,transparent 88%);
+  clip-path:polygon(43% 0,57% 0,100% 100%,0 100%);
+  filter:blur(2px);
+}
+.product-tabs.limelight-nav:has(a:nth-child(2).active) .limelight-nav-light{left:calc(6px + (100% - 12px)/2 - 22px)}
+.product-tabs.limelight-nav:has(a:nth-child(3).active) .limelight-nav-light{left:calc(6px + (100% - 12px)*5/6 - 22px)}
+.product-tabs.limelight-nav a:focus-visible{outline:2px solid var(--product-tab-accent);outline-offset:-4px}
 .page-wrap{padding-top:112px}
 @media(max-width:760px){
-  .product-tabs{
-    top:66px;
-    left:50%;
-    width:min(390px,calc(100vw - 32px));
-    max-width:none;
-    padding:5px;
-    gap:3px;
-  }
-  .product-tabs a{
-    flex:1;
-    min-width:0;
-    min-height:44px;
-    padding:0 10px;
-    font-size:13px;
-  }
+  .product-tabs.limelight-nav{top:66px;width:min(390px,calc(100vw - 32px));max-width:none;padding:5px}
+  .product-tabs.limelight-nav a{min-height:46px;padding:0 10px;font-size:13px}
+  .limelight-nav-light{left:calc(5px + (100% - 10px)/6 - 22px)}
+  .product-tabs.limelight-nav:has(a:nth-child(2).active) .limelight-nav-light{left:calc(5px + (100% - 10px)/2 - 22px)}
+  .product-tabs.limelight-nav:has(a:nth-child(3).active) .limelight-nav-light{left:calc(5px + (100% - 10px)*5/6 - 22px)}
   .page-wrap{padding-top:100px}
 }
 @media(max-width:380px){
-  .product-tabs{width:calc(100vw - 24px)}
-  .product-tabs a{font-size:12px;padding:0 6px}
+  .product-tabs.limelight-nav{width:calc(100vw - 24px)}
+  .product-tabs.limelight-nav a{font-size:12px;padding:0 6px}
 }
-
-
 /* Vault hub: two clear destinations, with originals kept separate from workspace references. */
 .vault-destination-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:26px 0}
 .vault-destination-card{display:flex;flex-direction:column;gap:17px;min-width:0;min-height:210px;padding:23px;border:1px solid var(--line,#29394d);border-radius:16px;background:var(--surface,#111b29);color:var(--text,#e7edf6);text-decoration:none;transition:border-color .16s,transform .16s}
