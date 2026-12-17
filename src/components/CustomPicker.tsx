@@ -60,9 +60,12 @@ export function CustomPicker({
     else return;
     event.preventDefault();
     const candidates = options.map((option, optionIndex) => ({ option, optionIndex }));
-    const next = candidates.find(item => item.optionIndex >= nextIndex && !item.option.disabled);
-    const target = next ?? candidates.findLast(item => !item.option.disabled);
-    if (target) optionRefs.current[target.optionIndex]?.focus();
+    const enabled = candidates.filter(item => !item.option.disabled);
+    const target = event.key === "ArrowUp"
+      ? [...enabled].reverse().find(item => item.optionIndex <= nextIndex)
+      : enabled.find(item => item.optionIndex >= nextIndex);
+    const fallback = event.key === "ArrowUp" ? enabled[0] : enabled[enabled.length - 1];
+    if (target ?? fallback) optionRefs.current[(target ?? fallback)!.optionIndex]?.focus();
   };
 
   return (
