@@ -1528,7 +1528,7 @@ async function handle(request, env) {
   if (url.pathname === "/v1/written-content") return handleWrittenContent(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/written-content/save" && request.method === "POST") return handleSaveWrittenContent(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/written-content/saved" && request.method === "GET") return handleListSavedContent(request, env, user).then((r) => addHeaders(r, headers));
-  const savedMatch = /^\\/v1\\/written-content\\/saved\\/([0-9a-f-]+)$/i.exec(url.pathname);
+  const savedMatch = /^\/v1\/written-content\/saved\/([0-9a-f-]+)$/i.exec(url.pathname);
   if (savedMatch && request.method === "GET") return handleGetSavedContent(request, env, user, savedMatch[1]).then((r) => addHeaders(r, headers));
   throw new HttpError(404, "route_not_found");
 }
