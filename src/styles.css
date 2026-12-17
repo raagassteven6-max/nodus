@@ -376,3 +376,6 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 
 /* Nodus symbol-only brand mark in the primary app header. */
 .nodus-header-mark img{display:block;width:32px;height:32px;object-fit:contain}
+
+/* Original Nodus symbol artwork in the app header. */
+.nodus-header-mark img{display:block;width:32px;height:32px;object-fit:contain}
