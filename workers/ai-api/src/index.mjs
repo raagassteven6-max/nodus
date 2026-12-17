@@ -1481,7 +1481,8 @@ async function handle(request, env) {
   }
   if (url.pathname === "/v1/ril/extract") return handleRilExtract(request, env, user).then((r) => addHeaders(r, headers));
   if (url.pathname === "/v1/ril/review") return handleRilReview(request, env, user).then((r) => addHeaders(r, headers));
-  if (url.pathname === "/v1/research") return handleResearch(request, env, user).then((r) => addHeaders(r, headers));\n  if (url.pathname === "/v1/written-content") return handleWrittenContent(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/research") return handleResearch(request, env, user).then((r) => addHeaders(r, headers));
+  if (url.pathname === "/v1/written-content") return handleWrittenContent(request, env, user).then((r) => addHeaders(r, headers));
   throw new HttpError(404, "route_not_found");
 }
 function addHeaders(response, headers) {
