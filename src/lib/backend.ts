@@ -81,6 +81,8 @@ async function apiPost<T>(path: string, body: unknown, idempotencyKey?: string):
   return payload;
 }
 export type WrittenContentRequest = { workspaceId:string; contentType:"Article"|"Blog Post"|"Academic Writing"|"Report"|"Journalism / News"|"Custom Content"; instruction:string; modelId:string; groqAccountId?:"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3" };
+export type SavedWrittenContentSummary = {id:string;content_id:string;title:string;content_type:string;workspace_name_snapshot:string;saved_at:string;provider:string|null;model:string|null};
+export type SavedWrittenContent = SavedWrittenContentSummary & {content:string;content_format:"markdown"|"plain_text";source_snapshots:Array<{citation:number;documentId:string;documentTitle:string;originalFilename:string|null;chunkId:string|null;pageStart:number|null;pageEnd:number|null;headingPath:string|null}>;prompt_version:string|null};
 export type WrittenContentResult = { status:"completed"; draft:string; partial?:boolean; sources:ResearchSource[]; provider:string; model:string; costClass:string; workspaceId:string; contentType:WrittenContentRequest["contentType"]; promptVersion:string; retrieval:{strategy:string;queryCount:number;candidateCount:number;selectedCount:number}; warnings:string[] };
 export const backend = {
   createConversation: (workspaceId: string | null, title?: string) => apiPost<{conversationId:string}>("/v1/conversations", { workspaceId, title }),
@@ -94,6 +96,9 @@ export const backend = {
     apiPost<{status:"completed";results:Array<{kind:string;id:string;action:string;status:string}>}>("/v1/ril/review", { decisions }),
   runResearch: (request: ResearchRequest) => apiPost<ResearchResult>("/v1/research", request),
   runWrittenContent: (request: WrittenContentRequest) => apiPost<WrittenContentResult>("/v1/written-content", request),
+  saveWrittenContent: (request: {workspaceId:string;title:string;content:string;contentType:WrittenContentRequest["contentType"];sources:ResearchSource[];provider:string;model:string;promptVersion:string}) => apiPost<{saved:SavedWrittenContent}>("/v1/written-content/save", request),
+  listSavedWrittenContent: async () => { const {session}=await requireClient(); const r=await fetch(`${api}/v1/written-content/saved`,{headers:{authorization:`Bearer ${session.access_token}`}}); const p=await r.json(); if(!r.ok) throw new Error(p.error??"Saved content retrieval failed"); return p as {items:SavedWrittenContentSummary[]}; },
+  getSavedWrittenContent: async (id:string) => { const {session}=await requireClient(); const r=await fetch(`${api}/v1/written-content/saved/${id}`,{headers:{authorization:`Bearer ${session.access_token}`}}); const p=await r.json(); if(!r.ok) throw new Error(p.error??"Saved content retrieval failed"); return p as {saved:SavedWrittenContent}; },
   health: async () => { const r = await fetch(`${api}/health`); if (!r.ok) throw new Error("API unavailable"); return r.json(); }
 };
 export async function listDocuments() { const {client}=await requireClient(); const {data,error}=await client.from("documents").select("id,title,original_filename,file_size,status,status_detail,created_at,mime_type").is("deleted_at",null).order("created_at",{ascending:false}); if(error) throw error; return (data??[]) as DocumentRecord[]; }
