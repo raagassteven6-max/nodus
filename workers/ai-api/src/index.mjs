@@ -64,6 +64,7 @@ async function rest(env, path, { method = "GET", body, prefer, token, raw = fals
     if ([408, 425, 429].includes(response.status) || response.status >= 500) {
       throw new RetryableError(`supabase_http_${response.status}`);
     }
+    if (response.status === 404 && path.startsWith("/rest/v1/saved_written_content")) throw new HttpError(503, "saved_content_schema_missing");
     throw new HttpError(response.status, `supabase_http_${response.status}`);
   }
   return readResponse(response);
@@ -867,7 +868,9 @@ async function handleWrittenContent(request, env, user) {
   let generated;
   try { generated=await chat(env,{system,generationConfig:{maxOutputTokens:contentType==="Academic Writing"||contentType==="Report"?6144:4096,temperature:0.65},messages:[{role:"user",content:instruction.trim()}]},{timeoutMs:30000,dataClass:"private",task:"research",modelId,allowPaidFallback:false,...(groqAccountId?{groqAccountId}:{})}); }
   catch(error){if(error?.code==="selected_model_rate_limited")throw new HttpError(429,"written_provider_rate_limited");if(error?.code==="selected_model_unknown")throw new HttpError(400,"written_model_unknown");if(error?.code==="selected_model_not_supported_for_task")throw new HttpError(400,"written_model_not_supported");if(error?.code==="selected_account_unavailable")throw new HttpError(503,"written_account_unavailable");throw new HttpError(502,"written_generation_failed");}
+  if (typeof generated.text !== "string" || !generated.text.trim()) throw new HttpError(502, "written_generation_empty");
   const checked=validateResearchCitations(generated.text,sources.length);
+  if (!checked.text.trim()) throw new HttpError(502, "written_generation_empty");
   const warnings=[];if(!sources.length)warnings.push("no_workspace_evidence");if(checked.invalid)warnings.push("invalid_citations_removed");if(generated.partial)warnings.push("provider_output_limit_reached");const mayBeIncomplete=writtenDraftMayBeIncomplete(checked.text);if(mayBeIncomplete&&!warnings.includes("provider_output_limit_reached"))warnings.push("draft_may_be_incomplete");
   return json({status:"completed",draft:checked.text,partial:generated.partial===true,sources:sources.map(s=>({citation:s.citation,documentId:s.document_id,documentTitle:s.document_title,chunkId:s.chunk_id,pageStart:s.page_start??null,pageEnd:s.page_end??null,headingPath:s.heading_path??null,sourceType:"retrieved_chunk"})),provider:generated.provider,model:generated.model,costClass:generated.costClass??"unknown",workspaceId,contentType,promptVersion:WRITTEN_PROMPT_VERSION,retrieval:{strategy:"bounded-query-planning+rrf+dedup",queryCount:queries.length,candidateCount:ranks.size,selectedCount:sources.length},warnings});
 }
