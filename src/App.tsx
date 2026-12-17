@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Link, NavLink, Navigate, Route, Routes, useNavigate, useParams } from "react-router-dom";
+import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { Activity, Archive, ArrowLeft, ArrowUpRight, BookOpen, Brain, Check, ChevronDown, CircleHelp, FileText, FlaskConical, FolderKanban, Layers3, LoaderCircle, MessageSquare, Plus, Search, Send, Settings as SettingsIcon, ShieldCheck, Sparkles, Upload } from "lucide-react";
 import { addWorkspaceDocument, backend, configured, createWorkspace, deleteWorkspace, getConversation, getDocumentById, getMessages, listConversations, listDocuments, listForgetReviews, listRilCandidates, listWorkspaceConversations, listWorkspaceDocumentIds, listWorkspaces, removeWorkspaceDocument, resolveForgetReview, supabase, updateWorkspace, uploadDocument, type DocumentRecord, type ForgetReview, type ForgetStatus, type Message, type RilCandidate, type RilReviewAction, type RilScope, type UploadStage } from "./lib/backend";
 import { MessageMarkdown } from "./components/MessageMarkdown";
