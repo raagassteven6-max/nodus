@@ -1279,6 +1279,8 @@ test("Saved Written Content snapshots Workspace and sources, preserves Markdown,
     if(u.pathname==="/auth/v1/user") return Response.json({id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"});
     if(u.pathname==="/rest/v1/workspaces") return Response.json([{id:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",name:"Research Space"}]);
     if(u.pathname==="/rest/v1/documents") return Response.json([{id:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",title:"Source One",original_filename:"source.md"}]);
+    if(u.pathname==="/rest/v1/chunks") return Response.json([{id:"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",document_id:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",page_start:2,page_end:2,heading_path:"Intro"}]);
+    if(u.pathname==="/rest/v1/workspace_documents") return Response.json([{document_id:"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}]);
     if(u.pathname==="/rest/v1/saved_written_content"&&init.method==="POST") return Response.json([{id:"dddddddd-dddd-4ddd-8ddd-dddddddddddd",content_id:"WC-TEST"}]);
     throw new Error("unexpected_fetch_"+u.pathname);
   };
@@ -1291,6 +1293,9 @@ test("Saved Written Content snapshots Workspace and sources, preserves Markdown,
     assert.equal(insert.owner_id,"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     assert.equal(insert.workspace_name_snapshot,"Research Space");
     assert.equal(insert.source_snapshots[0].documentTitle,"Source One");
+    assert.equal(insert.source_snapshots[0].pageStart,2);
+    assert.equal(insert.source_snapshots[0].headingPath,"Intro");
+    assert.equal(insert.source_snapshots[0].sourceType,"retrieved_chunk");
     assert.equal(insert.content_format,"markdown");
   } finally {globalThis.fetch=original;}
 });
@@ -1310,4 +1315,16 @@ test("Saved Written Content retrieval is authenticated and owner-filtered", asyn
   globalThis.fetch=async url=>{const u=new URL(String(url));queries.push(u);if(u.pathname==="/auth/v1/user")return Response.json({id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"});if(u.pathname==="/rest/v1/saved_written_content")return Response.json([{id:"dddddddd-dddd-4ddd-8ddd-dddddddddddd",title:"Saved",content:"# preserved\\n\\nbody",content_format:"markdown",owner_id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}]);throw new Error("unexpected_fetch");};
   try {const response=await worker.fetch(new Request("https://api.example.test/v1/written-content/saved/dddddddd-dddd-4ddd-8ddd-dddddddddddd",{headers:{authorization:"Bearer user-jwt"}}),env);assert.equal(response.status,200);const payload=await response.json();assert.equal(payload.saved.content,"# preserved\\n\\nbody");assert.equal(queries.at(-1).searchParams.get("owner_id"),"eq.aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");}
   finally {globalThis.fetch=original;}
+});
+
+test("Saved Written Content rejects a chunk that does not belong to its claimed document and Workspace", async () => {
+  const original=globalThis.fetch; let inserted=false;
+  globalThis.fetch=async(url,init={})=>{const u=new URL(String(url));if(u.pathname==="/auth/v1/user")return Response.json({id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"});if(u.pathname==="/rest/v1/workspaces")return Response.json([{id:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",name:"Research Space"}]);if(u.pathname==="/rest/v1/documents")return Response.json([{id:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",title:"Source One",original_filename:"source.md"}]);if(u.pathname==="/rest/v1/chunks")return Response.json([{id:"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",document_id:"ffffffff-ffff-4fff-8fff-ffffffffffff",page_start:1,page_end:1,heading_path:null}]);if(u.pathname==="/rest/v1/workspace_documents")return Response.json([{document_id:"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}]);if(u.pathname==="/rest/v1/saved_written_content"&&init.method==="POST"){inserted=true;return Response.json([]);}throw new Error("unexpected_fetch_"+u.pathname);};
+  try{const response=await worker.fetch(new Request("https://api.example.test/v1/written-content/save",{method:"POST",headers:{authorization:"Bearer user-jwt","content-type":"application/json"},body:JSON.stringify({workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",title:"Draft",content:"Body",contentType:"Article",sources:[{citation:1,documentId:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",chunkId:"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"}]})}),env);assert.equal(response.status,400);assert.deepEqual(await response.json(),{error:"saved_source_reference_mismatch"});assert.equal(inserted,false);}finally{globalThis.fetch=original;}
+});
+
+test("Saved Written Content accepts a 100 KB draft within its dedicated bounded payload budget", async () => {
+  const original=globalThis.fetch;const calls=[];
+  globalThis.fetch=async(url,init={})=>{const u=new URL(String(url));calls.push({u,init});if(u.pathname==="/auth/v1/user")return Response.json({id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"});if(u.pathname==="/rest/v1/workspaces")return Response.json([{id:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",name:"Research Space"}]);if(u.pathname==="/rest/v1/saved_written_content"&&init.method==="POST")return Response.json([{id:"dddddddd-dddd-4ddd-8ddd-dddddddddddd",content_id:"WC-TEST"}]);throw new Error("unexpected_fetch_"+u.pathname);};
+  try{const content="x".repeat(100000);const response=await worker.fetch(new Request("https://api.example.test/v1/written-content/save",{method:"POST",headers:{authorization:"Bearer user-jwt","content-type":"application/json"},body:JSON.stringify({workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",title:"Long Draft",content,contentType:"Article"})}),env);assert.equal(response.status,200);assert.equal(JSON.parse(calls.find(x=>x.u.pathname==="/rest/v1/saved_written_content").init.body).content.length,100000);}finally{globalThis.fetch=original;}
 });
