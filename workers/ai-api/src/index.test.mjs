@@ -1270,3 +1270,36 @@ test("Written Content requires explicit Workspace, valid format, instruction and
   try { for(const body of [{contentType:"Article",instruction:"Write",modelId:"gemini-3.8-flash"},{workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",contentType:"Unknown",instruction:"Write",modelId:"gemini-3.8-flash"},{workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",contentType:"Article",instruction:"",modelId:"gemini-3.8-flash"},{workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",contentType:"Article",instruction:"Write",modelId:"auto"}]){const response=await worker.fetch(new Request("https://api.example.test/v1/written-content",{method:"POST",headers:{authorization:"Bearer user-jwt","content-type":"application/json"},body:JSON.stringify(body)}),env);assert.equal(response.status,400);} }
   finally {globalThis.fetch=original;}
 });
+
+
+test("Saved Written Content snapshots Workspace and sources, preserves Markdown, and inserts for authenticated owner", async () => {
+  const original=globalThis.fetch; const calls=[];
+  globalThis.fetch=async(url,init={})=>{
+    const u=new URL(String(url)); calls.push({url:u,init});
+    if(u.pathname==="/auth/v1/user") return Response.json({id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"});
+    if(u.pathname==="/rest/v1/workspaces") return Response.json([{id:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",name:"Research Space"}]);
+    if(u.pathname==="/rest/v1/documents") return Response.json([{id:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",title:"Source One",original_filename:"source.md"}]);
+    if(u.pathname==="/rest/v1/saved_written_content"&&init.method==="POST") return Response.json([{id:"dddddddd-dddd-4ddd-8ddd-dddddddddddd",content_id:"WC-TEST"}]);
+    throw new Error("unexpected_fetch_"+u.pathname);
+  };
+  const content="# Heading\\n\\nParagraph one.\\n\\n- Item A\\n- Item B";
+  try {
+    const response=await worker.fetch(new Request("https://api.example.test/v1/written-content/save",{method:"POST",headers:{authorization:"Bearer user-jwt","content-type":"application/json"},body:JSON.stringify({workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",title:"Draft",content,contentType:"Article",sources:[{citation:1,documentId:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",documentTitle:"Old source label",chunkId:"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",pageStart:2}],provider:"google",model:"gemini-3.8-flash",promptVersion:"written-content-v1"})}),env);
+    assert.equal(response.status,200);
+    const insert=calls.find(x=>x.url.pathname==="/rest/v1/saved_written_content").init.body;
+    assert.equal(insert.content,content);
+    assert.equal(insert.owner_id,"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    assert.equal(insert.workspace_name_snapshot,"Research Space");
+    assert.equal(insert.source_snapshots[0].documentTitle,"Source One");
+    assert.equal(insert.content_format,"markdown");
+  } finally {globalThis.fetch=original;}
+});
+
+test("Saved Written Content rejects invalid Workspace before insert", async () => {
+  const original=globalThis.fetch;
+  globalThis.fetch=async url=>new URL(String(url)).pathname==="/auth/v1/user"?Response.json({id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}):Response.json([]);
+  try {
+    const response=await worker.fetch(new Request("https://api.example.test/v1/written-content/save",{method:"POST",headers:{authorization:"Bearer user-jwt","content-type":"application/json"},body:JSON.stringify({workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",title:"Draft",content:"Body",contentType:"Article"})}),env);
+    assert.equal(response.status,404);
+  } finally {globalThis.fetch=original;}
+});
