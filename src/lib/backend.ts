@@ -92,7 +92,8 @@ export const backend = {
   extractRilCandidates: (request: RilExtractionRequest, key: string) => apiPost<RilExtractionResult>("/v1/ril/extract", request, key),
   reviewRilCandidates: (decisions: Array<{kind:RilCandidate["kind"];id:string;action:RilReviewAction}>) =>
     apiPost<{status:"completed";results:Array<{kind:string;id:string;action:string;status:string}>}>("/v1/ril/review", { decisions }),
-  runResearch: (request: ResearchRequest) => apiPost<ResearchResult>("/v1/research", request),\n  runWrittenContent: (request: WrittenContentRequest) => apiPost<WrittenContentResult>("/v1/written-content", request),
+  runResearch: (request: ResearchRequest) => apiPost<ResearchResult>("/v1/research", request),
+  runWrittenContent: (request: WrittenContentRequest) => apiPost<WrittenContentResult>("/v1/written-content", request),
   health: async () => { const r = await fetch(`${api}/health`); if (!r.ok) throw new Error("API unavailable"); return r.json(); }
 };
 export async function listDocuments() { const {client}=await requireClient(); const {data,error}=await client.from("documents").select("id,title,original_filename,file_size,status,status_detail,created_at,mime_type").is("deleted_at",null).order("created_at",{ascending:false}); if(error) throw error; return (data??[]) as DocumentRecord[]; }
