@@ -3,7 +3,8 @@ import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
 import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
 
-const MAX_BODY = 64 * 1024;\nconst MAX_SAVED_CONTENT_REQUEST_BYTES = 1024 * 1024;
+const MAX_BODY = 64 * 1024;
+const MAX_SAVED_CONTENT_REQUEST_BYTES = 1024 * 1024;
 const MAX_CHUNKS = 1200;
 const CHUNK_CHARS = 2200;
 const EMBED_BATCH = 32;
