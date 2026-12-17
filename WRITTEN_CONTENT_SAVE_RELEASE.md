@@ -1,6 +1,8 @@
 # Written Content Save — Release and Recovery Notes
 
-Status: PR #67 review artifact. This document does not authorize a migration, merge, or deployment.
+**Current status (2026-12-18):** PR [#67](https://github.com/raagassteven6-max/nodus/pull/67) was merged into `main` at `25405b07075d563f139dd551f52dfd2eec4c69fd`. The frontend build/deploy and AI API Worker staging deployment workflows for that merge completed successfully. This confirms repository CI and the workflow's configured deployments; it does **not** prove migration 014 has been applied to any database or certify production schema/backup readiness. No production migration is authorized by this document.
+
+See [Written Content Save Technical Architecture](docs/WRITTEN_CONTENT_SAVE_TECHNICAL.md) for the current feature implementation and API/schema details.
 
 ## Schema dependency and runner contract
 
@@ -26,22 +28,34 @@ Deleting a Workspace or forgetting/removing source documents does not delete sav
 
 ## Rollback / recovery
 
-Before migration: no database rollback is needed; revert or disable the application change.
+Before migration: no database rollback is needed; disable or revert the application change if necessary.
 
 After migration but before user saves: if needed, disable the UI/API and retain the empty table; a separately reviewed rollback migration may drop it only after catalog verification and explicit operator approval.
 
 After users have saved content: rollback the application/UI/API only. **Do not drop the table or delete saved rows as a rollback step.** Keep migration 014 applied, preserve data, and deploy a forward-compatible repair. Restore/PITR is for database-level incidents, not routine application rollback.
 
-## Release sequence
+## Deployment and migration sequence
 
-1. Review PR #67 and the complete ordered migration history against the target schema.
-2. Validate 014 in a disposable isolated database/schema clone, including RLS/grants and two-owner isolation.
-3. Confirm production backup/PITR and restore procedure before any production migration.
-4. Apply migration 014 manually as a single transaction, record successful application, and verify catalog-only table/index/policy/grant metadata.
-5. Deploy the Worker/frontend only after the migration is confirmed, using the existing controlled release workflow; no migration is run by deploy automation.
-6. Smoke-test save/list/detail with non-production test accounts and verify owner isolation, source association rejection, and Markdown round-trip.
-7. Keep PR unmerged and deployment untriggered until user approval.
+1. PR #67 is merged; review the merged code and [technical architecture doc](docs/WRITTEN_CONTENT_SAVE_TECHNICAL.md) as the implementation reference.
+2. The merge-triggered GitHub Actions Frontend CI, frontend build/deploy, AI API validation, and AI API validation tests completed successfully at commit `25405b07075d563f139dd551f52dfd2eec4c69fd`. The frontend deployment workflow reports successful Cloudflare deployment and response verification. The AI API workflow reports successful deployment to the configured `Nodus-Staging` environment. These workflow results do not establish production DB migration state.
+3. Before applying 014 to a populated target, compare the complete migration ledger and actual target catalog with migration assumptions using read-only inspection.
+4. Validate 014 in a disposable isolated database/schema clone, including RLS/grants and two-owner isolation.
+5. Confirm production backup/PITR retention and a recovery/restore procedure before any production migration.
+6. Apply migration 014 manually as a single transaction only after explicit operator approval. Record version 014 only after commit succeeds.
+7. Verify table/index/policy/grant metadata with catalog-only queries; avoid scanning production user rows.
+8. Deploy the Worker/frontend to the intended environment only after schema readiness is confirmed. Do not run migration from frontend or Worker deploy automation.
+9. Smoke-test save/list/detail with non-production test accounts and verify owner isolation, source association rejection, and Markdown round-trip.
+10. Keep production migration/deployment under explicit user/operator review. PR merge and a successful staging deployment do not constitute approval to alter the populated production database.
+
+## Verified merge workflow runs
+
+- Frontend CI: [run 50116177522](https://github.com/raagassteven6-max/nodus/actions/runs/50116177522) — success.
+- AI API validation tests: [run 50116178176](https://github.com/raagassteven6-max/nodus/actions/runs/50116178176) — success.
+- Nodus AI API validation and Nodus-Staging Worker deploy: [run 50116177577](https://github.com/raagassteven6-max/nodus/actions/runs/50116177577) — success.
+- Nodus frontend build and Cloudflare deploy: [run 50116177553](https://github.com/raagassteven6-max/nodus/actions/runs/50116177553) — success, including deploy and response verification steps.
 
 ## Automated validation coverage
 
-Worker tests cover owner-authenticated insert, authoritative Workspace/document/chunk/membership snapshots, rejection of a chunk/document mismatch before insert, authenticated owner-filtered retrieval, invalid Workspace rejection, and a 100 KB draft through the dedicated request limit. CI still needs to run against the final branch head.
+Worker tests cover owner-authenticated insert, authoritative Workspace/document/chunk/membership snapshots, rejection of a chunk/document mismatch before insert, authenticated owner-filtered retrieval, invalid Workspace rejection, and a 100 KB draft through the dedicated request limit. Migration safety contract tests inspect migration prerequisites and release safeguards.
+
+CI validates repository code and test contracts. It does not apply migration 014 or certify the production database schema, backup status, or restore readiness.
