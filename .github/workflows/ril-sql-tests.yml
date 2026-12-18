@@ -16,6 +16,7 @@ on:
       - "011_keyword_search_or_fallback.sql"
       - "012_ril_foundation.sql"
       - "013_ril_extraction_lease_renewal.sql"
+      - "015_nodusiam_classified_extraction.sql"
       - "proposed_ril_foundation.sql"
       - "tests/ril_foundation_local_only.sql"
       - ".github/workflows/ril-sql-tests.yml"
