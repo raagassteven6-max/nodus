@@ -12,7 +12,7 @@ alter table public.ril_relationships add column if not exists classification tex
 alter table public.ril_relationships add column if not exists ai_reasoning text;
 alter table public.ril_relationships add column if not exists limitations text;
 alter table public.ril_relationships add column if not exists suggested_action text;
-create function public.persist_ril_extraction(
+create or replace function public.persist_ril_extraction(
  p_job uuid,p_token uuid,p_owner uuid,p_scope text,p_workspace uuid,
  p_entities jsonb,p_claims jsonb,p_relationships jsonb,p_evidence jsonb,p_result jsonb
 ) returns jsonb language plpgsql security definer set search_path = '' as $persist$
