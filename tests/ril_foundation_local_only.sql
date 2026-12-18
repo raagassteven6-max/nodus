@@ -52,6 +52,7 @@ grant all on all tables in schema storage to service_role;
 \ir ../011_keyword_search_or_fallback.sql
 \ir ../012_ril_foundation.sql
 \ir ../013_ril_extraction_lease_renewal.sql
+\ir ../015_nodusiam_classified_extraction.sql
 
 -- Stable fixtures: two owners, two Workspaces, and two ready Vault documents.
 insert into auth.users(id,email) values
@@ -367,13 +368,13 @@ begin
     jsonb_build_array(jsonb_build_object(
       'id','e5100000-0000-4000-8000-000000000015',
       'canonical_name','Extracted Entity','entity_type','person',
-      'description',null,'aliases',jsonb_build_array('Test Alias'),'confidence_class','direct'
+      'description',null,'aliases',jsonb_build_array('Test Alias'),'confidence_class','direct','classification','SOURCE_ESTABLISHED','ai_reasoning',null,'limitations',null,'suggested_action','Review source evidence'
     )),
     jsonb_build_array(jsonb_build_object(
       'id','f5100000-0000-4000-8000-000000000015',
       'subject_entity_id','e5100000-0000-4000-8000-000000000015',
       'claim_text','The first hunter founded the guild.','claim_type','historical_fact',
-      'temporal_expression',null,'confidence_class','direct'
+      'temporal_expression',null,'confidence_class','direct','classification','AI_INFERRED','ai_reasoning','The cited passage suggests this, but does not state it directly.','limitations','Causality is not established.','suggested_action','Review and seek corroboration'
     )),
     '[]'::jsonb,
     jsonb_build_array(
@@ -397,6 +398,11 @@ begin
   end if;
   if (select status from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') <> 'proposed' then
     raise exception 'extracted claim did not remain proposed';
+  end if;
+  if (select classification from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') <> 'AI_INFERRED'
+     or (select ai_reasoning from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') is null
+     or (select suggested_action from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') is null then
+    raise exception 'classified AI inference metadata was not persisted on the proposed claim';
   end if;
   if (select count(*) from public.ril_evidence where id in (
     'ab800000-0000-4000-8000-000000000008','ab900000-0000-4000-8000-000000000009'
@@ -727,3 +733,15 @@ $migration_contract$;
 do $$ declare v jsonb;j uuid;t uuid;begin v:=public.begin_ril_extraction('10000000-0000-4000-8000-000000000001','a1000000-0000-4000-8000-000000000001','lease-renewal-test-001',repeat('a',64));j:=(v->>'jobId')::uuid;t:=(v->>'claimToken')::uuid;if public.renew_ril_extraction_lease(j,t,interval '5 minutes') is distinct from true then raise exception 'valid renewal failed';end if;if public.renew_ril_extraction_lease(j,gen_random_uuid(),interval '5 minutes') is distinct from false then raise exception 'stale token renewed';end if;update public.processing_jobs set locked_until=clock_timestamp()-interval '1 second' where id=j;if public.renew_ril_extraction_lease(j,t,interval '5 minutes') is distinct from false then raise exception 'expired lease resurrected';end if;if has_function_privilege('authenticated','public.renew_ril_extraction_lease(uuid,uuid,interval)','EXECUTE') then raise exception 'authenticated can renew lease';end if;end $$;
 
 \echo 'RIL foundation and lease renewal integration tests passed.'
+
+-- Upgrade migration 015 adds classification/reasoning fields and updates the
+-- atomic persistence RPC while keeping candidate status proposed by default.
+do $$
+begin
+  if not exists (select 1 from information_schema.columns where table_schema='public' and table_name='ril_claims' and column_name='classification')
+     or not exists (select 1 from information_schema.columns where table_schema='public' and table_name='ril_relationships' and column_name='ai_reasoning')
+     or to_regprocedure('public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb)') is null then
+    raise exception 'Nodusiam classified extraction migration 015 was not applied';
+  end if;
+end
+$$;

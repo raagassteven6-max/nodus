@@ -318,6 +318,14 @@ function BrainPage(){
   const [notice,setNotice]=useState("");
   const [extractError,setExtractError]=useState("");
   const [pendingExtractionKey,setPendingExtractionKey]=useState<string|null>(null);
+  const [extractModelId,setExtractModelId]=useState(()=>localStorage.getItem("nodus.chatModel")??"auto");
+  const [extractGroqAccountId,setExtractGroqAccountId]=useState<"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3">(()=>{const saved=localStorage.getItem("nodus.chatGroqAccount");return saved==="GQ-KEY2"||saved==="GQ-KEY3"?saved:"GQ-KEY1"});
+  const [extractModelCatalog,setExtractModelCatalog]=useState<Array<{id:string;provider:string;tasks:string[];name?:string;costClass?:string;price?:string;available?:boolean;unavailableReason?:string}>>([]);
+  const extractModelPickerRef=useRef<HTMLDetailsElement|null>(null);
+  useEffect(()=>{backend.models().then(result=>setExtractModelCatalog(result.models)).catch(()=>setExtractModelCatalog([]))},[]);
+  function chooseExtractModel(value:string){setExtractModelId(value);localStorage.setItem("nodus.chatModel",value);if(extractModelPickerRef.current)extractModelPickerRef.current.open=false}
+  function chooseExtractGroqAccount(value:"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3"){setExtractGroqAccountId(value);localStorage.setItem("nodus.chatGroqAccount",value)}
+  const selectedExtractModel=extractModelCatalog.find(m=>m.id===extractModelId);
   const candidates=useData(
     ()=>scope==="workspace"&&!workspaceId?Promise.resolve([] as RilCandidate[]):listRilCandidates(scope,scope==="workspace"?workspaceId:null),
     [scope,workspaceId]
@@ -345,7 +353,7 @@ function BrainPage(){
       const key=pendingExtractionKey??crypto.randomUUID();
       setPendingExtractionKey(key);
       const result=await backend.extractRilCandidates({
-        scope,workspaceId:scope==="workspace"?workspaceId:null,mode:"selected",documentIds:selectedDocIds
+        scope,workspaceId:scope==="workspace"?workspaceId:null,mode:"selected",documentIds:selectedDocIds,modelId:extractModelId,...(selectedExtractModel?.provider==="groq"?{groqAccountId:extractGroqAccountId}:{})
       },key);
       setNotice(`Extraction complete: ${result.candidateCounts.entities} entities, ${result.candidateCounts.claims} claims, ${result.candidateCounts.relationships} relationships. All candidates remain proposed until reviewed.`);
       const matchCount=result.possibleMatches?.length??0;if(matchCount)setNotice(current=>current+` ${matchCount} possible existing-entity match(es) need your attention.`);
@@ -384,6 +392,7 @@ function BrainPage(){
             <span className="row-main"><b>{doc.title}</b><small>{doc.original_filename} · {doc.status.replaceAll("_"," ")}</small></span>
           </label>)}</div>
         </State>
+        <div className="workspace-actions ril-model-row"><label className="workspace-field"><span>AI model · Provider</span><CustomPicker label="Nodusiam extraction model" value={extractModelId} onChange={chooseExtractModel} options={[{value:"auto",label:"Auto · Free First, AWS Fallback"},...extractModelCatalog.filter(m=>m.tasks.includes("extraction")).map(m=>({value:m.id,label:formatModelDisplayName(m.id,m.name)+(m.provider==="groq"?" · Groq":" · "+m.provider),description:m.costClass==="credit_backed"?"Credit-backed":"Free tier",disabled:m.available===false}))]}/></label>{selectedExtractModel?.provider==="groq"&&<label className="workspace-field"><span>Groq API account</span><CustomPicker label="Groq API account" value={extractGroqAccountId} onChange={value=>chooseExtractGroqAccount(value as "GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3")} options={[{value:"GQ-KEY1",label:"GQ-KEY1 · Original Key"},{value:"GQ-KEY2",label:"GQ-KEY2 · Second Account"},{value:"GQ-KEY3",label:"GQ-KEY3 · Third Account"}]}/></label>}</div>
         <div className="workspace-actions"><button className="primary-btn" disabled={extracting||selectedDocIds.length===0||selectedDocIds.length>5||(scope==="workspace"&&!workspaceId)} onClick={()=>void extract()}>{extracting?"Extracting…":`Extract from ${selectedDocIds.length} selected`}</button></div>
       </>}
       {notice&&<div className="inline-alert" role="status">{notice}</div>}
@@ -398,6 +407,10 @@ function BrainPage(){
         const subtitle=candidate.kind==="entity"?candidate.entity_type:candidate.kind==="claim"?candidate.claim_type:candidate.relationship_type;
         return <article className="detail-panel ril-candidate" key={candidate.kind+candidate.id}>
           <div className="section-head"><div><div className="eyebrow">{candidate.kind} · {candidate.scope_type==="workspace"?"Workspace scoped":"Vault scoped"}</div><h3>{title}</h3><p>{subtitle} · Evidence confidence: {candidate.confidence_class??"unresolved"} · {candidate.status.replaceAll("_"," ")} · {new Date(candidate.created_at).toLocaleString()}</p></div><span className="selected-pill">{candidate.status}</span></div>
+          <div className="ril-ai-assessment"><b>{candidate.classification??"SOURCE_ESTABLISHED"}</b><small>Classification · {candidate.status.replaceAll("_"," ")} · approval required before promotion</small></div>
+          {candidate.ai_reasoning&&<div className="ril-ai-reasoning"><b>AI reasoning</b><p>{candidate.ai_reasoning}</p></div>}
+          {candidate.limitations&&<div className="ril-ai-limitations"><b>Limitations / uncertainty</b><p>{candidate.limitations}</p></div>}
+          {candidate.suggested_action&&<div className="ril-ai-action"><b>Suggested review action</b><p>{candidate.suggested_action}</p></div>}
           {candidate.description&&<p>{candidate.description}</p>}
           {(candidate.aliases?.length??0)>0&&<p className="muted-note">Aliases: {candidate.aliases?.join(", ")}</p>}
           {candidate.temporal_expression&&<p className="muted-note">Time context: {candidate.temporal_expression}</p>}

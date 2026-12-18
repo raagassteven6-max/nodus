@@ -201,6 +201,7 @@ export type RilCandidateEvidence = {
 };
 export type RilCandidate = {
   id: string; kind: "entity" | "claim" | "relationship"; status: string;
+  classification?: string; ai_reasoning?: string | null; limitations?: string | null; suggested_action?: string | null;
   scope_type: RilScope; workspace_id: string | null; created_at: string; confidence_class?: string;
   canonical_name?: string; entity_type?: string; description?: string | null; aliases?: string[];
   claim_text?: string; claim_type?: string; subject_entity_id?: string | null; temporal_expression?: string | null;
@@ -211,7 +212,7 @@ export type RilCandidate = {
 };
 export type RilExtractionRequest = {
   scope: RilScope; workspaceId?: string | null; mode?: "selected" | "workspace_all";
-  documentIds?: string[];
+  documentIds?: string[]; modelId?: string; groqAccountId?: "GQ-KEY1" | "GQ-KEY2" | "GQ-KEY3";
 };
 export type RilExtractionResult = {
   status: "completed"; candidateIds: {entities:string[];claims:string[];relationships:string[]};
@@ -230,9 +231,9 @@ export async function listRilCandidates(scope: RilScope, workspaceId: string | n
   const scoped = <T extends {eq:(column:string,value:unknown)=>T;is:(column:string,value:null)=>T}>(query:T) =>
     workspaceId ? query.eq("workspace_id",workspaceId) : query.is("workspace_id",null);
   const [entityResult,claimResult,relationshipResult] = await Promise.all([
-    scoped(client.from("ril_entities").select("id,scope_type,workspace_id,canonical_name,entity_type,description,aliases,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
-    scoped(client.from("ril_claims").select("id,scope_type,workspace_id,subject_entity_id,claim_text,claim_type,temporal_expression,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
-    scoped(client.from("ril_relationships").select("id,scope_type,workspace_id,source_entity_id,target_entity_id,relationship_type,description,temporal_expression,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
+    scoped(client.from("ril_entities").select("id,scope_type,workspace_id,canonical_name,entity_type,description,aliases,confidence_class,classification,ai_reasoning,limitations,suggested_action,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
+    scoped(client.from("ril_claims").select("id,scope_type,workspace_id,subject_entity_id,claim_text,claim_type,temporal_expression,confidence_class,classification,ai_reasoning,limitations,suggested_action,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
+    scoped(client.from("ril_relationships").select("id,scope_type,workspace_id,source_entity_id,target_entity_id,relationship_type,description,temporal_expression,confidence_class,classification,ai_reasoning,limitations,suggested_action,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
   ]);
   if(entityResult.error) throwRilError(entityResult.error);
   if(claimResult.error) throwRilError(claimResult.error);
