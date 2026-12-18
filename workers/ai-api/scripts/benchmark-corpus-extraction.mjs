@@ -34,7 +34,7 @@ for (const [ext, folder] of groups) {
           query: phrase,
           expectedDocument: folder + "/" + entry.name,
           expectedEvidence: excerpt.slice(0, 180),
-          expectedPage: null,
+          expectedPage: (() => { const rawIndex = result.text.indexOf(phrase); const before = rawIndex >= 0 ? result.text.slice(0, rawIndex) : ""; const marker = [...before.matchAll(/\\[\\[PAGE:(\\d+)\\]\\]/g)].at(-1); return marker ? Number(marker[1]) : null; })(),
           location: ["start", "middle", "end"][index],
         });
       }
