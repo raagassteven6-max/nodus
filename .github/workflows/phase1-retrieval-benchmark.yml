@@ -43,7 +43,7 @@ jobs:
           mkdir -p benchmark-report
           docx_count=$(find docs-for-tests/docx-files -maxdepth 1 -type f -iname '*.docx' | wc -l)
           pdf_count=$(find docs-for-tests/pdf-files -maxdepth 1 -type f -iname '*.pdf' | wc -l)
-          printf 'DOCX corpus: %s\\nPDF corpus: %s\\n' "$docx_count" "$pdf_count" | tee benchmark-report/inventory.txt
+          printf 'DOCX corpus: %s\nPDF corpus: %s\n' "$docx_count" "$pdf_count" | tee benchmark-report/inventory.txt
           test "$docx_count" -eq 14
           test "$pdf_count" -eq 20
       - name: Extract DOCX and PDF corpus with production parsers
