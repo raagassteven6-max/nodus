@@ -368,13 +368,13 @@ begin
     jsonb_build_array(jsonb_build_object(
       'id','e5100000-0000-4000-8000-000000000015',
       'canonical_name','Extracted Entity','entity_type','person',
-      'description',null,'aliases',jsonb_build_array('Test Alias'),'confidence_class','direct'
+      'description',null,'aliases',jsonb_build_array('Test Alias'),'confidence_class','direct','classification','SOURCE_ESTABLISHED','ai_reasoning',null,'limitations',null,'suggested_action','Review source evidence'
     )),
     jsonb_build_array(jsonb_build_object(
       'id','f5100000-0000-4000-8000-000000000015',
       'subject_entity_id','e5100000-0000-4000-8000-000000000015',
       'claim_text','The first hunter founded the guild.','claim_type','historical_fact',
-      'temporal_expression',null,'confidence_class','direct'
+      'temporal_expression',null,'confidence_class','direct','classification','AI_INFERRED','ai_reasoning','The cited passage suggests this, but does not state it directly.','limitations','Causality is not established.','suggested_action','Review and seek corroboration'
     )),
     '[]'::jsonb,
     jsonb_build_array(
@@ -398,6 +398,11 @@ begin
   end if;
   if (select status from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') <> 'proposed' then
     raise exception 'extracted claim did not remain proposed';
+  end if;
+  if (select classification from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') <> 'AI_INFERRED'
+     or (select ai_reasoning from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') is null
+     or (select suggested_action from public.ril_claims where id='f5100000-0000-4000-8000-000000000015') is null then
+    raise exception 'classified AI inference metadata was not persisted on the proposed claim';
   end if;
   if (select count(*) from public.ril_evidence where id in (
     'ab800000-0000-4000-8000-000000000008','ab900000-0000-4000-8000-000000000009'
