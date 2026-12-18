@@ -211,7 +211,7 @@ export type RilCandidate = {
 };
 export type RilExtractionRequest = {
   scope: RilScope; workspaceId?: string | null; mode?: "selected" | "workspace_all";
-  documentIds?: string[];
+  documentIds?: string[]; modelId?: string; groqAccountId?: "GQ-KEY1" | "GQ-KEY2" | "GQ-KEY3";
 };
 export type RilExtractionResult = {
   status: "completed"; candidateIds: {entities:string[];claims:string[];relationships:string[]};
