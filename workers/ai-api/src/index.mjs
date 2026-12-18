@@ -1429,6 +1429,8 @@ async function handleRilExtract(request, env, user) {
     } catch(error) {
       if(error?.code==="ril_extraction_lease_lost"||error?.code==="ril_global_output_budget_exceeded")throw new HttpError(422,error.code);
       if(error?.code)throw new HttpError(422,error.code);
+      const diagnostic = typeof error?.message === "string" ? error.message.replace(/[^a-zA-Z0-9_.:-]/g,"_").slice(0,100) : "unknown_provider_failure";
+      try { console.error("nodus_ril_provider_failure", { diagnostic, modelId, groqAccountId: groqModels.has(modelId) ? groqAccountId : undefined, batchCount: batches.length, sourceCount: documents.length }); } catch {}
       throw new HttpError(503,"ai_provider_unavailable");
     }
     const extracted=batchExecution.extracted;
