@@ -1,0 +1,59 @@
+name: Nodus Phase 1 Retrieval Benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - phase1-retrieval-benchmark
+    paths:
+      - "workers/ai-api/**"
+      - "docs-for-tests/**"
+      - ".github/workflows/phase1-retrieval-benchmark.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase1-retrieval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: workers/ai-api/package.json
+      - name: Install Worker dependencies
+        working-directory: workers/ai-api
+        run: npm install --no-package-lock
+      - name: Run existing Worker tests
+        working-directory: workers/ai-api
+        run: npm test
+      - name: Verify benchmark corpus inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-report
+          docx_count=$(find docs-for-tests/docx-files -maxdepth 1 -type f -iname '*.docx' | wc -l)
+          pdf_count=$(find docs-for-tests/pdf-files -maxdepth 1 -type f -iname '*.pdf' | wc -l)
+          printf 'DOCX corpus: %s\nPDF corpus: %s\n' "$docx_count" "$pdf_count" | tee benchmark-report/inventory.txt
+          test "$docx_count" -eq 14
+          test "$pdf_count" -eq 20
+      - name: Extract DOCX and PDF corpus with production parsers
+        working-directory: workers/ai-api
+        run: node scripts/benchmark-corpus-extraction.mjs
+      - name: Upload benchmark report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodus-phase1-baseline-report
+          path: benchmark-report/
+          if-no-files-found: warn
+          retention-days: 7

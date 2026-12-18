@@ -1,6 +1,8 @@
 import { chat, embed, embedBatch, availableChatModels } from "../../../model_route/ai-router.mjs";
 import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
+import { reciprocalRankFusion } from "./retrieval-ranking.mjs";
+import { buildEvidenceContext, evidenceBudgetForModel } from "./evidence-context.mjs";
 import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
 
 const MAX_BODY = 64 * 1024;
@@ -656,7 +658,10 @@ async function handleConversation(request, env, user) {
   return json({ conversationId: created.id }, 201);
 }
 async function retrieve(env, user, token, query, scope, workspaceId, limit = 8) {
+  // Run both bounded retrieval paths so exact terms and semantic paraphrases
+  // compete in one ranked list instead of keyword results being a fallback.
   let semantic = [];
+  let keyword = [];
   let queryEmbedding;
   try {
     queryEmbedding = await embed(env, query, { timeoutMs: 15000, taskType: "RETRIEVAL_QUERY" });
@@ -671,17 +676,12 @@ async function retrieve(env, user, token, query, scope, workspaceId, limit = 8) 
       }, token));
     } catch { semantic = []; }
   }
-  let keyword = [];
-  if (semantic.length < Math.min(6, limit) || queryEmbedding.unavailable) {
+  try {
     keyword = rows(await rpc(env, "search_chunks_keyword", {
       query_text: query, scope, p_workspace_id: workspaceId, match_count: limit,
     }, token));
-  }
-  const merged = new Map();
-  for (const item of [...semantic, ...keyword]) {
-    if (item?.chunk_id && !merged.has(item.chunk_id)) merged.set(item.chunk_id, item);
-  }
-  return [...merged.values()].slice(0, limit);
+  } catch { keyword = []; }
+  return reciprocalRankFusion([semantic, keyword], limit);
 }
 
 const RESEARCH_PROMPT_VERSION = "research-v1";
@@ -1016,9 +1016,8 @@ async function handleResearch(request, env, user) {
     seenChunks.add(item.chunk_id);
     sources.push(item);
   }
-  const sourceText = sources.map((source, index) =>
-    `[${index + 1}] ${source.document_title ?? source.document_id}; chunk ${source.chunk_id}; page ${source.page_start ?? "n/a"}; heading ${source.heading_path ?? "n/a"}; source type ${source.source_type}\n${source.content}`
-  ).join("\n\n");
+  const evidenceContext = buildEvidenceContext(sources, { maxChars: evidenceBudgetForModel(modelId, "research"), passageChars: 2200 });
+  const sourceText = evidenceContext.text;
   const outputTokens = length === "long" ? 2048 : length === "standard" ? 1536 : 900;
   const system = [
     "You are Nodus Research, a careful research analyst working only within the authenticated user's selected Nodus scope.",
@@ -1063,6 +1062,8 @@ async function handleResearch(request, env, user) {
   if (checked.invalid) warnings.push("invalid_citations_removed");
   if (sections.missing.length) warnings.push("missing_epistemic_sections");
   if (generated.partial) warnings.push("provider_output_limit_reached");
+  if (evidenceContext.diagnostics.truncatedPassageCount) warnings.push("evidence_context_truncated");
+  if (evidenceContext.diagnostics.omittedCount) warnings.push("evidence_context_sources_omitted");
   return json({
     status: "completed", report: checked.text, partial: generated.partial === true,
     sources: sources.map((source, index) => ({
@@ -1074,7 +1075,8 @@ async function handleResearch(request, env, user) {
     })),
     model: generated.model, provider: generated.provider, costClass: generated.costClass ?? "free_tier",
     scope, workspaceId, promptVersion: RESEARCH_PROMPT_VERSION,
-    retrieval: { strategy: "semantic_with_keyword_fallback", maxEvidence: RESEARCH_MAX_EVIDENCE, retrievedCount: primarySources.length },
+    retrievalContext: evidenceContext.diagnostics,
+    retrieval: { strategy: "semantic_keyword_rrf", maxEvidence: RESEARCH_MAX_EVIDENCE, retrievedCount: primarySources.length },
     rilContextCount: ril.recordCount, warnings,
   });
 }
@@ -1216,9 +1218,8 @@ async function handleChat(request, env, user) {
     });
 
     const sources = await retrieve(env, user, user.token, prompt, scope, workspaceId);
-    const sourceText = sources.map((s, i) =>
-      `[${i + 1}] Document ${s.document_id}; chunk ${s.chunk_id}; page ${s.page_start ?? "n/a"}; heading ${s.heading_path ?? "n/a"}\n${s.content}`
-    ).join("\n\n");
+    const evidenceContext = buildEvidenceContext(sources, { maxChars: evidenceBudgetForModel(modelId, "chat"), passageChars: 2200 });
+    const sourceText = evidenceContext.text;
     const system = [
       "You are Nodus, a private document assistant.",
       "Answer using the supplied source excerpts when relevant. Do not claim a source supports a statement unless it does.",
@@ -1280,6 +1281,7 @@ async function handleChat(request, env, user) {
         citation: i + 1, documentId: s.document_id, chunkId: s.chunk_id,
         pageStart: s.page_start, pageEnd: s.page_end, headingPath: s.heading_path,
       })),
+      retrievalContext: evidenceContext.diagnostics,
     });
   } catch (error) {
     if (answer?.id) {
