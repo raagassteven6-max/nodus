@@ -410,6 +410,10 @@ function BrainPage(){
         const subtitle=candidate.kind==="entity"?candidate.entity_type:candidate.kind==="claim"?candidate.claim_type:candidate.relationship_type;
         return <article className="detail-panel ril-candidate" key={candidate.kind+candidate.id}>
           <div className="section-head"><div><div className="eyebrow">{candidate.kind} · {candidate.scope_type==="workspace"?"Workspace scoped":"Vault scoped"}</div><h3>{title}</h3><p>{subtitle} · Evidence confidence: {candidate.confidence_class??"unresolved"} · {candidate.status.replaceAll("_"," ")} · {new Date(candidate.created_at).toLocaleString()}</p></div><span className="selected-pill">{candidate.status}</span></div>
+          <div className="ril-ai-assessment"><b>{candidate.classification??"SOURCE_ESTABLISHED"}</b><small>Classification · {candidate.status.replaceAll("_"," ")} · approval required before promotion</small></div>
+          {candidate.ai_reasoning&&<div className="ril-ai-reasoning"><b>AI reasoning</b><p>{candidate.ai_reasoning}</p></div>}
+          {candidate.limitations&&<div className="ril-ai-limitations"><b>Limitations / uncertainty</b><p>{candidate.limitations}</p></div>}
+          {candidate.suggested_action&&<div className="ril-ai-action"><b>Suggested review action</b><p>{candidate.suggested_action}</p></div>}
           {candidate.description&&<p>{candidate.description}</p>}
           {(candidate.aliases?.length??0)>0&&<p className="muted-note">Aliases: {candidate.aliases?.join(", ")}</p>}
           {candidate.temporal_expression&&<p className="muted-note">Time context: {candidate.temporal_expression}</p>}
