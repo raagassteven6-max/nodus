@@ -145,7 +145,7 @@ export function validateRilExtractionText(text, sourceChunks) {
         type: boundedString(item.type, 80, "ril_claim_type_invalid"),
         subjectEntityKey,
         temporalExpression,
-        confidenceClass, evidence,
+        classification, aiReasoning, limitations, suggestedAction, confidenceClass, evidence,
       };
     }
     if (!entityKeys.has(item.sourceEntityKey) || !entityKeys.has(item.targetEntityKey) || item.sourceEntityKey === item.targetEntityKey) {
@@ -164,7 +164,7 @@ export function validateRilExtractionText(text, sourceChunks) {
       type: relationshipType,
       description,
       temporalExpression,
-      confidenceClass, evidence,
+      classification, aiReasoning, limitations, suggestedAction, confidenceClass, evidence,
     };
   });
 
