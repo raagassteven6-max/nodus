@@ -1,0 +1,42 @@
+export function buildEvidenceContext(sources, { maxChars = 24000, passageChars = 2200 } = {}) {
+  if (!Array.isArray(sources) || !Number.isInteger(maxChars) || maxChars < 0 ||
+      !Number.isInteger(passageChars) || passageChars < 1) throw new TypeError("invalid_context_budget");
+  const lines = [];
+  let usedChars = 0;
+  let included = 0;
+  let truncatedPassages = 0;
+  let omittedPassages = 0;
+  for (let i = 0; i < sources.length; i += 1) {
+    const source = sources[i] ?? {};
+    const header = `[${i + 1}] ${source.document_title ?? source.document_id ?? "Unknown source"}; document ${source.document_id ?? "n/a"}; chunk ${source.chunk_id ?? "n/a"}; page ${source.page_start ?? "n/a"}; heading ${source.heading_path ?? "n/a"}`;
+    const original = String(source.content ?? "");
+    const content = original.length > passageChars ? original.slice(0, passageChars) : original;
+    const passage = `${header}\n${content}${content.length < original.length ? "\n[passage excerpt trimmed]" : ""}`;
+    const separator = lines.length ? "\n\n" : "";
+    if (usedChars + separator.length + passage.length <= maxChars) {
+      lines.push(passage);
+      usedChars += separator.length + passage.length;
+      included += 1;
+      if (content.length < original.length) truncatedPassages += 1;
+      continue;
+    }
+    const remaining = maxChars - usedChars - separator.length;
+    if (remaining > header.length + 80) {
+      const partial = `${header}\n${original.slice(0, Math.min(passageChars, remaining - header.length - 24))}\n[context budget excerpt trimmed]`;
+      lines.push(partial);
+      usedChars += separator.length + partial.length;
+      included += 1;
+      truncatedPassages += 1;
+    } else omittedPassages += 1;
+    omittedPassages += sources.length - i - 1;
+    break;
+  }
+  return {
+    text: lines.join("\n\n"),
+    diagnostics: {
+      sourceCount: sources.length, includedCount: included, omittedCount: omittedPassages,
+      truncatedPassageCount: truncatedPassages, charCount: usedChars, maxChars,
+      budgetExceeded: false,
+    },
+  };
+}
