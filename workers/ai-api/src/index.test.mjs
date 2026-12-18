@@ -1340,6 +1340,11 @@ test("fails closed when safe select_history RPC is unavailable", async () => {
     calls.push({ path: parsed.pathname, method: init.method ?? "GET" });
     if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
     if (parsed.pathname === "/rest/v1/conversations") return Response.json([{ id: conversationId, workspace_id: null }]);
+    // The chat handler first checks whether this idempotency key already exists.
+    // No prior message is present in this test; the subsequent POST creates it.
+    if (parsed.pathname === "/rest/v1/messages" && (!init.method || init.method === "GET")) {
+      return Response.json([]);
+    }
     if (parsed.pathname === "/rest/v1/messages" && init.method === "POST") {
       const body = JSON.parse(init.body);
       return Response.json([{ id: body.role === "assistant"
