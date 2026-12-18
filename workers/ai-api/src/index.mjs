@@ -969,12 +969,6 @@ async function handleGetSavedContent(request, env, user, id) {
 async function handleResearch(request, env, user) {
   const body = await readJson(request);
   const instruction = body.instruction;
-  const modelId = body.modelId ?? "auto";
-  const groqAccountId = body.groqAccountId;
-  const groqModels = new Set(["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "minimaxai/minimax-m2.7", "meta-models/muse-spark-open"]);
-  if (typeof modelId !== "string" || modelId.length > 120) throw new HttpError(400, "invalid_model_id");
-  if (groqModels.has(modelId) && !["GQ-KEY1", "GQ-KEY2", "GQ-KEY3"].includes(groqAccountId)) throw new HttpError(400, "ril_groq_account_required");
-  if (!groqModels.has(modelId) && groqAccountId !== undefined) throw new HttpError(400, "ril_groq_account_not_applicable");
   const scope = body.scope;
   const workspaceId = body.workspaceId ?? null;
   const format = body.format ?? "analytical_report";
@@ -1323,6 +1317,12 @@ function normalizeEntityName(value) {
 }
 async function handleRilExtract(request, env, user) {
   const body = await readJson(request);
+  const modelId = typeof body.modelId === "string" ? body.modelId.trim() : "auto";
+  const groqAccountId = body.groqAccountId;
+  const groqModels = new Set(["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "minimaxai/minimax-m2.7", "meta-models/muse-spark-open"]);
+  if (typeof modelId !== "string" || modelId.length > 120) throw new HttpError(400, "invalid_model_id");
+  if (groqModels.has(modelId) && !["GQ-KEY1", "GQ-KEY2", "GQ-KEY3"].includes(groqAccountId)) throw new HttpError(400, "ril_groq_account_required");
+  if (!groqModels.has(modelId) && groqAccountId !== undefined) throw new HttpError(400, "ril_groq_account_not_applicable");
   const scope = body.scope;
   const workspaceId = body.workspaceId ?? null;
   const mode = body.mode ?? "selected";
