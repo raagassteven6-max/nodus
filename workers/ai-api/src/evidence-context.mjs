@@ -21,8 +21,9 @@ export function buildEvidenceContext(sources, { maxChars = 24000, passageChars =
       continue;
     }
     const remaining = maxChars - usedChars - separator.length;
-    if (remaining > header.length + 80) {
-      const partial = `${header}\n${original.slice(0, Math.min(passageChars, remaining - header.length - 24))}\n[context budget excerpt trimmed]`;
+    if (remaining > 0) {
+      const candidate = `${header}\n${original.slice(0, Math.min(passageChars, Math.max(0, remaining - header.length - 32)))}\n[context budget excerpt trimmed]`;
+      const partial = candidate.slice(0, remaining);
       lines.push(partial);
       usedChars += separator.length + partial.length;
       included += 1;
