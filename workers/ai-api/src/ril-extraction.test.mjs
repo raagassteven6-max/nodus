@@ -16,10 +16,10 @@ const chunkB = {
 };
 function candidate(overrides = {}) {
   return {
-    entities: [{ key: "hed", name: "Hedeki", type: "person", description: null, aliases: [], confidenceClass: "direct",
+    entities: [{ key: "hed", name: "Hedeki", type: "person", description: null, aliases: [], classification: "SOURCE_ESTABLISHED", aiReasoning: null, limitations: null, suggestedAction: "Review evidence", confidenceClass: "direct",
       evidence: [{ chunkId: chunkA.id, kind: "mention", excerpt: "Hedeki was the first hunter." }] }],
     claims: [{ key: "c1", text: "Hedeki was the first hunter.", type: "historical_fact", subjectEntityKey: "hed",
-      temporalExpression: null, confidenceClass: "direct",
+      temporalExpression: null, classification: "SOURCE_ESTABLISHED", aiReasoning: null, limitations: null, suggestedAction: "Review evidence", confidenceClass: "direct",
       evidence: [{ chunkId: chunkA.id, kind: "supports", excerpt: "Hedeki was the first hunter." }] }],
     relationships: [],
     unresolved: [],
