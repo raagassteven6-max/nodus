@@ -136,7 +136,7 @@ export function validateRilExtractionText(text, sourceChunks) {
       const subjectEntityKey = item.subjectEntityKey ?? null;
       if (subjectEntityKey !== null && !entityKeys.has(subjectEntityKey)) fail("ril_claim_subject_unknown");
       const claimText = boundedString(item.text, 5000, "ril_claim_text_invalid");
-      mustAppearInEvidence(claimText, evidence, "ril_claim_text_not_in_evidence");
+      if (classification === "SOURCE_ESTABLISHED") mustAppearInEvidence(claimText, evidence, "ril_claim_text_not_in_evidence");
       const temporalExpression = boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true });
       mustAppearInEvidence(temporalExpression, evidence, "ril_temporal_expression_not_in_evidence");
       return {
@@ -152,9 +152,9 @@ export function validateRilExtractionText(text, sourceChunks) {
       fail("ril_relationship_endpoint_invalid");
     }
     const relationshipType = boundedString(item.type, 100, "ril_relationship_type_invalid");
-    mustAppearInEvidence(relationshipType.replaceAll("_", " "), evidence, "ril_relationship_type_not_in_evidence");
+    if (classification === "SOURCE_ESTABLISHED") mustAppearInEvidence(relationshipType.replaceAll("_", " "), evidence, "ril_relationship_type_not_in_evidence");
     const description = boundedString(item.description, 3000, "ril_relationship_description_invalid", { optional: true });
-    mustAppearInEvidence(description, evidence, "ril_relationship_description_not_in_evidence");
+    if (classification === "SOURCE_ESTABLISHED") mustAppearInEvidence(description, evidence, "ril_relationship_description_not_in_evidence");
     const temporalExpression = boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true });
     mustAppearInEvidence(temporalExpression, evidence, "ril_temporal_expression_not_in_evidence");
     return {
