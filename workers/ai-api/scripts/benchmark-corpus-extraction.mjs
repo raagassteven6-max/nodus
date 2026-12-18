@@ -23,11 +23,11 @@ for (const [ext, folder] of groups) {
       item.chars = result.text.length;
       item.pagesWithText = Number(result.structure?.pages_with_text ?? result.structure?.page_count ?? 0);
       item.pageMarkers = (result.text.match(/\[\[PAGE:\d+\]\]/g) ?? []).length;
-      const clean = result.text.replace(/\\[\\[PAGE:\\d+\\]\\]/g, " ").replace(/\\s+/g, " ").trim();
+      const clean = result.text.replace(/\[\[PAGE:\d+\]\]/g, " ").replace(/\s+/g, " ").trim();
       const positions = [0, Math.floor(clean.length / 2), Math.max(0, clean.length - 240)];
       for (const [index, position] of positions.entries()) {
         const excerpt = clean.slice(position, position + 180).trim();
-        const phrase = excerpt.split(/(?<=[.!?])\\s+/)[0].slice(0, 100).trim() || excerpt.slice(0, 90);
+        const phrase = excerpt.split(/(?<=[.!?])\s+/)[0].slice(0, 100).trim() || excerpt.slice(0, 90);
         if (phrase.length >= 35) golden.cases.push({
           id: folder + "/" + entry.name + ":segment-" + ["start", "middle", "end"][index],
           queryType: "exact_phrase",
