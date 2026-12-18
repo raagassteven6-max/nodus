@@ -1460,7 +1460,7 @@ async function handleRilExtract(request, env, user) {
       return {
         id, canonical_name: item.name, entity_type: item.type,
         description: item.description, aliases: item.aliases,
-        confidence_class: item.confidenceClass,
+        confidence_class: item.confidenceClass, classification: item.classification, ai_reasoning: item.aiReasoning, limitations: item.limitations, suggested_action: item.suggestedAction,
       };
     });
     const claimRows = extracted.claims.map((item) => {
@@ -1469,7 +1469,7 @@ async function handleRilExtract(request, env, user) {
       return {
         id, subject_entity_id: item.subjectEntityKey ? entityIds.get(item.subjectEntityKey) : null,
         claim_text: item.text, claim_type: item.type,
-        temporal_expression: item.temporalExpression, confidence_class: item.confidenceClass,
+        temporal_expression: item.temporalExpression, confidence_class: item.confidenceClass, classification: item.classification, ai_reasoning: item.aiReasoning, limitations: item.limitations, suggested_action: item.suggestedAction,
       };
     });
     const relationshipRows = extracted.relationships.map((item) => {
@@ -1479,7 +1479,7 @@ async function handleRilExtract(request, env, user) {
         id, source_entity_id: entityIds.get(item.sourceEntityKey),
         target_entity_id: entityIds.get(item.targetEntityKey),
         relationship_type: item.type, description: item.description,
-        temporal_expression: item.temporalExpression, confidence_class: item.confidenceClass,
+        temporal_expression: item.temporalExpression, confidence_class: item.confidenceClass, classification: item.classification, ai_reasoning: item.aiReasoning, limitations: item.limitations, suggested_action: item.suggestedAction,
       };
     });
 
