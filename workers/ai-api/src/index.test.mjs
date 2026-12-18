@@ -1346,6 +1346,9 @@ test("fails closed when safe select_history RPC is unavailable", async () => {
         ? "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
         : "dddddddd-dddd-4ddd-8ddd-dddddddddddd", ...body }]);
     }
+    if (parsed.pathname === "/rest/v1/messages" && init.method === "PATCH") {
+      return new Response(null, { status: 204 });
+    }
     if (parsed.pathname === "/rest/v1/rpc/select_history") {
       return new Response(JSON.stringify({ code: "PGRST202", message: "function unavailable" }), { status: 404 });
     }
