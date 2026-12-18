@@ -1,6 +1,7 @@
 import { chat, embed, embedBatch, availableChatModels } from "../../../model_route/ai-router.mjs";
 import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
+import { reciprocalRankFusion } from "./retrieval-ranking.mjs";
 import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
 
 const MAX_BODY = 64 * 1024;
@@ -656,7 +657,10 @@ async function handleConversation(request, env, user) {
   return json({ conversationId: created.id }, 201);
 }
 async function retrieve(env, user, token, query, scope, workspaceId, limit = 8) {
+  // Run both bounded retrieval paths so exact terms and semantic paraphrases
+  // compete in one ranked list instead of keyword results being a fallback.
   let semantic = [];
+  let keyword = [];
   let queryEmbedding;
   try {
     queryEmbedding = await embed(env, query, { timeoutMs: 15000, taskType: "RETRIEVAL_QUERY" });
@@ -671,17 +675,12 @@ async function retrieve(env, user, token, query, scope, workspaceId, limit = 8) 
       }, token));
     } catch { semantic = []; }
   }
-  let keyword = [];
-  if (semantic.length < Math.min(6, limit) || queryEmbedding.unavailable) {
+  try {
     keyword = rows(await rpc(env, "search_chunks_keyword", {
       query_text: query, scope, p_workspace_id: workspaceId, match_count: limit,
     }, token));
-  }
-  const merged = new Map();
-  for (const item of [...semantic, ...keyword]) {
-    if (item?.chunk_id && !merged.has(item.chunk_id)) merged.set(item.chunk_id, item);
-  }
-  return [...merged.values()].slice(0, limit);
+  } catch { keyword = []; }
+  return reciprocalRankFusion([semantic, keyword], limit);
 }
 
 const RESEARCH_PROMPT_VERSION = "research-v1";
