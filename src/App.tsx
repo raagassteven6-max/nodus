@@ -361,6 +361,10 @@ function BrainPage(){
       setPendingExtractionKey(null);
       await candidates.refresh();
     }catch(error){
+      // Failed reservations are durable and tied to this idempotency key. Clear it
+      // so an explicit retry starts a fresh extraction instead of replaying a
+      // terminal attempts-exhausted state forever.
+      setPendingExtractionKey(null);
       setExtractError(error instanceof Error?error.message:"RIL extraction could not be completed.");
     }finally{setExtracting(false)}
   }
