@@ -230,9 +230,9 @@ export async function listRilCandidates(scope: RilScope, workspaceId: string | n
   const scoped = <T extends {eq:(column:string,value:unknown)=>T;is:(column:string,value:null)=>T}>(query:T) =>
     workspaceId ? query.eq("workspace_id",workspaceId) : query.is("workspace_id",null);
   const [entityResult,claimResult,relationshipResult] = await Promise.all([
-    scoped(client.from("ril_entities").select("id,scope_type,workspace_id,canonical_name,entity_type,description,aliases,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
-    scoped(client.from("ril_claims").select("id,scope_type,workspace_id,subject_entity_id,claim_text,claim_type,temporal_expression,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
-    scoped(client.from("ril_relationships").select("id,scope_type,workspace_id,source_entity_id,target_entity_id,relationship_type,description,temporal_expression,confidence_class,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
+    scoped(client.from("ril_entities").select("id,scope_type,workspace_id,canonical_name,entity_type,description,aliases,confidence_class,classification,ai_reasoning,limitations,suggested_action,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
+    scoped(client.from("ril_claims").select("id,scope_type,workspace_id,subject_entity_id,claim_text,claim_type,temporal_expression,confidence_class,classification,ai_reasoning,limitations,suggested_action,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
+    scoped(client.from("ril_relationships").select("id,scope_type,workspace_id,source_entity_id,target_entity_id,relationship_type,description,temporal_expression,confidence_class,classification,ai_reasoning,limitations,suggested_action,status,created_at").eq("scope_type",scope).order("created_at",{ascending:false}).limit(100)),
   ]);
   if(entityResult.error) throwRilError(entityResult.error);
   if(claimResult.error) throwRilError(claimResult.error);
