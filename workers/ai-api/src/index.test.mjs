@@ -933,11 +933,12 @@ test("RIL extraction is explicit, owner-scoped, source-validated and atomically 
         "content-type": "application/json",
         "idempotency-key": "ril-extract-test-0001",
       },
-      body: JSON.stringify({ scope: "vault", mode: "selected", documentIds: [documentId] }),
+      body: JSON.stringify({ scope: "vault", mode: "selected", documentIds: [documentId], modelId: "gemini-3.8-flash" }),
     }), { ...env, GEMINI_API_KEY: "test-gemini-key" });
     assert.equal(response.status, 200);
     const payload = await response.json();
     assert.equal(payload.status, "completed");
+    assert.equal(payload.model, "gemini-3.8-flash");
     assert.deepEqual(payload.candidateCounts, { entities: 1, claims: 1, relationships: 0 });
     assert.equal(payload.sources[0].title, "Story notes");
     assert.equal(payload.sourceChunks[0].chunkId, chunkId);
