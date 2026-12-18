@@ -395,6 +395,7 @@ function BrainPage(){
             <span className="row-main"><b>{doc.title}</b><small>{doc.original_filename} · {doc.status.replaceAll("_"," ")}</small></span>
           </label>)}</div>
         </State>
+        <div className="workspace-actions ril-model-row"><label className="workspace-field"><span>AI model · Provider</span><CustomPicker label="Nodusiam extraction model" value={extractModelId} onChange={chooseExtractModel} options={[{value:"auto",label:"Auto · Free First, AWS Fallback"},...extractModelCatalog.filter(m=>m.tasks.includes("extraction")).map(m=>({value:m.id,label:formatModelDisplayName(m.id,m.name)+(m.provider==="groq"?" · Groq":" · "+m.provider),description:m.costClass==="credit_backed"?"Credit-backed":"Free tier",disabled:m.available===false}))]}/></label>{selectedExtractModel?.provider==="groq"&&<label className="workspace-field"><span>Groq API account</span><CustomPicker label="Groq API account" value={extractGroqAccountId} onChange={chooseExtractGroqAccount} options={[{value:"GQ-KEY1",label:"GQ-KEY1 · Original Key"},{value:"GQ-KEY2",label:"GQ-KEY2 · Second Account"},{value:"GQ-KEY3",label:"GQ-KEY3 · Third Account"}]}/></label>}</div>
         <div className="workspace-actions"><button className="primary-btn" disabled={extracting||selectedDocIds.length===0||selectedDocIds.length>5||(scope==="workspace"&&!workspaceId)} onClick={()=>void extract()}>{extracting?"Extracting…":`Extract from ${selectedDocIds.length} selected`}</button></div>
       </>}
       {notice&&<div className="inline-alert" role="status">{notice}</div>}
