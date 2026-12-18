@@ -1370,7 +1370,8 @@ test("fails closed when safe select_history RPC is unavailable", async () => {
     }), env);
     assert.equal(response.status, 503);
     assert.deepEqual(await response.json(), { error: "temporary_backend_failure" });
-    assert.equal(calls.some((call) => call.path === "/rest/v1/messages" && call.method === "GET"), false);
+    assert.equal(calls.filter((call) => call.path === "/rest/v1/messages" && call.method === "GET").length, 1, "only the initial idempotency lookup is allowed; no direct history read");
+    assert.equal(calls.some((call) => call.path === "/rest/v1/rpc/select_history" && call.method === "POST"), true);
     assert.equal(calls.some((call) => call.path.includes("/models/") && call.path.includes(":generateContent")), false);
   } finally { globalThis.fetch = original; }
 });
