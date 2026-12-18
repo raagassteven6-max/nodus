@@ -201,6 +201,7 @@ export type RilCandidateEvidence = {
 };
 export type RilCandidate = {
   id: string; kind: "entity" | "claim" | "relationship"; status: string;
+  classification?: string; ai_reasoning?: string | null; limitations?: string | null; suggested_action?: string | null;
   scope_type: RilScope; workspace_id: string | null; created_at: string; confidence_class?: string;
   canonical_name?: string; entity_type?: string; description?: string | null; aliases?: string[];
   claim_text?: string; claim_type?: string; subject_entity_id?: string | null; temporal_expression?: string | null;
