@@ -1328,3 +1328,50 @@ test("Saved Written Content accepts a 100 KB draft within its dedicated bounded 
   globalThis.fetch=async(url,init={})=>{const u=new URL(String(url));calls.push({u,init});if(u.pathname==="/auth/v1/user")return Response.json({id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"});if(u.pathname==="/rest/v1/workspaces")return Response.json([{id:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",name:"Research Space"}]);if(u.pathname==="/rest/v1/saved_written_content"&&init.method==="POST")return Response.json([{id:"dddddddd-dddd-4ddd-8ddd-dddddddddddd",content_id:"WC-TEST"}]);throw new Error("unexpected_fetch_"+u.pathname);};
   try{const content="x".repeat(100000);const response=await worker.fetch(new Request("https://api.example.test/v1/written-content/save",{method:"POST",headers:{authorization:"Bearer user-jwt","content-type":"application/json"},body:JSON.stringify({workspaceId:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",title:"Long Draft",content,contentType:"Article"})}),env);assert.equal(response.status,200);assert.equal(JSON.parse(calls.find(x=>x.u.pathname==="/rest/v1/saved_written_content").init.body).content.length,100000);}finally{globalThis.fetch=original;}
 });
+
+
+test("fails closed when safe select_history RPC is unavailable", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  const conversationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push({ path: parsed.pathname, method: init.method ?? "GET" });
+    if (parsed.pathname === "/auth/v1/user") return Response.json({ id: ownerId });
+    if (parsed.pathname === "/rest/v1/conversations") return Response.json([{ id: conversationId, workspace_id: null }]);
+    // The chat handler first checks whether this idempotency key already exists.
+    // No prior message is present in this test; the subsequent POST creates it.
+    if (parsed.pathname === "/rest/v1/messages" && (!init.method || init.method === "GET")) {
+      return Response.json([]);
+    }
+    if (parsed.pathname === "/rest/v1/messages" && init.method === "POST") {
+      const body = JSON.parse(init.body);
+      return Response.json([{ id: body.role === "assistant"
+        ? "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        : "dddddddd-dddd-4ddd-8ddd-dddddddddddd", ...body }]);
+    }
+    if (parsed.pathname === "/rest/v1/messages" && init.method === "PATCH") {
+      return new Response(null, { status: 204 });
+    }
+    if (parsed.pathname === "/rest/v1/rpc/select_history") {
+      return new Response(JSON.stringify({ code: "PGRST202", message: "function unavailable" }), { status: 404 });
+    }
+    throw new Error("unexpected_mock_route_" + parsed.pathname);
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/chat", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId, message: "current question", scope: "vault",
+        idempotencyKey: "history-helper-fail-closed-001",
+      }),
+    }), env);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "temporary_backend_failure" });
+    assert.equal(calls.filter((call) => call.path === "/rest/v1/messages" && call.method === "GET").length, 1, "only the initial idempotency lookup is allowed; no direct history read");
+    assert.equal(calls.some((call) => call.path === "/rest/v1/rpc/select_history" && call.method === "POST"), true);
+    assert.equal(calls.some((call) => call.path.includes("/models/") && call.path.includes(":generateContent")), false);
+  } finally { globalThis.fetch = original; }
+});

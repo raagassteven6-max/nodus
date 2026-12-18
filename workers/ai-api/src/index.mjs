@@ -77,6 +77,11 @@ async function rpc(env, name, args, token) {
   } catch (error) {
     // Preserve the distinction between an absent Worker route (route_not_found)
     // and a deployed RIL route whose database RPC has not been installed/exposed.
+    if (error instanceof HttpError && error.status === 404 && name === "select_history") {
+      // The safe history selector is a required security boundary. Treat a missing
+      // RPC as service-unavailable and never substitute a direct REST history read.
+      throw new HttpError(503, "history_selector_unavailable");
+    }
     if (error instanceof HttpError && error.status === 404 &&
         ["begin_ril_extraction", "persist_ril_extraction", "renew_ril_extraction_lease",
           "fail_ril_extraction", "review_ril_records"].includes(name)) {
