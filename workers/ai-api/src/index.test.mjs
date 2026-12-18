@@ -880,12 +880,12 @@ test("RIL extraction is explicit, owner-scoped, source-validated and atomically 
   const modelOutput = JSON.stringify({
     entities: [{
       key: "hedeki", name: "Hedeki", type: "person", description: null, aliases: [],
-      confidenceClass: "direct",
+      classification: "SOURCE_ESTABLISHED", aiReasoning: null, limitations: null, suggestedAction: "Review evidence", confidenceClass: "direct",
       evidence: [{ chunkId, kind: "mention", excerpt: "Hedeki was the first hunter." }],
     }],
     claims: [{
       key: "first_hunter", text: "Hedeki was the first hunter.", type: "historical_fact",
-      subjectEntityKey: "hedeki", temporalExpression: null, confidenceClass: "direct",
+      subjectEntityKey: "hedeki", temporalExpression: null, classification: "SOURCE_ESTABLISHED", aiReasoning: null, limitations: null, suggestedAction: "Review evidence", confidenceClass: "direct",
       evidence: [{ chunkId, kind: "supports", excerpt: "Hedeki was the first hunter." }],
     }],
     relationships: [], unresolved: [],
