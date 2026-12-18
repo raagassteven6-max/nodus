@@ -41,3 +41,17 @@ export function buildEvidenceContext(sources, { maxChars = 24000, passageChars =
     },
   };
 }
+
+const GROQ_CONTEXT_MODELS = new Set([
+  "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b",
+  "minimaxai/minimax-m2.7", "meta-models/muse-spark-open",
+]);
+
+// Conservative evidence-only character budgets, not claimed model context-window sizes.
+// These reserve space for system rules, chat history, user prompt and model output.
+export function evidenceBudgetForModel(modelId, task = "chat") {
+  const normalized = String(modelId ?? "").trim().toLowerCase();
+  if (GROQ_CONTEXT_MODELS.has(normalized)) return task === "research" ? 18000 : 12000;
+  if (normalized.startsWith("aws/")) return task === "research" ? 20000 : 14000;
+  return task === "research" ? 24000 : 16000;
+}
