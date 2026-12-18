@@ -321,14 +321,11 @@ function BrainPage(){
   const [extractModelId,setExtractModelId]=useState(()=>localStorage.getItem("nodus.chatModel")??"auto");
   const [extractGroqAccountId,setExtractGroqAccountId]=useState<"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3">(()=>{const saved=localStorage.getItem("nodus.chatGroqAccount");return saved==="GQ-KEY2"||saved==="GQ-KEY3"?saved:"GQ-KEY1"});
   const [extractModelCatalog,setExtractModelCatalog]=useState<Array<{id:string;provider:string;tasks:string[];name?:string;costClass?:string;price?:string;available?:boolean;unavailableReason?:string}>>([]);
-  const [extractModelMenuView,setExtractModelMenuView]=useState<"providers"|"google-models"|"groq-accounts"|"groq-models"|"aws-models">("providers");
-  const [extractModelMenuGroqAccount,setExtractModelMenuGroqAccount]=useState<"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3">("GQ-KEY1");
   const extractModelPickerRef=useRef<HTMLDetailsElement|null>(null);
   useEffect(()=>{backend.models().then(result=>setExtractModelCatalog(result.models)).catch(()=>setExtractModelCatalog([]))},[]);
-  function chooseExtractModel(value:string){setExtractModelId(value);localStorage.setItem("nodus.chatModel",value);setExtractModelMenuView("providers");if(extractModelPickerRef.current)extractModelPickerRef.current.open=false}
+  function chooseExtractModel(value:string){setExtractModelId(value);localStorage.setItem("nodus.chatModel",value);if(extractModelPickerRef.current)extractModelPickerRef.current.open=false}
   function chooseExtractGroqAccount(value:"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3"){setExtractGroqAccountId(value);localStorage.setItem("nodus.chatGroqAccount",value)}
   const selectedExtractModel=extractModelCatalog.find(m=>m.id===extractModelId);
-  const extractModelLabel=(m:{id:string;name?:string})=>formatModelDisplayName(m.id,m.name);
   const candidates=useData(
     ()=>scope==="workspace"&&!workspaceId?Promise.resolve([] as RilCandidate[]):listRilCandidates(scope,scope==="workspace"?workspaceId:null),
     [scope,workspaceId]
@@ -395,7 +392,7 @@ function BrainPage(){
             <span className="row-main"><b>{doc.title}</b><small>{doc.original_filename} · {doc.status.replaceAll("_"," ")}</small></span>
           </label>)}</div>
         </State>
-        <div className="workspace-actions ril-model-row"><label className="workspace-field"><span>AI model · Provider</span><CustomPicker label="Nodusiam extraction model" value={extractModelId} onChange={chooseExtractModel} options={[{value:"auto",label:"Auto · Free First, AWS Fallback"},...extractModelCatalog.filter(m=>m.tasks.includes("extraction")).map(m=>({value:m.id,label:formatModelDisplayName(m.id,m.name)+(m.provider==="groq"?" · Groq":" · "+m.provider),description:m.costClass==="credit_backed"?"Credit-backed":"Free tier",disabled:m.available===false}))]}/></label>{selectedExtractModel?.provider==="groq"&&<label className="workspace-field"><span>Groq API account</span><CustomPicker label="Groq API account" value={extractGroqAccountId} onChange={chooseExtractGroqAccount} options={[{value:"GQ-KEY1",label:"GQ-KEY1 · Original Key"},{value:"GQ-KEY2",label:"GQ-KEY2 · Second Account"},{value:"GQ-KEY3",label:"GQ-KEY3 · Third Account"}]}/></label>}</div>
+        <div className="workspace-actions ril-model-row"><label className="workspace-field"><span>AI model · Provider</span><CustomPicker label="Nodusiam extraction model" value={extractModelId} onChange={chooseExtractModel} options={[{value:"auto",label:"Auto · Free First, AWS Fallback"},...extractModelCatalog.filter(m=>m.tasks.includes("extraction")).map(m=>({value:m.id,label:formatModelDisplayName(m.id,m.name)+(m.provider==="groq"?" · Groq":" · "+m.provider),description:m.costClass==="credit_backed"?"Credit-backed":"Free tier",disabled:m.available===false}))]}/></label>{selectedExtractModel?.provider==="groq"&&<label className="workspace-field"><span>Groq API account</span><CustomPicker label="Groq API account" value={extractGroqAccountId} onChange={value=>chooseExtractGroqAccount(value as "GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3")} options={[{value:"GQ-KEY1",label:"GQ-KEY1 · Original Key"},{value:"GQ-KEY2",label:"GQ-KEY2 · Second Account"},{value:"GQ-KEY3",label:"GQ-KEY3 · Third Account"}]}/></label>}</div>
         <div className="workspace-actions"><button className="primary-btn" disabled={extracting||selectedDocIds.length===0||selectedDocIds.length>5||(scope==="workspace"&&!workspaceId)} onClick={()=>void extract()}>{extracting?"Extracting…":`Extract from ${selectedDocIds.length} selected`}</button></div>
       </>}
       {notice&&<div className="inline-alert" role="status">{notice}</div>}
