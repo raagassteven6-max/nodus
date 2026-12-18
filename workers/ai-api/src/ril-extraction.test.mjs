@@ -117,7 +117,7 @@ test("accepts a relationship only when its endpoints and predicate are source-gr
 test("rejects a relationship predicate absent from its cited source", () => {
   const data = candidate();
   data.entities.push({
-    key: "guild", name: "guild", type: "organization", description: null, aliases: [],
+    key: "guild", name: "guild", type: "organization", description: null, aliases: [], classification: "SOURCE_ESTABLISHED", aiReasoning: null, limitations: null, suggestedAction: "Review evidence",
     confidenceClass: "direct",
     evidence: [{ chunkId: chunkA.id, kind: "mention", excerpt: "The guild later organized the hunter industry." }],
   });
