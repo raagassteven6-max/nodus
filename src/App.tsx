@@ -318,6 +318,17 @@ function BrainPage(){
   const [notice,setNotice]=useState("");
   const [extractError,setExtractError]=useState("");
   const [pendingExtractionKey,setPendingExtractionKey]=useState<string|null>(null);
+  const [extractModelId,setExtractModelId]=useState(()=>localStorage.getItem("nodus.chatModel")??"auto");
+  const [extractGroqAccountId,setExtractGroqAccountId]=useState<"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3">(()=>{const saved=localStorage.getItem("nodus.chatGroqAccount");return saved==="GQ-KEY2"||saved==="GQ-KEY3"?saved:"GQ-KEY1"});
+  const [extractModelCatalog,setExtractModelCatalog]=useState<Array<{id:string;provider:string;tasks:string[];name?:string;costClass?:string;price?:string;available?:boolean;unavailableReason?:string}>>([]);
+  const [extractModelMenuView,setExtractModelMenuView]=useState<"providers"|"google-models"|"groq-accounts"|"groq-models"|"aws-models">("providers");
+  const [extractModelMenuGroqAccount,setExtractModelMenuGroqAccount]=useState<"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3">("GQ-KEY1");
+  const extractModelPickerRef=useRef<HTMLDetailsElement|null>(null);
+  useEffect(()=>{backend.models().then(result=>setExtractModelCatalog(result.models)).catch(()=>setExtractModelCatalog([]))},[]);
+  function chooseExtractModel(value:string){setExtractModelId(value);localStorage.setItem("nodus.chatModel",value);setExtractModelMenuView("providers");if(extractModelPickerRef.current)extractModelPickerRef.current.open=false}
+  function chooseExtractGroqAccount(value:"GQ-KEY1"|"GQ-KEY2"|"GQ-KEY3"){setExtractGroqAccountId(value);localStorage.setItem("nodus.chatGroqAccount",value)}
+  const selectedExtractModel=extractModelCatalog.find(m=>m.id===extractModelId);
+  const extractModelLabel=(m:{id:string;name?:string})=>formatModelDisplayName(m.id,m.name);
   const candidates=useData(
     ()=>scope==="workspace"&&!workspaceId?Promise.resolve([] as RilCandidate[]):listRilCandidates(scope,scope==="workspace"?workspaceId:null),
     [scope,workspaceId]
@@ -345,7 +356,7 @@ function BrainPage(){
       const key=pendingExtractionKey??crypto.randomUUID();
       setPendingExtractionKey(key);
       const result=await backend.extractRilCandidates({
-        scope,workspaceId:scope==="workspace"?workspaceId:null,mode:"selected",documentIds:selectedDocIds
+        scope,workspaceId:scope==="workspace"?workspaceId:null,mode:"selected",documentIds:selectedDocIds,modelId:extractModelId,...(selectedExtractModel?.provider==="groq"?{groqAccountId:extractGroqAccountId}:{})
       },key);
       setNotice(`Extraction complete: ${result.candidateCounts.entities} entities, ${result.candidateCounts.claims} claims, ${result.candidateCounts.relationships} relationships. All candidates remain proposed until reviewed.`);
       const matchCount=result.possibleMatches?.length??0;if(matchCount)setNotice(current=>current+` ${matchCount} possible existing-entity match(es) need your attention.`);
