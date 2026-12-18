@@ -945,6 +945,8 @@ test("RIL extraction is explicit, owner-scoped, source-validated and atomically 
     assert.equal(persisted.p_owner, ownerId);
     assert.equal(persisted.p_scope, "vault");
     assert.equal(persisted.p_entities[0].canonical_name, "Hedeki");
+    assert.equal(persisted.p_entities[0].classification, "SOURCE_ESTABLISHED");
+    assert.equal(persisted.p_entities[0].suggested_action, "Review evidence");
     assert.equal(persisted.p_claims[0].subject_entity_id, persisted.p_entities[0].id);
     assert.equal(persisted.p_evidence.length, 2);
     assert.ok(persisted.p_evidence.every(row => row.document_id === documentId && row.chunk_id === chunkId));
@@ -1373,5 +1375,25 @@ test("fails closed when safe select_history RPC is unavailable", async () => {
     assert.equal(calls.filter((call) => call.path === "/rest/v1/messages" && call.method === "GET").length, 1, "only the initial idempotency lookup is allowed; no direct history read");
     assert.equal(calls.some((call) => call.path === "/rest/v1/rpc/select_history" && call.method === "POST"), true);
     assert.equal(calls.some((call) => call.path.includes("/models/") && call.path.includes(":generateContent")), false);
+  } finally { globalThis.fetch = original; }
+});
+
+test("RIL extraction rejects a Groq model without an explicit selected account", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    if (String(url).endsWith("/auth/v1/user")) return Response.json({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+    throw new Error("must_not_access_source_or_provider");
+  };
+  try {
+    const response = await worker.fetch(new Request("https://api.example.test/v1/ril/extract", {
+      method: "POST",
+      headers: { authorization: "Bearer user-jwt", "content-type": "application/json", "idempotency-key": "ril-groq-account-required" },
+      body: JSON.stringify({ scope: "vault", mode: "selected", documentIds: ["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"], modelId: "qwen/qwen3.8-27b" }),
+    }), env);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "ril_groq_account_required" });
+    assert.equal(calls, 1);
   } finally { globalThis.fetch = original; }
 });
