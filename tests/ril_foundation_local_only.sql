@@ -52,6 +52,7 @@ grant all on all tables in schema storage to service_role;
 \ir ../011_keyword_search_or_fallback.sql
 \ir ../012_ril_foundation.sql
 \ir ../013_ril_extraction_lease_renewal.sql
+\ir ../015_nodusiam_classified_extraction.sql
 
 -- Stable fixtures: two owners, two Workspaces, and two ready Vault documents.
 insert into auth.users(id,email) values
@@ -727,3 +728,15 @@ $migration_contract$;
 do $$ declare v jsonb;j uuid;t uuid;begin v:=public.begin_ril_extraction('10000000-0000-4000-8000-000000000001','a1000000-0000-4000-8000-000000000001','lease-renewal-test-001',repeat('a',64));j:=(v->>'jobId')::uuid;t:=(v->>'claimToken')::uuid;if public.renew_ril_extraction_lease(j,t,interval '5 minutes') is distinct from true then raise exception 'valid renewal failed';end if;if public.renew_ril_extraction_lease(j,gen_random_uuid(),interval '5 minutes') is distinct from false then raise exception 'stale token renewed';end if;update public.processing_jobs set locked_until=clock_timestamp()-interval '1 second' where id=j;if public.renew_ril_extraction_lease(j,t,interval '5 minutes') is distinct from false then raise exception 'expired lease resurrected';end if;if has_function_privilege('authenticated','public.renew_ril_extraction_lease(uuid,uuid,interval)','EXECUTE') then raise exception 'authenticated can renew lease';end if;end $$;
 
 \echo 'RIL foundation and lease renewal integration tests passed.'
+
+-- Upgrade migration 015 adds classification/reasoning fields and updates the
+-- atomic persistence RPC while keeping candidate status proposed by default.
+do $$
+begin
+  if not exists (select 1 from information_schema.columns where table_schema='public' and table_name='ril_claims' and column_name='classification')
+     or not exists (select 1 from information_schema.columns where table_schema='public' and table_name='ril_relationships' and column_name='ai_reasoning')
+     or to_regprocedure('public.persist_ril_extraction(uuid,uuid,uuid,text,uuid,jsonb,jsonb,jsonb,jsonb,jsonb)') is null then
+    raise exception 'Nodusiam classified extraction migration 015 was not applied';
+  end if;
+end
+$$;
