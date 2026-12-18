@@ -2,7 +2,7 @@ import { chat, embed, embedBatch, availableChatModels } from "../../../model_rou
 import { validateUpload } from "./file-validation.mjs";
 import { extractDocument } from "./extract.mjs";
 import { reciprocalRankFusion } from "./retrieval-ranking.mjs";
-import { buildEvidenceContext } from "./evidence-context.mjs";
+import { buildEvidenceContext, evidenceBudgetForModel } from "./evidence-context.mjs";
 import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, planRilExtractionBatches, mergeRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
 
 const MAX_BODY = 64 * 1024;
@@ -1016,7 +1016,7 @@ async function handleResearch(request, env, user) {
     seenChunks.add(item.chunk_id);
     sources.push(item);
   }
-  const evidenceContext = buildEvidenceContext(sources, { maxChars: 24000, passageChars: 2200 });
+  const evidenceContext = buildEvidenceContext(sources, { maxChars: evidenceBudgetForModel(modelId, "research"), passageChars: 2200 });
   const sourceText = evidenceContext.text;
   const outputTokens = length === "long" ? 2048 : length === "standard" ? 1536 : 900;
   const system = [
@@ -1218,7 +1218,7 @@ async function handleChat(request, env, user) {
     });
 
     const sources = await retrieve(env, user, user.token, prompt, scope, workspaceId);
-    const evidenceContext = buildEvidenceContext(sources, { maxChars: 16000, passageChars: 2200 });
+    const evidenceContext = buildEvidenceContext(sources, { maxChars: evidenceBudgetForModel(modelId, "chat"), passageChars: 2200 });
     const sourceText = evidenceContext.text;
     const system = [
       "You are Nodus, a private document assistant.",
