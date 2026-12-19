@@ -1429,8 +1429,11 @@ async function handleRilExtract(request, env, user) {
     } catch(error) {
       if(error?.code==="ril_extraction_lease_lost"||error?.code==="ril_global_output_budget_exceeded")throw new HttpError(422,error.code);
       if(error?.code)throw new HttpError(422,error.code);
-      const diagnostic = typeof error?.code === "string" && /^[A-Z0-9_.:-]{1,80}$/i.test(error.code) ? error.code : "provider_request_failed";
-      try { console.error("nodus_ril_provider_failure", { diagnostic, modelId, groqAccountId: groqModels.has(modelId) ? groqAccountId : undefined, batchCount: batches.length, sourceCount: documents.length }); } catch {}
+      const diagnostic = typeof error?.safeReason === "string" && /^[A-Z0-9_.:#-]{1,180}$/i.test(error.safeReason) ? error.safeReason : "provider_request_failed";
+      // Router safeReason is deliberately separate from its stable public error code.
+      // Preserve it in structured Worker telemetry so extraction failures can be tied
+      // to the exact selected provider/model/account without logging credentials or prompts.
+      try { console.error("nodus_ril_provider_failure", { diagnostic, routerCode: typeof error?.code === "string" ? error.code : "provider_error", modelId, groqAccountId: groqModels.has(modelId) ? groqAccountId : undefined, batchCount: batches.length, sourceCount: documents.length }); } catch {}
       throw new HttpError(503,"ai_provider_unavailable");
     }
     const extracted=batchExecution.extracted;
