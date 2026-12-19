@@ -281,6 +281,6 @@ test("manual Research model failure never falls back to another provider", async
 test("manual selected-model errors retain a sanitized provider reason separately from the stable error code", async () => {
   await assert.rejects(chat({ GEMINI_API_KEY: "test-key" }, { messages: [{ role: "user", content: "extract facts" }] }, {
     task: "extraction", modelId: "gemini-3.8-flash", logger: null,
-    fetch: async () => fail(403, JSON.stringify({ error: { code: "PERMISSION_DENIED", message: "API key rejected" } })),
+    fetch: async () => new Response(JSON.stringify({ error: { code: "PERMISSION_DENIED", message: "API key rejected" } }), { status: 403 }),
   }), error => error?.code === "selected_model_failed" && error?.safeReason === "http_403:PERMISSION_DENIED:API key rejected");
 });
