@@ -184,7 +184,8 @@ async function callGoogleChat(account, model, input, fetchImpl, ms) {
 async function callOpenAiCompatible(url, account, model, input, fetchImpl, ms) {
   const requestedTokens = Number(input.generationConfig?.maxOutputTokens);
   const maxTokens = Number.isInteger(requestedTokens) ? Math.min(3072, Math.max(128, requestedTokens)) : PAID_MAX_TOKENS;
-  const body = { model, messages: openAiMessages(input), max_tokens: maxTokens };
+  const body = { model, messages: openAiMessages(input), max_tokens: maxTokens,
+    ...(input.generationConfig?.responseMimeType === "application/json" ? { response_format: { type: "json_object" } } : {}) };
   return openAiText(await requestJson(fetchImpl, url, {
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${account.key}` }, body: JSON.stringify(body),
   }, ms));
