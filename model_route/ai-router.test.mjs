@@ -284,3 +284,19 @@ test("manual selected-model errors retain a sanitized provider reason separately
     fetch: async () => new Response(JSON.stringify({ error: { code: "PERMISSION_DENIED", message: "API key rejected" } }), { status: 403 }),
   }), error => error?.code === "selected_model_failed" && error?.safeReason === "http_403:PERMISSION_DENIED:API key rejected");
 });
+
+
+test("Google extraction request sends JSON MIME type to provider", async () => {
+  let body;
+  await chat({GEMINI_API_KEY_300:"g"}, {system:"extract",messages:[{role:"user",content:"JSON please"}],generationConfig:{maxOutputTokens:2048,responseMimeType:"application/json"}}, {
+    modelId:"gemini-3.8-flash",task:"extraction",logger:null,fetch:async(_url,init)=>{body=JSON.parse(init.body);return googleSuccess('{"ok":true}');}
+  });
+  assert.equal(body.generationConfig.responseMimeType,"application/json");
+});
+test("Groq extraction request enables JSON object response format", async () => {
+  let body;
+  await chat({GROQ_API_KEY:"r",GROQ_ZDR_CONFIRMED:"true"}, {system:"extract",messages:[{role:"user",content:"JSON please"}],generationConfig:{maxOutputTokens:2048,responseMimeType:"application/json"}}, {
+    modelId:"openai/gpt-oss-20b",task:"extraction",logger:null,fetch:async(_url,init)=>{body=JSON.parse(init.body);return openAiSuccess('{"ok":true}');}
+  });
+  assert.deepEqual(body.response_format,{type:"json_object"});
+});
