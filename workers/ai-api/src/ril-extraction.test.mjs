@@ -154,9 +154,9 @@ test("rejects insufficient-evidence labels on persisted candidates", () => {
 
 test("router selected-model error with safe provider reason is identified for diagnostics before generic code handling", () => {
   const error = Object.assign(new Error("selected_model_request_failed"), {
-    code: "selected_model_failed", safeReason: "http_403:PERMISSION_DENIED:API key rejected",
+    code: "selected_model_failed", safeReason: "http_403:PERMISSION_DENIED:API_key_rejected",
   });
-  assert.equal(getRilProviderFailureDiagnostic(error), "http_403:PERMISSION_DENIED:API key rejected");
+  assert.equal(getRilProviderFailureDiagnostic(error), "http_403:PERMISSION_DENIED:API_key_rejected");
 });
 test("provider diagnostic helper rejects unsafe text and does not mistake validation errors for provider failures", () => {
   assert.equal(getRilProviderFailureDiagnostic(Object.assign(new Error("bad"), { code: "ril_output_invalid_json" })), null);
