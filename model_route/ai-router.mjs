@@ -288,7 +288,7 @@ export async function chat(env, input, options = {}) {
         markCooldown(key, reason);
         skipped.push({ model: candidate.model, account: account.alias, reason });
         logFailure(logger, candidate.provider, candidate.model, account, reason);
-        if (manual && account === accounts.at(-1)) throw Object.assign(new Error(reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited_retry_later" : "selected_model_request_failed"), { code: reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited" : "selected_model_failed" });
+        if (manual && account === accounts.at(-1)) throw Object.assign(new Error(reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited_retry_later" : "selected_model_request_failed"), { code: reason === "http_429" || reason === "http_408" || reason === "timeout" ? "selected_model_rate_limited" : "selected_model_failed", safeReason: reason });
       }
     }
   }
