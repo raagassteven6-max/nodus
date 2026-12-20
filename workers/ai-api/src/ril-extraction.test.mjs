@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions } from "./ril-extraction.mjs";
+import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, getRilProviderFailureDiagnostic } from "./ril-extraction.mjs";
 
 const chunkA = {
   id: "a1000000-0000-4000-8000-000000000001",
@@ -149,4 +149,16 @@ test("rejects insufficient-evidence labels on persisted candidates", () => {
   const data = candidate();
   data.claims[0].classification = "INSUFFICIENT_EVIDENCE";
   assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_invalid_classification/);
+});
+
+
+test("router selected-model error with safe provider reason is identified for diagnostics before generic code handling", () => {
+  const error = Object.assign(new Error("selected_model_request_failed"), {
+    code: "selected_model_failed", safeReason: "http_403:PERMISSION_DENIED:API_key_rejected",
+  });
+  assert.equal(getRilProviderFailureDiagnostic(error), "http_403:PERMISSION_DENIED:API_key_rejected");
+});
+test("provider diagnostic helper rejects unsafe text and does not mistake validation errors for provider failures", () => {
+  assert.equal(getRilProviderFailureDiagnostic(Object.assign(new Error("bad"), { code: "ril_output_invalid_json" })), null);
+  assert.equal(getRilProviderFailureDiagnostic(Object.assign(new Error("bad"), { safeReason: "provider response with secret=abc" })), "provider_request_failed");
 });

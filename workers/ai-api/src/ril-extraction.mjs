@@ -221,3 +221,11 @@ export async function runRilExtractionBatches({batches,renewLease,generate}) {
   }
   return {extracted:mergeRilExtractionBatches(results),providerRuns,aggregateOutputChars:outputChars};
 }
+
+
+// Router provider failures carry a safe provider response separately from the
+// stable public code. Detect them before generic coded validation errors.
+export function getRilProviderFailureDiagnostic(error) {
+  if (typeof error?.safeReason !== "string") return null;
+  return /^[A-Z0-9_.:#-]{1,180}$/i.test(error.safeReason) ? error.safeReason : "provider_request_failed";
+}
