@@ -295,8 +295,9 @@ test("Google extraction request sends JSON MIME type to provider", async () => {
 });
 test("Groq extraction request enables JSON object response format on an isolated account/model", async () => {
   let body;
-  await chat({GROQ_API_KEY_2:"r",GROQ_ZDR_CONFIRMED:"true"}, {system:"extract",messages:[{role:"user",content:"JSON please"}],generationConfig:{maxOutputTokens:2048,responseMimeType:"application/json"}}, {
+  await chat({GROQ_API_KEY_2:"r",GROQ_ZDR_CONFIRMED:"true"}, {system:"extract",messages:[{role:"user",content:"JSON please"}],generationConfig:{maxOutputTokens:8192,responseMimeType:"application/json"}}, {
     modelId:"openai/gpt-oss-20b",groqAccountId:"GQ-KEY2",task:"extraction",logger:null,fetch:async(_url,init)=>{body=JSON.parse(init.body);return openAiSuccess('{"ok":true}');}
   });
   assert.deepEqual(body.response_format,{type:"json_object"});
+  assert.equal(body.max_tokens,8192);
 });
