@@ -213,10 +213,24 @@ export async function runRilExtractionBatches({batches,renewLease,generate}) {
   const results=[],providerRuns=[];let outputChars=0;
   for(let i=0;i<batches.length;i++){
     if(i>0){const renewed=await renewLease();if(renewed!==true)batchFail("ril_extraction_lease_lost");}
-    const generated=await generate(batches[i]);
+    let generated=await generate(batches[i],{retry:false});
     if(!generated||typeof generated.text!=="string")batchFail("ril_provider_output_invalid");
+    let validated;
+    try {
+      validated=validateRilExtractionText(generated.text,batches[i]);
+    } catch(error) {
+      // A single format-only retry is permitted for malformed/invalid model output.
+      // The same selected provider/model/account and source batch are retained.
+      if(!["ril_output_invalid_json","ril_output_invalid_shape","ril_output_size_invalid"].includes(error?.code))throw error;
+      generated=await generate(batches[i],{retry:true,validationCode:error.code});
+      if(!generated||typeof generated.text!=="string")batchFail("ril_provider_output_invalid");
+      try { validated=validateRilExtractionText(generated.text,batches[i]); }
+      catch(retryError) {
+        batchFail(retryError?.code==="ril_output_invalid_json"?"ril_output_invalid_json_after_retry":retryError?.code??"ril_output_invalid_after_retry");
+      }
+    }
     outputChars+=generated.text.length;if(outputChars>360000)batchFail("ril_global_output_budget_exceeded");
-    results.push(validateRilExtractionText(generated.text,batches[i]));
+    results.push(validated);
     providerRuns.push({provider:generated.provider,model:generated.model});
   }
   return {extracted:mergeRilExtractionBatches(results),providerRuns,aggregateOutputChars:outputChars};

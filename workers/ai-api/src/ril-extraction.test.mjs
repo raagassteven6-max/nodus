@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, getRilProviderFailureDiagnostic } from "./ril-extraction.mjs";
+import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, getRilProviderFailureDiagnostic, runRilExtractionBatches } from "./ril-extraction.mjs";
 
 const chunkA = {
   id: "a1000000-0000-4000-8000-000000000001",
@@ -161,4 +161,30 @@ test("router selected-model error with safe provider reason is identified for di
 test("provider diagnostic helper rejects unsafe text and does not mistake validation errors for provider failures", () => {
   assert.equal(getRilProviderFailureDiagnostic(Object.assign(new Error("bad"), { code: "ril_output_invalid_json" })), null);
   assert.equal(getRilProviderFailureDiagnostic(Object.assign(new Error("bad"), { safeReason: "provider response with secret=abc" })), "provider_request_failed");
+});
+
+
+test("retries one malformed JSON batch once and validates the retry against exact source evidence", async () => {
+  let calls=0;
+  const result=await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async(_batch,opts)=>{
+    calls++;
+    assert.equal(opts.retry,calls===2);
+    return {text:calls===1?"not json":JSON.stringify(candidate()),provider:"google",model:"gemini-test"};
+  }});
+  assert.equal(calls,2);
+  assert.equal(result.extracted.entities[0].name,"Hedeki");
+});
+test("does not retry grounding/schema validation failures", async () => {
+  let calls=0;
+  await assert.rejects(runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async()=>{
+    calls++;const data=candidate();data.entities[0].name="invented";return {text:JSON.stringify(data)};
+  }}),/ril_entity_name_not_in_evidence/);
+  assert.equal(calls,1);
+});
+test("fails with a distinct code after malformed JSON retry also fails", async () => {
+  let calls=0;
+  await assert.rejects(runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async()=>{
+    calls++;return {text:"still not JSON"};
+  }}),/ril_output_invalid_json_after_retry/);
+  assert.equal(calls,2);
 });
