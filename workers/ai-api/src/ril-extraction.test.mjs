@@ -176,11 +176,11 @@ test("retries one malformed JSON batch once and validates the retry against exac
   assert.equal(calls,2);
   assert.equal(result.extracted.entities[0].name,"Hedeki");
 });
-test("does not retry grounding/schema validation failures", async () => {
+test("does not retry non-recoverable schema validation failures", async () => {
   let calls=0;
   await assert.rejects(runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async()=>{
-    calls++;const data=candidate();data.entities[0].name="invented";return {text:JSON.stringify(data)};
-  }}),/ril_entity_name_not_in_evidence/);
+    calls++;const data=candidate();data.relationships=[{key:"r1",sourceEntityKey:"missing",targetEntityKey:"e1",type:"relates",description:null,temporalExpression:null,classification:"SOURCE_ESTABLISHED",aiReasoning:null,limitations:null,suggestedAction:"Review evidence",confidenceClass:"direct",evidence:[{chunkId:chunkA.id,kind:"supports",excerpt:"Hedeki"}]}];return {text:JSON.stringify(data)};
+  }}),/ril_relationship_endpoint_invalid/);
   assert.equal(calls,1);
 });
 test("fails with a distinct code after malformed JSON retry also fails", async () => {
@@ -233,4 +233,26 @@ test("accepts 10 claims in one provider batch and rejects the 11th to prevent pe
   assert.equal(validateRilExtractionText(JSON.stringify(data), [chunkA]).claims.length, 10);
   data.claims.push({ ...data.claims[0], key: "claim10" });
   assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_claim_limit_exceeded/);
+});
+
+
+test("retries entity name grounding failures once with validation feedback", async () => {
+  let calls=0;
+  const result=await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async(_batch,opts)=>{
+    calls++;
+    if(calls===1){const data=candidate();data.entities[0].name="The Unknown King";return {text:JSON.stringify(data)};}
+    assert.equal(opts.retry,true);assert.equal(opts.validationCode,"ril_entity_name_not_in_evidence");
+    return {text:JSON.stringify(candidate()),provider:"google",model:"gemini-test"};
+  }});
+  assert.equal(calls,2);assert.equal(result.extracted.entities[0].name,"Hedeki");
+});
+test("retries relationship count overflow once with strict candidate limit feedback", async () => {
+  let calls=0;
+  const result=await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async(_batch,opts)=>{
+    calls++;
+    if(calls===1){const data=candidate();data.relationships=Array.from({length:21},(_,i)=>({key:"r"+i}));return {text:JSON.stringify(data)};}
+    assert.equal(opts.retry,true);assert.equal(opts.validationCode,"ril_relationship_limit_exceeded");
+    return {text:JSON.stringify(candidate()),provider:"google",model:"gemini-test"};
+  }});
+  assert.equal(calls,2);assert.equal(result.extracted.relationships.length,0);
 });

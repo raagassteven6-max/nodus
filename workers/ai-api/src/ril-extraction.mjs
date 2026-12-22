@@ -76,7 +76,7 @@ export function buildRilExtractionPrompt(chunks) {
     "Each candidate must include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. Inference requires reasoning and exact source evidence.",
     "Every entity, claim, and relationship must have at least one evidence item with an exact verbatim excerpt from one supplied chunk.",
     "STRICT OUTPUT BUDGET: return no more than 20 entities, 10 claims, 20 relationships, and 20 unresolved items in this single response. Prioritize the strongest, most distinct candidates; do not exceed these counts. If more candidates exist, omit lower-priority ones rather than exceeding the limits.",
-    "Entity names and aliases, claim text, temporal expressions, and any descriptions must be verbatim text contained in the cited excerpt. Do not paraphrase claim text; use null for optional descriptions when no exact wording is present.",
+    "Entity names and aliases must be exact, contiguous, case-insensitive strings found inside their own evidence excerpt; do not normalize, expand, title, infer, or paraphrase a name. If a full name is not present in the excerpt, use a shorter exact mention or omit that entity. Claim text, temporal expressions, and descriptions must also be verbatim text in cited evidence. Do not paraphrase claim text; use null for optional descriptions when no exact wording is present.",
     "Each evidence item must use the exact chunkId provided. Never fabricate IDs or quotations.",
     "Use evidence kinds: entity mention/context; claim supports/challenges/context; relationship supports/context.",
     "Relationship type must be a verb or phrase present in its cited excerpt (underscores may replace spaces).",
@@ -213,27 +213,43 @@ function splitProviderBatch(batch){if(!Array.isArray(batch)||batch.length<2)retu
 export async function runRilExtractionBatches({batches,renewLease,generate}) {
   if(!Array.isArray(batches)||!batches.length||batches.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");
   const queue=batches.slice(),results=[],providerRuns=[];let outputChars=0,providerCalls=0;
+  const retryableValidation = new Set(["ril_output_invalid_json","ril_output_invalid_shape","ril_output_size_invalid","ril_entity_name_not_in_evidence","ril_entity_description_not_in_evidence","ril_entity_alias_not_in_evidence","ril_relationship_limit_exceeded"]);
   while(queue.length){
     const batch=queue.shift();
     if(providerCalls>0){const renewed=await renewLease();if(renewed!==true)batchFail("ril_extraction_lease_lost");}
     let generated;
-    try{providerCalls++;generated=await generate(batch,{retry:false});}
-    catch(error){
-      const split=providerPayloadTooLarge(error)?splitProviderBatch(batch):null;
-      if(split&&queue.length+results.length+split.length<=RIL_MAX_SPLIT_BATCHES){queue.unshift(...split);continue;}
+    try {
+      providerCalls++;
+      generated=await generate(batch,{retry:false});
+    } catch(error) {
+      if(providerPayloadTooLarge(error)){
+        const split=splitProviderBatch(batch);
+        if(!split)throw error;
+        queue.unshift(...split);
+        if(results.length+queue.length>RIL_MAX_SPLIT_BATCHES)batchFail("ril_global_batch_budget_exceeded");
+        continue;
+      }
       throw error;
     }
     if(!generated||typeof generated.text!=="string")batchFail("ril_provider_output_invalid");
     let validated;
-    try{validated=validateRilExtractionText(generated.text,batch);}
-    catch(error){
-      if(!["ril_output_invalid_json","ril_output_invalid_shape","ril_output_size_invalid"].includes(error?.code))throw error;
-      providerCalls++;generated=await generate(batch,{retry:true,validationCode:error.code});
+    try {
+      validated=validateRilExtractionText(generated.text,batch);
+    } catch(error) {
+      if(!retryableValidation.has(error?.code))throw error;
+      const renewed=await renewLease();
+      if(renewed!==true)batchFail("ril_extraction_lease_lost");
+      providerCalls++;
+      generated=await generate(batch,{retry:true,validationCode:error.code});
       if(!generated||typeof generated.text!=="string")batchFail("ril_provider_output_invalid");
-      try{validated=validateRilExtractionText(generated.text,batch);}
-      catch(retryError){batchFail(retryError?.code==="ril_output_invalid_json"?"ril_output_invalid_json_after_retry":retryError?.code??"ril_output_invalid_after_retry");}
+      try {
+        validated=validateRilExtractionText(generated.text,batch);
+      } catch(retryError) {
+        batchFail(retryError?.code==="ril_output_invalid_json"?"ril_output_invalid_json_after_retry":retryError?.code??"ril_output_invalid_after_retry");
+      }
     }
-    outputChars+=generated.text.length;if(outputChars>360000)batchFail("ril_global_output_budget_exceeded");
+    outputChars+=generated.text.length;
+    if(outputChars>360000)batchFail("ril_global_output_budget_exceeded");
     results.push(validated);providerRuns.push({provider:generated.provider,model:generated.model});
     if(results.length+queue.length>RIL_MAX_SPLIT_BATCHES)batchFail("ril_global_batch_budget_exceeded");
   }
