@@ -90,7 +90,9 @@ function normalizeModelEvidence(parsed, sourceChunks) {
       if (!evidence.length) return [];
       item.evidence = evidence;
       const firstExcerpt = evidence.map((entry) => entry.excerpt).join(" ").toLocaleLowerCase();
-      const interpreted = [item.name, item.text, item.type, item.description, ...(item.aliases ?? [])]
+      const interpretedValues = [item.name, item.text, item.description, ...(Array.isArray(item.aliases) ? item.aliases : [])];
+      if (field === "relationships") interpretedValues.push(item.type);
+      const interpreted = interpretedValues
         .filter((value) => typeof value === "string" && value.trim())
         .some((value) => !firstExcerpt.includes(value.toLocaleLowerCase().replace(/\s+/g, " ").trim()));
       if (interpreted && item.classification === "SOURCE_ESTABLISHED") {
@@ -101,7 +103,10 @@ function normalizeModelEvidence(parsed, sourceChunks) {
       return [item];
     });
   }
-  parsed.unresolved = Array.isArray(parsed.unresolved) ? parsed.unresolved : [];
+  parsed.entities = parsed.entities.slice(0, 20);
+  parsed.claims = parsed.claims.slice(0, 10);
+  parsed.relationships = parsed.relationships.slice(0, 20);
+  parsed.unresolved = (Array.isArray(parsed.unresolved) ? parsed.unresolved : []).slice(0, 20);
   return parsed;
 }
 function validateEvidence(items, chunks, allowedKinds, code) {
@@ -151,7 +156,7 @@ export function buildRilExtractionPrompt(chunks) {
     "Extract AI-inferred claims and suggested connections as clearly classified review candidates; do not present them as source-established facts. Put insufficient-evidence points and unresolved ambiguity in unresolved[].",
     "Each candidate must include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. Inference requires reasoning and source chunk references.",
     "Every candidate must reference one or more supplied chunkIds. Evidence excerpts are optional: if you provide one, copy it accurately, but do not spend effort reconstructing exact quotations. The backend will attach an exact source excerpt from the referenced chunk.",
-    "STRICT OUTPUT BUDGET: return no more than 20 entities, 10 claims, 20 relationships, and 20 unresolved items in this single response. Prioritize the strongest, most distinct candidates; do not exceed these counts. If more candidates exist, omit lower-priority ones rather than exceeding the limits.",
+    "Prioritize the strongest, most distinct candidates. The backend will safely cap stored output at 20 entities, 10 claims, 20 relationships, and 20 unresolved items; do not omit useful analysis merely to manage those limits.",
     "Interpret the source in clear, useful language. Entity names, aliases, descriptions, claim text, relationship descriptions, and temporal summaries may be normalized or paraphrased when that is the best interpretation. Clearly classify interpretation as AI_INFERRED or AI_SUGGESTED_CONNECTION, explain the reasoning, and state limitations. Do not present unsupported interpretation as an established source fact.",
     "Use only chunkIds that appear in the supplied passages. Do not generate entity, claim, or relationship keys; use short local labels only when needed to connect candidates, and the backend will replace them.",
     "Use evidence kinds: entity mention/context; claim supports/challenges/context; relationship supports/context.",
@@ -288,7 +293,7 @@ function splitProviderBatch(batch){if(!Array.isArray(batch)||batch.length<2)retu
 export async function runRilExtractionBatches({batches,renewLease,generate}) {
   if(!Array.isArray(batches)||!batches.length||batches.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");
   const queue=batches.slice(),results=[],providerRuns=[];let outputChars=0,providerCalls=0;
-  const retryableValidation = new Set(["ril_output_invalid_json","ril_output_invalid_shape","ril_output_size_invalid","ril_entity_name_not_in_evidence","ril_entity_description_not_in_evidence","ril_entity_alias_not_in_evidence","ril_relationship_limit_exceeded"]);
+  const retryableValidation = new Set(["ril_output_invalid_json","ril_output_invalid_shape","ril_output_size_invalid"]);
   while(queue.length){
     const batch=queue.shift();
     if(providerCalls>0){const renewed=await renewLease();if(renewed!==true)batchFail("ril_extraction_lease_lost");}
