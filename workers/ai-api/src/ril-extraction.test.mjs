@@ -234,3 +234,25 @@ test("accepts 10 claims in one provider batch and rejects the 11th to prevent pe
   data.claims.push({ ...data.claims[0], key: "claim10" });
   assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_claim_limit_exceeded/);
 });
+
+
+test("retries entity name grounding failures once with validation feedback", async () => {
+  let calls=0;
+  const result=await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async(_batch,opts)=>{
+    calls++;
+    if(calls===1){const data=candidate();data.entities[0].name="The Unknown King";return {text:JSON.stringify(data)};}
+    assert.equal(opts.retry,true);assert.equal(opts.validationCode,"ril_entity_name_not_in_evidence");
+    return {text:JSON.stringify(candidate()),provider:"google",model:"gemini-test"};
+  }});
+  assert.equal(calls,2);assert.equal(result.extracted.entities[0].name,"Hedeki");
+});
+test("retries relationship count overflow once with strict candidate limit feedback", async () => {
+  let calls=0;
+  const result=await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async(_batch,opts)=>{
+    calls++;
+    if(calls===1){const data=candidate();data.relationships=Array.from({length:21},(_,i)=>({key:"r"+i}));return {text:JSON.stringify(data)};}
+    assert.equal(opts.retry,true);assert.equal(opts.validationCode,"ril_relationship_limit_exceeded");
+    return {text:JSON.stringify(candidate()),provider:"google",model:"gemini-test"};
+  }});
+  assert.equal(calls,2);assert.equal(result.extracted.relationships.length,0);
+});
