@@ -178,7 +178,7 @@ test("router selected-model error with safe provider reason is identified for di
   const error = Object.assign(new Error("selected_model_request_failed"), {
     code: "selected_model_failed", safeReason: "http_403:PERMISSION_DENIED:API_key_rejected",
   });
-  assert.equal(getRilProviderFailureDiagnostic(error), "http_403:PERMISSION_DENIED:API_key_rejected");
+  assert.equal(getRilProviderFailureDiagnostic(error), "http_403:PERMISSION_DENIED");
 });
 test("provider diagnostic helper rejects unsafe text and does not mistake validation errors for provider failures", () => {
   assert.equal(getRilProviderFailureDiagnostic(Object.assign(new Error("bad"), { code: "ril_output_invalid_json" })), null);
