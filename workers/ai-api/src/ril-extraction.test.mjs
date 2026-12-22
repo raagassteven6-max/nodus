@@ -164,10 +164,13 @@ test("accepts grounded AI inference with reasoning and review action", () => {
   assert.equal(result.claims[0].classification, "AI_INFERRED");
   assert.equal(result.claims[0].aiReasoning, data.claims[0].aiReasoning);
 });
-test("rejects insufficient-evidence labels on persisted candidates", () => {
+test("moves insufficient-evidence candidates into the unresolved review list", () => {
   const data = candidate();
   data.claims[0].classification = "INSUFFICIENT_EVIDENCE";
-  assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_invalid_classification/);
+  const result = validateRilExtractionText(JSON.stringify(data), [chunkA]);
+  assert.equal(result.claims.length, 0);
+  assert.equal(result.unresolved.length, 1);
+  assert.equal(result.unresolved[0].classification, "INSUFFICIENT_EVIDENCE");
 });
 
 
