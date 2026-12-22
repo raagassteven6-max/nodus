@@ -103,7 +103,7 @@ function normalizeModelEvidence(parsed, sourceChunks) {
       if (!CONFIDENCE.has(item.confidenceClass)) item.confidenceClass = "tentative";
       if (typeof item.suggestedAction !== "string" || !item.suggestedAction.trim()) item.suggestedAction = "Review cited source evidence";
       const firstExcerpt = evidence.map((entry) => entry.excerpt).join(" ").toLocaleLowerCase();
-      const interpretedValues = [item.name, item.text, item.description, ...(Array.isArray(item.aliases) ? item.aliases : [])];
+      const interpretedValues = [item.name, item.text, item.description, item.temporalExpression, ...(Array.isArray(item.aliases) ? item.aliases : [])];
       if (field === "relationships") interpretedValues.push(item.type);
       const interpreted = interpretedValues
         .filter((value) => typeof value === "string" && value.trim())
@@ -167,7 +167,7 @@ export function buildRilExtractionPrompt(chunks) {
     "Do not invent biographies, motives, dates, causal claims, or identities. Preserve uncertainty and conflicting evidence.",
     "Do not infer that two names refer to the same person. Keep ambiguous identities separate.",
     "Extract AI-inferred claims and suggested connections as clearly classified review candidates; do not present them as source-established facts. Put insufficient-evidence points and unresolved ambiguity in unresolved[].",
-    "Each candidate must include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. Inference requires reasoning and source chunk references.",
+    "When useful, include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. The backend fills safe defaults for omitted optional metadata.",
     "Every candidate must reference one or more supplied chunkIds. Evidence excerpts are optional: if you provide one, copy it accurately, but do not spend effort reconstructing exact quotations. The backend will attach an exact source excerpt from the referenced chunk.",
     "Prioritize the strongest, most distinct candidates. The backend will safely cap stored output at 20 entities, 10 claims, 20 relationships, and 20 unresolved items; do not omit useful analysis merely to manage those limits.",
     "Interpret the source in clear, useful language. Entity names, aliases, descriptions, claim text, relationship descriptions, and temporal summaries may be normalized or paraphrased when that is the best interpretation. Clearly classify interpretation as AI_INFERRED or AI_SUGGESTED_CONNECTION, explain the reasoning, and state limitations. Do not present unsupported interpretation as an established source fact.",
