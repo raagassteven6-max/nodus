@@ -79,7 +79,7 @@ function normalizeModelEvidence(parsed, sourceChunks) {
   for (const [field, kinds, anchor] of specs) {
     parsed[field] = (Array.isArray(parsed[field]) ? parsed[field] : []).flatMap((item) => {
       if (!item || typeof item !== "object") return [];
-      const raw = Array.isArray(item.evidence) ? item.evidence : [];
+      const raw = Array.isArray(item.evidence) ? item.evidence : (Array.isArray(item.chunkIds) ? item.chunkIds.map((chunkId) => ({ chunkId })) : []);
       for (const entry of raw) if (entry?.chunkId && !chunks.has(entry.chunkId)) fail("ril_evidence_chunk_out_of_scope");
       const evidence = raw.flatMap((entry) => {
         const chunk = chunks.get(entry?.chunkId);
@@ -89,17 +89,30 @@ function normalizeModelEvidence(parsed, sourceChunks) {
       }).slice(0, 5);
       if (!evidence.length) return [];
       item.evidence = evidence;
+      if (field === "entities" && (typeof item.name !== "string" || !item.name.trim())) return [];
+      if (field === "claims" && (typeof item.text !== "string" || !item.text.trim())) return [];
+      if (field === "relationships" && (!item.sourceEntityKey || !item.targetEntityKey)) return [];
+      if (field === "entities" && (typeof item.type !== "string" || !item.type.trim())) item.type = "concept";
+      if (field === "claims" && (typeof item.type !== "string" || !item.type.trim())) item.type = "general";
+      if (field === "relationships" && (typeof item.type !== "string" || !item.type.trim())) item.type = "related_to";
+      if (!Array.isArray(item.aliases)) item.aliases = [];
+      if (typeof item.description !== "string") item.description = null;
+      if (typeof item.temporalExpression !== "string") item.temporalExpression = null;
+      if (typeof item.limitations !== "string") item.limitations = null;
+      if (!CLASSIFICATION.has(item.classification) || item.classification === "INSUFFICIENT_EVIDENCE") item.classification = "AI_INFERRED";
+      if (!CONFIDENCE.has(item.confidenceClass)) item.confidenceClass = "tentative";
+      if (typeof item.suggestedAction !== "string" || !item.suggestedAction.trim()) item.suggestedAction = "Review cited source evidence";
       const firstExcerpt = evidence.map((entry) => entry.excerpt).join(" ").toLocaleLowerCase();
       const interpretedValues = [item.name, item.text, item.description, ...(Array.isArray(item.aliases) ? item.aliases : [])];
       if (field === "relationships") interpretedValues.push(item.type);
       const interpreted = interpretedValues
         .filter((value) => typeof value === "string" && value.trim())
         .some((value) => !firstExcerpt.includes(value.toLocaleLowerCase().replace(/\s+/g, " ").trim()));
-      if (interpreted && item.classification === "SOURCE_ESTABLISHED") {
-        item.classification = "AI_INFERRED";
-        item.aiReasoning = item.aiReasoning || "The model interpreted the cited source passage; this wording is not a verbatim source statement.";
-        item.limitations = item.limitations || "Interpretation should be reviewed against the cited source passage.";
+      if (interpreted && item.classification === "SOURCE_ESTABLISHED") item.classification = "AI_INFERRED";
+      if (item.classification !== "SOURCE_ESTABLISHED" && (typeof item.aiReasoning !== "string" || !item.aiReasoning.trim())) {
+        item.aiReasoning = "The model interpreted the cited source passage; review this candidate against the referenced source.";
       }
+      if (item.classification !== "SOURCE_ESTABLISHED" && !item.limitations) item.limitations = "Interpretation should be reviewed against the cited source passage.";
       return [item];
     });
   }
