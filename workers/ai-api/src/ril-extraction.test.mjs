@@ -54,10 +54,11 @@ test("accepts corroboration only when evidence comes from distinct documents", (
   const result = validateRilExtractionText(JSON.stringify(data), [chunkA, chunkB]);
   assert.equal(result.claims[0].confidenceClass, "corroborated");
 });
-test("rejects dangling entity references in claims and relationships", () => {
+test("clears an unresolved model entity reference without failing the whole extraction", () => {
   const data = candidate();
   data.claims[0].subjectEntityKey = "missing";
-  assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_claim_subject_unknown/);
+  const result = validateRilExtractionText(JSON.stringify(data), [chunkA]);
+  assert.equal(result.claims[0].subjectEntityKey, null);
 });
 test("rejects malformed JSON and excessive candidate arrays", () => {
   assert.throws(() => validateRilExtractionText("not json", [chunkA]), /ril_output_invalid_json/);
@@ -126,7 +127,7 @@ test("accepts a relationship only when its endpoints and predicate are source-gr
   const result = validateRilExtractionText(JSON.stringify(data), [chunkA]);
   assert.equal(result.relationships[0].type, "founded");
 });
-test("rejects a relationship predicate absent from its cited source", () => {
+test("keeps a paraphrased relationship predicate as a classified inference", () => {
   const data = candidate();
   data.entities.push({
     key: "guild", name: "guild", type: "organization", description: null, aliases: [], classification: "SOURCE_ESTABLISHED", aiReasoning: null, limitations: null, suggestedAction: "Review evidence",
@@ -138,7 +139,9 @@ test("rejects a relationship predicate absent from its cited source", () => {
     description: null, temporalExpression: null, classification: "SOURCE_ESTABLISHED", aiReasoning: null, limitations: null, suggestedAction: "Review evidence", confidenceClass: "direct",
     evidence: [{ chunkId: chunkA.id, kind: "supports", excerpt: "The first hunter founded the guild" }],
   });
-  assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_relationship_type_not_in_evidence/);
+  const result = validateRilExtractionText(JSON.stringify(data), [chunkA]);
+  assert.equal(result.relationships[0].type, "controlled");
+  assert.equal(result.relationships[0].classification, "AI_INFERRED");
 });
 
 test("rejects inferred candidates without explicit AI reasoning", () => {
@@ -186,11 +189,11 @@ test("retries one malformed JSON batch once and validates the retry against exac
   assert.equal(calls,2);
   assert.equal(result.extracted.entities[0].name,"Hedeki");
 });
-test("does not retry non-recoverable schema validation failures", async () => {
+test("does not retry a genuinely malformed required field", async () => {
   let calls=0;
   await assert.rejects(runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async()=>{
-    calls++;const data=candidate();data.relationships=[{key:"r1",sourceEntityKey:"missing",targetEntityKey:"e1",type:"relates",description:null,temporalExpression:null,classification:"SOURCE_ESTABLISHED",aiReasoning:null,limitations:null,suggestedAction:"Review evidence",confidenceClass:"direct",evidence:[{chunkId:chunkA.id,kind:"supports",excerpt:"Hedeki"}]}];return {text:JSON.stringify(data)};
-  }}),/ril_relationship_endpoint_invalid/);
+    calls++;const data=candidate();data.entities[0].name="";return {text:JSON.stringify(data)};
+  }}),/ril_entity_name_invalid/);
   assert.equal(calls,1);
 });
 test("fails with a distinct code after malformed JSON retry also fails", async () => {
@@ -246,23 +249,20 @@ test("accepts 10 claims in one provider batch and rejects the 11th to prevent pe
 });
 
 
-test("retries entity name grounding failures once with validation feedback", async () => {
+test("does not retry an interpretable entity name; it retains it as an inference", async () => {
   let calls=0;
-  const result=await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async(_batch,opts)=>{
-    calls++;
-    if(calls===1){const data=candidate();data.entities[0].name="The Unknown King";return {text:JSON.stringify(data)};}
-    assert.equal(opts.retry,true);assert.equal(opts.validationCode,"ril_entity_name_not_in_evidence");
-    return {text:JSON.stringify(candidate()),provider:"google",model:"gemini-test"};
+  const result=await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async()=>{
+    calls++;const data=candidate();data.entities[0].name="The Unknown King";return {text:JSON.stringify(data),provider:"google",model:"gemini-test"};
   }});
-  assert.equal(calls,2);assert.equal(result.extracted.entities[0].name,"Hedeki");
+  assert.equal(calls,1);assert.equal(result.extracted.entities[0].name,"The Unknown King");
+  assert.equal(result.extracted.entities[0].classification,"AI_INFERRED");
 });
-test("retries relationship count overflow once with strict candidate limit feedback", async () => {
+test("caps excessive model relationship output without retrying or failing extraction", async () => {
   let calls=0;
-  const result=await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async(_batch,opts)=>{
-    calls++;
-    if(calls===1){const data=candidate();data.relationships=Array.from({length:21},(_,i)=>({key:"r"+i}));return {text:JSON.stringify(data)};}
-    assert.equal(opts.retry,true);assert.equal(opts.validationCode,"ril_relationship_limit_exceeded");
-    return {text:JSON.stringify(candidate()),provider:"google",model:"gemini-test"};
+  const result=await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async()=>{
+    calls++;const data=candidate();data.entities.push({key:"guild",name:"guild",type:"organization",description:null,aliases:[],classification:"SOURCE_ESTABLISHED",aiReasoning:null,limitations:null,suggestedAction:"Review",confidenceClass:"direct",evidence:[{chunkId:chunkA.id,kind:"mention",excerpt:"The guild"}]});
+    data.relationships=Array.from({length:21},(_,i)=>({key:"r"+i,sourceEntityKey:"hed",targetEntityKey:"guild",type:"founded",description:null,temporalExpression:null,classification:"SOURCE_ESTABLISHED",aiReasoning:null,limitations:null,suggestedAction:"Review",confidenceClass:"direct",evidence:[{chunkId:chunkA.id,kind:"supports",excerpt:"The first hunter founded the guild."}]}));
+    return {text:JSON.stringify(data),provider:"google",model:"gemini-test"};
   }});
-  assert.equal(calls,2);assert.equal(result.extracted.relationships.length,0);
+  assert.equal(calls,1);assert.equal(result.extracted.relationships.length,20);
 });
