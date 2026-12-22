@@ -224,3 +224,11 @@ test("splits an oversized provider 413 batch and revalidates each smaller batch"
   ]);
   assert.deepEqual(result.extracted, { entities: [], claims: [], relationships: [], unresolved: [] });
 });
+
+
+test("accepts 10 claims in one provider batch and rejects the 11th to prevent per-batch claim ceiling failures", () => {
+  const data = candidate({ claims: Array.from({ length: 10 }, (_, i) => ({ ...candidate().claims[0], key: `claim${i}` })) });
+  assert.equal(validateRilExtractionText(JSON.stringify(data), [chunkA]).claims.length, 10);
+  data.claims.push({ ...data.claims[0], key: "claim10" });
+  assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_claim_limit_exceeded/);
+});
