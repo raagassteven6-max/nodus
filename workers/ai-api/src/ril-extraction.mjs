@@ -75,6 +75,7 @@ export function buildRilExtractionPrompt(chunks) {
     "Extract AI-inferred claims and suggested connections as clearly classified review candidates; do not present them as source-established facts. Put insufficient-evidence points and unresolved ambiguity in unresolved[].",
     "Each candidate must include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. Inference requires reasoning and exact source evidence.",
     "Every entity, claim, and relationship must have at least one evidence item with an exact verbatim excerpt from one supplied chunk.",
+    "STRICT OUTPUT BUDGET: return no more than 20 entities, 10 claims, 20 relationships, and 20 unresolved items in this single response. Prioritize the strongest, most distinct candidates; do not exceed these counts. If more candidates exist, omit lower-priority ones rather than exceeding the limits.",
     "Entity names and aliases, claim text, temporal expressions, and any descriptions must be verbatim text contained in the cited excerpt. Do not paraphrase claim text; use null for optional descriptions when no exact wording is present.",
     "Each evidence item must use the exact chunkId provided. Never fabricate IDs or quotations.",
     "Use evidence kinds: entity mention/context; claim supports/challenges/context; relationship supports/context.",
