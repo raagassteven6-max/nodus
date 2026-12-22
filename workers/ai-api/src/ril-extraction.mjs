@@ -28,6 +28,108 @@ function uniqueKeys(items, code) {
   }
   return keys;
 }
+function selectEvidenceExcerpt(content, anchor, supplied) {
+  if (typeof supplied === "string" && supplied.trim() && content.includes(supplied.trim())) return supplied.trim().slice(0, 600);
+  const sentences = String(content ?? "").match(/[^.!?\n]+(?:[.!?]+|$)/g) ?? [];
+  const terms = String(anchor ?? "").toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+  let best = "", bestScore = -1;
+  for (const sentence of sentences) {
+    const candidate = sentence.trim();
+    if (!candidate) continue;
+    const lower = candidate.toLocaleLowerCase();
+    const score = terms.reduce((sum, term) => sum + (lower.includes(term) ? 1 : 0), 0);
+    if (score > bestScore) { best = candidate; bestScore = score; }
+  }
+  return (best || String(content ?? "").trim()).slice(0, 600);
+}
+function normalizeModelKeys(parsed) {
+  const keyMap = new Map(), nameMap = new Map();
+  const normalizeName = (value) => String(value ?? "").normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  parsed.entities = (Array.isArray(parsed.entities) ? parsed.entities : []).filter((item) => item && typeof item === "object" && !Array.isArray(item));
+  parsed.claims = (Array.isArray(parsed.claims) ? parsed.claims : []).filter((item) => item && typeof item === "object" && !Array.isArray(item));
+  parsed.relationships = (Array.isArray(parsed.relationships) ? parsed.relationships : []).filter((item) => item && typeof item === "object" && !Array.isArray(item));
+  for (const [index, item] of parsed.entities.entries()) {
+    const original = item?.key;
+    const key = `entity_${index + 1}`;
+    if (typeof original === "string" && original && !keyMap.has(original)) keyMap.set(original, key);
+    const name = normalizeName(item?.name);
+    if (name) nameMap.set(name, key);
+    item.key = key;
+  }
+  for (const [index, item] of parsed.claims.entries()) {
+    const original = item?.key;
+    item.key = `claim_${index + 1}`;
+    if (item.subjectEntityKey != null) item.subjectEntityKey = keyMap.get(String(item.subjectEntityKey)) ?? nameMap.get(normalizeName(item.subjectEntityName)) ?? null;
+  }
+  for (const [index, item] of parsed.relationships.entries()) {
+    item.key = `relationship_${index + 1}`;
+    item.sourceEntityKey = keyMap.get(String(item.sourceEntityKey ?? "")) ?? nameMap.get(normalizeName(item.sourceEntityName)) ?? null;
+    item.targetEntityKey = keyMap.get(String(item.targetEntityKey ?? "")) ?? nameMap.get(normalizeName(item.targetEntityName)) ?? null;
+  }
+  parsed.relationships = parsed.relationships.filter((item) => item.sourceEntityKey && item.targetEntityKey);
+  return parsed;
+}
+function normalizeModelEvidence(parsed, sourceChunks) {
+  const chunks = new Map(sourceChunks.map((chunk) => [chunk.id, chunk]));
+  parsed.unresolved = Array.isArray(parsed.unresolved) ? parsed.unresolved : [];
+  const specs = [
+    ["entities", ENTITY_EVIDENCE, (item) => item.name],
+    ["claims", CLAIM_EVIDENCE, (item) => item.text],
+    ["relationships", RELATIONSHIP_EVIDENCE, (item) => item.type],
+  ];
+  for (const [field, kinds, anchor] of specs) {
+    parsed[field] = (Array.isArray(parsed[field]) ? parsed[field] : []).flatMap((item) => {
+      if (!item || typeof item !== "object") return [];
+      const raw = Array.isArray(item.evidence) ? item.evidence : (Array.isArray(item.chunkIds) ? item.chunkIds.map((chunkId) => ({ chunkId })) : []);
+      for (const entry of raw) if (entry?.chunkId && !chunks.has(entry.chunkId)) fail("ril_evidence_chunk_out_of_scope");
+      const evidence = raw.flatMap((entry) => {
+        const chunk = chunks.get(entry?.chunkId);
+        if (!chunk) return [];
+        const kind = kinds.has(entry.kind) ? entry.kind : [...kinds][0];
+        return [{ chunkId: chunk.id, kind, excerpt: selectEvidenceExcerpt(chunk.content, anchor(item), entry.excerpt) }];
+      }).slice(0, 5);
+      if (!evidence.length) return [];
+      item.evidence = evidence;
+      if (field === "entities" && (typeof item.name !== "string" || !item.name.trim())) return [];
+      if (field === "claims" && (typeof item.text !== "string" || !item.text.trim())) return [];
+      if (field === "relationships" && (!item.sourceEntityKey || !item.targetEntityKey)) return [];
+      if (item.classification === "INSUFFICIENT_EVIDENCE") {
+        parsed.unresolved.push({ issue: item.issue || item.text || item.name || "Candidate needs additional evidence.", classification: "INSUFFICIENT_EVIDENCE", aiReasoning: item.aiReasoning ?? null, limitations: item.limitations ?? "The supplied passages do not establish this candidate.", suggestedAction: item.suggestedAction ?? "Find more evidence or defer.", chunkIds: evidence.map((entry) => entry.chunkId) });
+        return [];
+      }
+      if (field === "entities" && (typeof item.type !== "string" || !item.type.trim())) item.type = "concept";
+      if (field === "claims" && (typeof item.type !== "string" || !item.type.trim())) item.type = "general";
+      if (field === "relationships" && (typeof item.type !== "string" || !item.type.trim())) item.type = "related_to";
+      if (!Array.isArray(item.aliases)) item.aliases = [];
+      if (typeof item.description !== "string") item.description = null;
+      if (typeof item.temporalExpression !== "string") item.temporalExpression = null;
+      if (typeof item.limitations !== "string") item.limitations = null;
+      if (!CLASSIFICATION.has(item.classification) || item.classification === "INSUFFICIENT_EVIDENCE") item.classification = "AI_INFERRED";
+      if (!CONFIDENCE.has(item.confidenceClass)) item.confidenceClass = "tentative";
+      if (typeof item.suggestedAction !== "string" || !item.suggestedAction.trim()) item.suggestedAction = "Review cited source evidence";
+      const firstExcerpt = evidence.map((entry) => entry.excerpt).join(" ").toLocaleLowerCase();
+      const interpretedValues = [item.name, item.text, item.description, item.temporalExpression, ...(Array.isArray(item.aliases) ? item.aliases : [])];
+      if (field === "relationships") interpretedValues.push(item.type);
+      const interpreted = interpretedValues
+        .filter((value) => typeof value === "string" && value.trim())
+        .some((value) => !firstExcerpt.includes(value.toLocaleLowerCase().replace(/\s+/g, " ").trim()));
+      if (interpreted && item.classification === "SOURCE_ESTABLISHED") item.classification = "AI_INFERRED";
+      if (item.classification !== "SOURCE_ESTABLISHED" && (typeof item.aiReasoning !== "string" || !item.aiReasoning.trim())) {
+        item.aiReasoning = "The model interpreted the cited source passage; review this candidate against the referenced source.";
+      }
+      if (item.classification !== "SOURCE_ESTABLISHED" && !item.limitations) item.limitations = "Interpretation should be reviewed against the cited source passage.";
+      return [item];
+    });
+  }
+  const entityKeys = new Set(parsed.entities.map((item) => item.key));
+  parsed.claims = parsed.claims.map((item) => ({ ...item, subjectEntityKey: entityKeys.has(item.subjectEntityKey) ? item.subjectEntityKey : null }));
+  parsed.relationships = parsed.relationships.filter((item) => entityKeys.has(item.sourceEntityKey) && entityKeys.has(item.targetEntityKey));
+  parsed.entities = parsed.entities.slice(0, 20);
+  parsed.claims = parsed.claims.slice(0, 10);
+  parsed.relationships = parsed.relationships.slice(0, 20);
+  parsed.unresolved = parsed.unresolved.slice(0, 20);
+  return parsed;
+}
 function validateEvidence(items, chunks, allowedKinds, code) {
   const evidence = list(items, 5, code);
   if (!evidence.length) fail("ril_candidate_requires_evidence");
@@ -73,13 +175,13 @@ export function buildRilExtractionPrompt(chunks) {
     "Do not invent biographies, motives, dates, causal claims, or identities. Preserve uncertainty and conflicting evidence.",
     "Do not infer that two names refer to the same person. Keep ambiguous identities separate.",
     "Extract AI-inferred claims and suggested connections as clearly classified review candidates; do not present them as source-established facts. Put insufficient-evidence points and unresolved ambiguity in unresolved[].",
-    "Each candidate must include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. Inference requires reasoning and exact source evidence.",
-    "Every entity, claim, and relationship must have at least one evidence item with an exact verbatim excerpt from one supplied chunk.",
-    "STRICT OUTPUT BUDGET: return no more than 20 entities, 10 claims, 20 relationships, and 20 unresolved items in this single response. Prioritize the strongest, most distinct candidates; do not exceed these counts. If more candidates exist, omit lower-priority ones rather than exceeding the limits.",
-    "Entity names and aliases must be exact, contiguous, case-insensitive strings found inside their own evidence excerpt; do not normalize, expand, title, infer, or paraphrase a name. If a full name is not present in the excerpt, use a shorter exact mention or omit that entity. Claim text, temporal expressions, and descriptions must also be verbatim text in cited evidence. Do not paraphrase claim text; use null for optional descriptions when no exact wording is present.",
-    "Each evidence item must use the exact chunkId provided. Never fabricate IDs or quotations.",
+    "When useful, include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. The backend fills safe defaults for omitted optional metadata.",
+    "Every candidate must reference one or more supplied chunkIds. Evidence excerpts are optional: if you provide one, copy it accurately, but do not spend effort reconstructing exact quotations. The backend will attach an exact source excerpt from the referenced chunk.",
+    "Prioritize the strongest, most distinct candidates. The backend will safely cap stored output at 20 entities, 10 claims, 20 relationships, and 20 unresolved items; do not omit useful analysis merely to manage those limits.",
+    "Interpret the source in clear, useful language. Entity names, aliases, descriptions, claim text, relationship descriptions, and temporal summaries may be normalized or paraphrased when that is the best interpretation. Clearly classify interpretation as AI_INFERRED or AI_SUGGESTED_CONNECTION, explain the reasoning, and state limitations. Do not present unsupported interpretation as an established source fact.",
+    "Use only chunkIds that appear in the supplied passages. Do not generate entity, claim, or relationship keys; use short local labels only when needed to connect candidates, and the backend will replace them.",
     "Use evidence kinds: entity mention/context; claim supports/challenges/context; relationship supports/context.",
-    "Relationship type must be a verb or phrase present in its cited excerpt (underscores may replace spaces).",
+    "Relationship types may be concise interpretations; classify paraphrased or inferred relationship types as AI_INFERRED and explain the reasoning.",
     "Use confidenceClass only from direct, corroborated, tentative, unresolved. Corroborated requires evidence from at least two distinct documents.",
     "Return strict JSON only, with no Markdown fences or prose, using this exact shape:",
     JSON.stringify({
@@ -98,6 +200,7 @@ export function validateRilExtractionText(text, sourceChunks) {
   let parsed;
   try { parsed = JSON.parse(text); } catch { fail("ril_output_invalid_json"); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) fail("ril_output_invalid_shape");
+  parsed = normalizeModelEvidence(normalizeModelKeys(parsed), sourceChunks);
   const allowed = new Set(sourceChunks.map((chunk) => chunk.id));
   const chunks = new Map(sourceChunks.map((chunk) => [chunk.id, chunk]));
   if (allowed.size !== sourceChunks.length) fail("ril_source_set_invalid");
@@ -123,13 +226,13 @@ export function validateRilExtractionText(text, sourceChunks) {
     if (classification !== "SOURCE_ESTABLISHED" && !aiReasoning) fail("ril_inference_requires_reasoning");
     if (kind === "entity") {
       const name = boundedString(item.name, 240, "ril_entity_name_invalid");
-      mustAppearInEvidence(name, evidence, "ril_entity_name_not_in_evidence");
+
       return {
         key: item.key,
         name,
         type: boundedString(item.type, 80, "ril_entity_type_invalid"),
-        description: (() => { const value = boundedString(item.description, 4000, "ril_entity_description_invalid", { optional: true }); mustAppearInEvidence(value, evidence, "ril_entity_description_not_in_evidence"); return value; })(),
-        aliases: list(item.aliases ?? [], 12, "ril_entity_alias_limit_exceeded").map((alias) => { const value = boundedString(alias, 120, "ril_entity_alias_invalid"); mustAppearInEvidence(value, evidence, "ril_entity_alias_not_in_evidence"); return value; }),
+        description: boundedString(item.description, 4000, "ril_entity_description_invalid", { optional: true }),
+        aliases: list(item.aliases ?? [], 12, "ril_entity_alias_limit_exceeded").map((alias) => boundedString(alias, 120, "ril_entity_alias_invalid")),
         classification, aiReasoning, limitations, suggestedAction, confidenceClass, evidence,
       };
     }
@@ -139,8 +242,7 @@ export function validateRilExtractionText(text, sourceChunks) {
       const claimText = boundedString(item.text, 5000, "ril_claim_text_invalid");
       if (classification === "SOURCE_ESTABLISHED") mustAppearInEvidence(claimText, evidence, "ril_claim_text_not_in_evidence");
       const temporalExpression = boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true });
-      mustAppearInEvidence(temporalExpression, evidence, "ril_temporal_expression_not_in_evidence");
-      return {
+        return {
         key: item.key,
         text: claimText,
         type: boundedString(item.type, 80, "ril_claim_type_invalid"),
@@ -157,7 +259,6 @@ export function validateRilExtractionText(text, sourceChunks) {
     const description = boundedString(item.description, 3000, "ril_relationship_description_invalid", { optional: true });
     if (classification === "SOURCE_ESTABLISHED") mustAppearInEvidence(description, evidence, "ril_relationship_description_not_in_evidence");
     const temporalExpression = boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true });
-    mustAppearInEvidence(temporalExpression, evidence, "ril_temporal_expression_not_in_evidence");
     return {
       key: item.key,
       sourceEntityKey: item.sourceEntityKey,
@@ -213,7 +314,7 @@ function splitProviderBatch(batch){if(!Array.isArray(batch)||batch.length<2)retu
 export async function runRilExtractionBatches({batches,renewLease,generate}) {
   if(!Array.isArray(batches)||!batches.length||batches.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");
   const queue=batches.slice(),results=[],providerRuns=[];let outputChars=0,providerCalls=0;
-  const retryableValidation = new Set(["ril_output_invalid_json","ril_output_invalid_shape","ril_output_size_invalid","ril_entity_name_not_in_evidence","ril_entity_description_not_in_evidence","ril_entity_alias_not_in_evidence","ril_relationship_limit_exceeded"]);
+  const retryableValidation = new Set(["ril_output_invalid_json","ril_output_invalid_shape","ril_output_size_invalid"]);
   while(queue.length){
     const batch=queue.shift();
     if(providerCalls>0){const renewed=await renewLease();if(renewed!==true)batchFail("ril_extraction_lease_lost");}
