@@ -28,6 +28,77 @@ function uniqueKeys(items, code) {
   }
   return keys;
 }
+function selectEvidenceExcerpt(content, anchor, supplied) {
+  if (typeof supplied === "string" && supplied.trim() && content.includes(supplied.trim())) return supplied.trim().slice(0, 600);
+  const sentences = String(content ?? "").match(/[^.!?\\n]+(?:[.!?]+|$)/g) ?? [];
+  const terms = String(anchor ?? "").toLocaleLowerCase().match(/[\\p{L}\\p{N}]{3,}/gu) ?? [];
+  let best = "", bestScore = -1;
+  for (const sentence of sentences) {
+    const candidate = sentence.trim();
+    if (!candidate) continue;
+    const lower = candidate.toLocaleLowerCase();
+    const score = terms.reduce((sum, term) => sum + (lower.includes(term) ? 1 : 0), 0);
+    if (score > bestScore) { best = candidate; bestScore = score; }
+  }
+  return (best || String(content ?? "").trim()).slice(0, 600);
+}
+function normalizeModelKeys(parsed) {
+  const keyMap = new Map(), nameMap = new Map();
+  const normalizeName = (value) => String(value ?? "").normalize("NFKC").toLocaleLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").trim();
+  for (const [index, item] of (Array.isArray(parsed.entities) ? parsed.entities : []).entries()) {
+    const original = item?.key;
+    const key = `entity_${index + 1}`;
+    if (typeof original === "string" && original && !keyMap.has(original)) keyMap.set(original, key);
+    const name = normalizeName(item?.name);
+    if (name) nameMap.set(name, key);
+    item.key = key;
+  }
+  for (const [index, item] of (Array.isArray(parsed.claims) ? parsed.claims : []).entries()) {
+    const original = item?.key;
+    item.key = `claim_${index + 1}`;
+    if (item.subjectEntityKey != null) item.subjectEntityKey = keyMap.get(String(item.subjectEntityKey)) ?? nameMap.get(normalizeName(item.subjectEntityName)) ?? null;
+  }
+  for (const [index, item] of (Array.isArray(parsed.relationships) ? parsed.relationships : []).entries()) {
+    item.key = `relationship_${index + 1}`;
+    item.sourceEntityKey = keyMap.get(String(item.sourceEntityKey ?? "")) ?? nameMap.get(normalizeName(item.sourceEntityName)) ?? null;
+    item.targetEntityKey = keyMap.get(String(item.targetEntityKey ?? "")) ?? nameMap.get(normalizeName(item.targetEntityName)) ?? null;
+  }
+  return parsed;
+}
+function normalizeModelEvidence(parsed, sourceChunks) {
+  const chunks = new Map(sourceChunks.map((chunk) => [chunk.id, chunk]));
+  const specs = [
+    ["entities", ENTITY_EVIDENCE, (item) => item.name],
+    ["claims", CLAIM_EVIDENCE, (item) => item.text],
+    ["relationships", RELATIONSHIP_EVIDENCE, (item) => item.type],
+  ];
+  for (const [field, kinds, anchor] of specs) {
+    parsed[field] = (Array.isArray(parsed[field]) ? parsed[field] : []).flatMap((item) => {
+      if (!item || typeof item !== "object") return [];
+      const raw = Array.isArray(item.evidence) ? item.evidence : [];
+      const evidence = raw.flatMap((entry) => {
+        const chunk = chunks.get(entry?.chunkId);
+        if (!chunk) return [];
+        const kind = kinds.has(entry.kind) ? entry.kind : [...kinds][0];
+        return [{ chunkId: chunk.id, kind, excerpt: selectEvidenceExcerpt(chunk.content, anchor(item), entry.excerpt) }];
+      }).slice(0, 5);
+      if (!evidence.length) return [];
+      item.evidence = evidence;
+      const firstExcerpt = evidence.map((entry) => entry.excerpt).join(" ").toLocaleLowerCase();
+      const interpreted = [item.name, item.text, item.type, item.description, ...(item.aliases ?? [])]
+        .filter((value) => typeof value === "string" && value.trim())
+        .some((value) => !firstExcerpt.includes(value.toLocaleLowerCase().replace(/\\s+/g, " ").trim()));
+      if (interpreted && item.classification === "SOURCE_ESTABLISHED") {
+        item.classification = "AI_INFERRED";
+        item.aiReasoning = item.aiReasoning || "The model interpreted the cited source passage; this wording is not a verbatim source statement.";
+        item.limitations = item.limitations || "Interpretation should be reviewed against the cited source passage.";
+      }
+      return [item];
+    });
+  }
+  parsed.unresolved = Array.isArray(parsed.unresolved) ? parsed.unresolved : [];
+  return parsed;
+}
 function validateEvidence(items, chunks, allowedKinds, code) {
   const evidence = list(items, 5, code);
   if (!evidence.length) fail("ril_candidate_requires_evidence");
@@ -74,10 +145,10 @@ export function buildRilExtractionPrompt(chunks) {
     "Do not infer that two names refer to the same person. Keep ambiguous identities separate.",
     "Extract AI-inferred claims and suggested connections as clearly classified review candidates; do not present them as source-established facts. Put insufficient-evidence points and unresolved ambiguity in unresolved[].",
     "Each candidate must include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. Inference requires reasoning and exact source evidence.",
-    "Every entity, claim, and relationship must have at least one evidence item with an exact verbatim excerpt from one supplied chunk.",
+    "Every candidate must reference one or more supplied chunkIds. Evidence excerpts are optional: if you provide one, copy it accurately, but do not spend effort reconstructing exact quotations. The backend will attach an exact source excerpt from the referenced chunk.", "
     "STRICT OUTPUT BUDGET: return no more than 20 entities, 10 claims, 20 relationships, and 20 unresolved items in this single response. Prioritize the strongest, most distinct candidates; do not exceed these counts. If more candidates exist, omit lower-priority ones rather than exceeding the limits.",
-    "Entity names and aliases must be exact, contiguous, case-insensitive strings found inside their own evidence excerpt; do not normalize, expand, title, infer, or paraphrase a name. If a full name is not present in the excerpt, use a shorter exact mention or omit that entity. Claim text, temporal expressions, and descriptions must also be verbatim text in cited evidence. Do not paraphrase claim text; use null for optional descriptions when no exact wording is present.",
-    "Each evidence item must use the exact chunkId provided. Never fabricate IDs or quotations.",
+    "Interpret the source in clear, useful language. Entity names, aliases, descriptions, claim text, relationship descriptions, and temporal summaries may be normalized or paraphrased when that is the best interpretation. Clearly classify interpretation as AI_INFERRED or AI_SUGGESTED_CONNECTION, explain the reasoning, and state limitations. Do not present unsupported interpretation as an established source fact.",
+    "Use only chunkIds that appear in the supplied passages. Do not generate entity, claim, or relationship keys; use short local labels only when needed to connect candidates, and the backend will replace them.",
     "Use evidence kinds: entity mention/context; claim supports/challenges/context; relationship supports/context.",
     "Relationship type must be a verb or phrase present in its cited excerpt (underscores may replace spaces).",
     "Use confidenceClass only from direct, corroborated, tentative, unresolved. Corroborated requires evidence from at least two distinct documents.",
@@ -98,7 +169,7 @@ export function validateRilExtractionText(text, sourceChunks) {
   let parsed;
   try { parsed = JSON.parse(text); } catch { fail("ril_output_invalid_json"); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) fail("ril_output_invalid_shape");
-  const allowed = new Set(sourceChunks.map((chunk) => chunk.id));
+  parsed = normalizeModelEvidence(normalizeModelKeys(parsed), sourceChunks);\n  const allowed = new Set(sourceChunks.map((chunk) => chunk.id));
   const chunks = new Map(sourceChunks.map((chunk) => [chunk.id, chunk]));
   if (allowed.size !== sourceChunks.length) fail("ril_source_set_invalid");
 
@@ -123,13 +194,13 @@ export function validateRilExtractionText(text, sourceChunks) {
     if (classification !== "SOURCE_ESTABLISHED" && !aiReasoning) fail("ril_inference_requires_reasoning");
     if (kind === "entity") {
       const name = boundedString(item.name, 240, "ril_entity_name_invalid");
-      mustAppearInEvidence(name, evidence, "ril_entity_name_not_in_evidence");
+
       return {
         key: item.key,
         name,
         type: boundedString(item.type, 80, "ril_entity_type_invalid"),
-        description: (() => { const value = boundedString(item.description, 4000, "ril_entity_description_invalid", { optional: true }); mustAppearInEvidence(value, evidence, "ril_entity_description_not_in_evidence"); return value; })(),
-        aliases: list(item.aliases ?? [], 12, "ril_entity_alias_limit_exceeded").map((alias) => { const value = boundedString(alias, 120, "ril_entity_alias_invalid"); mustAppearInEvidence(value, evidence, "ril_entity_alias_not_in_evidence"); return value; }),
+        description: boundedString(item.description, 4000, "ril_entity_description_invalid", { optional: true }),
+        aliases: list(item.aliases ?? [], 12, "ril_entity_alias_limit_exceeded").map((alias) => boundedString(alias, 120, "ril_entity_alias_invalid")),
         classification, aiReasoning, limitations, suggestedAction, confidenceClass, evidence,
       };
     }
