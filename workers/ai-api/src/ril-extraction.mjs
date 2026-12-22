@@ -30,7 +30,7 @@ function uniqueKeys(items, code) {
 }
 function selectEvidenceExcerpt(content, anchor, supplied) {
   if (typeof supplied === "string" && supplied.trim() && content.includes(supplied.trim())) return supplied.trim().slice(0, 600);
-  const sentences = String(content ?? "").match(/[^.!?\\n]+(?:[.!?]+|$)/g) ?? [];
+  const sentences = String(content ?? "").match(/[^.!?\n]+(?:[.!?]+|$)/g) ?? [];
   const terms = String(anchor ?? "").toLocaleLowerCase().match(/[\\p{L}\\p{N}]{3,}/gu) ?? [];
   let best = "", bestScore = -1;
   for (const sentence of sentences) {
@@ -45,7 +45,10 @@ function selectEvidenceExcerpt(content, anchor, supplied) {
 function normalizeModelKeys(parsed) {
   const keyMap = new Map(), nameMap = new Map();
   const normalizeName = (value) => String(value ?? "").normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  for (const [index, item] of (Array.isArray(parsed.entities) ? parsed.entities : []).entries()) {
+  parsed.entities = (Array.isArray(parsed.entities) ? parsed.entities : []).filter((item) => item && typeof item === "object" && !Array.isArray(item));
+  parsed.claims = (Array.isArray(parsed.claims) ? parsed.claims : []).filter((item) => item && typeof item === "object" && !Array.isArray(item));
+  parsed.relationships = (Array.isArray(parsed.relationships) ? parsed.relationships : []).filter((item) => item && typeof item === "object" && !Array.isArray(item));
+  for (const [index, item] of parsed.entities.entries()) {
     const original = item?.key;
     const key = `entity_${index + 1}`;
     if (typeof original === "string" && original && !keyMap.has(original)) keyMap.set(original, key);
@@ -53,16 +56,17 @@ function normalizeModelKeys(parsed) {
     if (name) nameMap.set(name, key);
     item.key = key;
   }
-  for (const [index, item] of (Array.isArray(parsed.claims) ? parsed.claims : []).entries()) {
+  for (const [index, item] of parsed.claims.entries()) {
     const original = item?.key;
     item.key = `claim_${index + 1}`;
     if (item.subjectEntityKey != null) item.subjectEntityKey = keyMap.get(String(item.subjectEntityKey)) ?? nameMap.get(normalizeName(item.subjectEntityName)) ?? null;
   }
-  for (const [index, item] of (Array.isArray(parsed.relationships) ? parsed.relationships : []).entries()) {
+  for (const [index, item] of parsed.relationships.entries()) {
     item.key = `relationship_${index + 1}`;
     item.sourceEntityKey = keyMap.get(String(item.sourceEntityKey ?? "")) ?? nameMap.get(normalizeName(item.sourceEntityName)) ?? null;
     item.targetEntityKey = keyMap.get(String(item.targetEntityKey ?? "")) ?? nameMap.get(normalizeName(item.targetEntityName)) ?? null;
   }
+  parsed.relationships = parsed.relationships.filter((item) => item.sourceEntityKey && item.targetEntityKey);
   return parsed;
 }
 function normalizeModelEvidence(parsed, sourceChunks) {
@@ -151,7 +155,7 @@ export function buildRilExtractionPrompt(chunks) {
     "Interpret the source in clear, useful language. Entity names, aliases, descriptions, claim text, relationship descriptions, and temporal summaries may be normalized or paraphrased when that is the best interpretation. Clearly classify interpretation as AI_INFERRED or AI_SUGGESTED_CONNECTION, explain the reasoning, and state limitations. Do not present unsupported interpretation as an established source fact.",
     "Use only chunkIds that appear in the supplied passages. Do not generate entity, claim, or relationship keys; use short local labels only when needed to connect candidates, and the backend will replace them.",
     "Use evidence kinds: entity mention/context; claim supports/challenges/context; relationship supports/context.",
-    "Relationship type must be a verb or phrase present in its cited excerpt (underscores may replace spaces).",
+    "Relationship types may be concise interpretations; classify paraphrased or inferred relationship types as AI_INFERRED and explain the reasoning.",
     "Use confidenceClass only from direct, corroborated, tentative, unresolved. Corroborated requires evidence from at least two distinct documents.",
     "Return strict JSON only, with no Markdown fences or prose, using this exact shape:",
     JSON.stringify({
