@@ -31,7 +31,7 @@ function uniqueKeys(items, code) {
 function selectEvidenceExcerpt(content, anchor, supplied) {
   if (typeof supplied === "string" && supplied.trim() && content.includes(supplied.trim())) return supplied.trim().slice(0, 600);
   const sentences = String(content ?? "").match(/[^.!?\n]+(?:[.!?]+|$)/g) ?? [];
-  const terms = String(anchor ?? "").toLocaleLowerCase().match(/[\\p{L}\\p{N}]{3,}/gu) ?? [];
+  const terms = String(anchor ?? "").toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [];
   let best = "", bestScore = -1;
   for (const sentence of sentences) {
     const candidate = sentence.trim();
@@ -174,7 +174,8 @@ export function validateRilExtractionText(text, sourceChunks) {
   let parsed;
   try { parsed = JSON.parse(text); } catch { fail("ril_output_invalid_json"); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) fail("ril_output_invalid_shape");
-  parsed = normalizeModelEvidence(normalizeModelKeys(parsed), sourceChunks);\n  const allowed = new Set(sourceChunks.map((chunk) => chunk.id));
+  parsed = normalizeModelEvidence(normalizeModelKeys(parsed), sourceChunks);
+  const allowed = new Set(sourceChunks.map((chunk) => chunk.id));
   const chunks = new Map(sourceChunks.map((chunk) => [chunk.id, chunk]));
   if (allowed.size !== sourceChunks.length) fail("ril_source_set_invalid");
 
