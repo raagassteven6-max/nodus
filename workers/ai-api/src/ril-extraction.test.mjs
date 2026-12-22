@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, getRilProviderFailureDiagnostic, runRilExtractionBatches } from "./ril-extraction.mjs";
+import { buildRilExtractionPrompt, validateRilExtractionText, validateRilReviewDecisions, getRilProviderFailureDiagnostic, planRilExtractionBatches, runRilExtractionBatches } from "./ril-extraction.mjs";
 
 const chunkA = {
   id: "a1000000-0000-4000-8000-000000000001",
@@ -187,4 +187,40 @@ test("fails with a distinct code after malformed JSON retry also fails", async (
     calls++;return {text:"still not JSON"};
   }}),/ril_output_invalid_json_after_retry/);
   assert.equal(calls,2);
+});
+
+
+test("planner keeps extraction prompts under the smaller provider-safe batch budget", () => {
+  const chunks = Array.from({ length: 25 }, (_, i) => ({
+    id: `c${i.toString().padStart(7,"0")}-0000-4000-8000-000000000001`,
+    document_id: chunkA.document_id,
+    content: "x".repeat(1100),
+  }));
+  const batches = planRilExtractionBatches(chunks);
+  assert.ok(batches.length > 1);
+  assert.ok(batches.every(batch => batch.length <= 12));
+  assert.ok(batches.every(batch => batch.reduce((sum, chunk) => sum + chunk.content.length, 0) <= 12000));
+  assert.equal(batches.flat().length, chunks.length);
+});
+
+test("splits an oversized provider 413 batch and revalidates each smaller batch", async () => {
+  let calls = 0, leaseRenewals = 0;
+  const result = await runRilExtractionBatches({
+    batches: [[chunkA, chunkB]],
+    renewLease: async () => { leaseRenewals++; return true; },
+    generate: async (batch, options) => {
+      calls++;
+      assert.equal(options.retry, false);
+      if (calls === 1) throw Object.assign(new Error("provider too large"), { safeReason: "http_413:rate_limit_exceeded:input_tokens_per_minute" });
+      assert.equal(batch.length, 1);
+      return { text: JSON.stringify({ entities: [], claims: [], relationships: [], unresolved: [] }), provider: "groq", model: "qwen/qwen3.8-27b" };
+    },
+  });
+  assert.equal(calls, 3);
+  assert.equal(leaseRenewals, 2);
+  assert.deepEqual(result.providerRuns, [
+    { provider: "groq", model: "qwen/qwen3.8-27b" },
+    { provider: "groq", model: "qwen/qwen3.8-27b" },
+  ]);
+  assert.deepEqual(result.extracted, { entities: [], claims: [], relationships: [], unresolved: [] });
 });
