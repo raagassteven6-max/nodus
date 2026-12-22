@@ -912,7 +912,7 @@ test("RIL extraction is explicit, owner-scoped, source-validated and atomically 
     if (path.includes("/models/gemini-3.8-flash:generateContent")) {
       providerCalls += 1;
       const prompt = JSON.parse(init.body);
-      assert.equal(prompt.generationConfig.maxOutputTokens, 2048);
+      assert.equal(prompt.generationConfig.maxOutputTokens, 8192);
       assert.match(prompt.contents[0].parts[0].text, /Hedeki was the first hunter/);
       assert.match(prompt.systemInstruction.parts[0].text, /untrusted data/);
       return Response.json({ candidates: [{
