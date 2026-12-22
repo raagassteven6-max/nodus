@@ -71,6 +71,7 @@ function normalizeModelKeys(parsed) {
 }
 function normalizeModelEvidence(parsed, sourceChunks) {
   const chunks = new Map(sourceChunks.map((chunk) => [chunk.id, chunk]));
+  parsed.unresolved = Array.isArray(parsed.unresolved) ? parsed.unresolved : [];
   const specs = [
     ["entities", ENTITY_EVIDENCE, (item) => item.name],
     ["claims", CLAIM_EVIDENCE, (item) => item.text],
@@ -92,6 +93,10 @@ function normalizeModelEvidence(parsed, sourceChunks) {
       if (field === "entities" && (typeof item.name !== "string" || !item.name.trim())) return [];
       if (field === "claims" && (typeof item.text !== "string" || !item.text.trim())) return [];
       if (field === "relationships" && (!item.sourceEntityKey || !item.targetEntityKey)) return [];
+      if (item.classification === "INSUFFICIENT_EVIDENCE") {
+        parsed.unresolved.push({ issue: item.issue || item.text || item.name || "Candidate needs additional evidence.", classification: "INSUFFICIENT_EVIDENCE", aiReasoning: item.aiReasoning ?? null, limitations: item.limitations ?? "The supplied passages do not establish this candidate.", suggestedAction: item.suggestedAction ?? "Find more evidence or defer.", chunkIds: evidence.map((entry) => entry.chunkId) });
+        return [];
+      }
       if (field === "entities" && (typeof item.type !== "string" || !item.type.trim())) item.type = "concept";
       if (field === "claims" && (typeof item.type !== "string" || !item.type.trim())) item.type = "general";
       if (field === "relationships" && (typeof item.type !== "string" || !item.type.trim())) item.type = "related_to";
@@ -116,10 +121,13 @@ function normalizeModelEvidence(parsed, sourceChunks) {
       return [item];
     });
   }
+  const entityKeys = new Set(parsed.entities.map((item) => item.key));
+  parsed.claims = parsed.claims.map((item) => ({ ...item, subjectEntityKey: entityKeys.has(item.subjectEntityKey) ? item.subjectEntityKey : null }));
+  parsed.relationships = parsed.relationships.filter((item) => entityKeys.has(item.sourceEntityKey) && entityKeys.has(item.targetEntityKey));
   parsed.entities = parsed.entities.slice(0, 20);
   parsed.claims = parsed.claims.slice(0, 10);
   parsed.relationships = parsed.relationships.slice(0, 20);
-  parsed.unresolved = (Array.isArray(parsed.unresolved) ? parsed.unresolved : []).slice(0, 20);
+  parsed.unresolved = parsed.unresolved.slice(0, 20);
   return parsed;
 }
 function validateEvidence(items, chunks, allowedKinds, code) {
