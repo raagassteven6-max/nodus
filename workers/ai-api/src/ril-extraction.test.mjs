@@ -185,6 +185,14 @@ test("provider diagnostic helper rejects unsafe text and does not mistake valida
   assert.equal(getRilProviderFailureDiagnostic(Object.assign(new Error("bad"), { safeReason: "provider response with secret=abc" })), "provider_request_failed");
 });
 
+test("provider diagnostic preserves Groq HTTP 429 rate-limit code without unsafe free-form detail", () => {
+  const error = Object.assign(new Error("selected_model_request_failed"), {
+    code: "selected_model_failed",
+    safeReason: "http_429:rate_limit_exceeded:Rate limit reached for model in organization org_example on tokens per minute",
+  });
+  assert.equal(getRilProviderFailureDiagnostic(error), "http_429:rate_limit_exceeded");
+});
+
 
 test("retries one malformed JSON batch once and validates the retry against exact source evidence", async () => {
   let calls=0;
@@ -222,8 +230,8 @@ test("planner keeps extraction prompts under the smaller provider-safe batch bud
   }));
   const batches = planRilExtractionBatches(chunks);
   assert.ok(batches.length > 1);
-  assert.ok(batches.every(batch => batch.length <= 12));
-  assert.ok(batches.every(batch => batch.reduce((sum, chunk) => sum + chunk.content.length, 0) <= 12000));
+  assert.ok(batches.every(batch => batch.length <= 6));
+  assert.ok(batches.every(batch => batch.reduce((sum, chunk) => sum + chunk.content.length, 0) <= 6000));
   assert.equal(batches.flat().length, chunks.length);
 });
 
