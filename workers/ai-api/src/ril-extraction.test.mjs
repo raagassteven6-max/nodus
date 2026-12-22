@@ -145,11 +145,14 @@ test("keeps a paraphrased relationship predicate as a classified inference", () 
   assert.equal(result.relationships[0].classification, "AI_INFERRED");
 });
 
-test("rejects inferred candidates without explicit AI reasoning", () => {
+test("fills missing reasoning for model-inferred candidates instead of rejecting them", () => {
   const data = candidate();
   data.claims[0].classification = "AI_INFERRED";
   data.claims[0].aiReasoning = null;
-  assert.throws(() => validateRilExtractionText(JSON.stringify(data), [chunkA]), /ril_inference_requires_reasoning/);
+  data.claims[0].suggestedAction = "";
+  const result = validateRilExtractionText(JSON.stringify(data), [chunkA]);
+  assert.ok(result.claims[0].aiReasoning);
+  assert.ok(result.claims[0].suggestedAction);
 });
 test("accepts grounded AI inference with reasoning and review action", () => {
   const data = candidate();
@@ -190,12 +193,14 @@ test("retries one malformed JSON batch once and validates the retry against exac
   assert.equal(calls,2);
   assert.equal(result.extracted.entities[0].name,"Hedeki");
 });
-test("does not retry a genuinely malformed required field", async () => {
+test("drops one malformed candidate while preserving the rest of the extraction", async () => {
   let calls=0;
-  await assert.rejects(runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async()=>{
+  const result = await runRilExtractionBatches({batches:[[chunkA]],renewLease:async()=>true,generate:async()=>{
     calls++;const data=candidate();data.entities[0].name="";return {text:JSON.stringify(data)};
-  }}),/ril_entity_name_invalid/);
+  }});
   assert.equal(calls,1);
+  assert.equal(result.extracted.entities.length,0);
+  assert.equal(result.extracted.claims.length,1);
 });
 test("fails with a distinct code after malformed JSON retry also fails", async () => {
   let calls=0;
