@@ -102,7 +102,7 @@ export function validateRilExtractionText(text, sourceChunks) {
   if (allowed.size !== sourceChunks.length) fail("ril_source_set_invalid");
 
   const entities = list(parsed.entities, 20, "ril_entity_limit_exceeded");
-  const claims = list(parsed.claims, 30, "ril_claim_limit_exceeded");
+  const claims = list(parsed.claims, 10, "ril_claim_limit_exceeded");
   const relationships = list(parsed.relationships, 20, "ril_relationship_limit_exceeded");
   const unresolved = list(parsed.unresolved ?? [], 20, "ril_unresolved_limit_exceeded");
   const entityKeys = uniqueKeys(entities, "ril_entity_key_invalid");
