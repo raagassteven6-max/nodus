@@ -216,7 +216,7 @@ export async function runRilExtractionBatches({batches,renewLease,generate}) {
     const batch=queue.shift();
     if(providerCalls>0){const renewed=await renewLease();if(renewed!==true)batchFail("ril_extraction_lease_lost");}
     let generated;
-    try{generated=await generate(batch,{retry:false});providerCalls++;}
+    try{providerCalls++;generated=await generate(batch,{retry:false});}
     catch(error){
       const split=providerPayloadTooLarge(error)?splitProviderBatch(batch):null;
       if(split&&queue.length+results.length+split.length<=RIL_MAX_SPLIT_BATCHES){queue.unshift(...split);continue;}
@@ -227,7 +227,7 @@ export async function runRilExtractionBatches({batches,renewLease,generate}) {
     try{validated=validateRilExtractionText(generated.text,batch);}
     catch(error){
       if(!["ril_output_invalid_json","ril_output_invalid_shape","ril_output_size_invalid"].includes(error?.code))throw error;
-      generated=await generate(batch,{retry:true,validationCode:error.code});providerCalls++;
+      providerCalls++;generated=await generate(batch,{retry:true,validationCode:error.code});
       if(!generated||typeof generated.text!=="string")batchFail("ril_provider_output_invalid");
       try{validated=validateRilExtractionText(generated.text,batch);}
       catch(retryError){batchFail(retryError?.code==="ril_output_invalid_json"?"ril_output_invalid_json_after_retry":retryError?.code??"ril_output_invalid_after_retry");}
