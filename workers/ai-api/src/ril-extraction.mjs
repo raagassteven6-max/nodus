@@ -44,7 +44,7 @@ function selectEvidenceExcerpt(content, anchor, supplied) {
 }
 function normalizeModelKeys(parsed) {
   const keyMap = new Map(), nameMap = new Map();
-  const normalizeName = (value) => String(value ?? "").normalize("NFKC").toLocaleLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").trim();
+  const normalizeName = (value) => String(value ?? "").normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   for (const [index, item] of (Array.isArray(parsed.entities) ? parsed.entities : []).entries()) {
     const original = item?.key;
     const key = `entity_${index + 1}`;
@@ -76,6 +76,7 @@ function normalizeModelEvidence(parsed, sourceChunks) {
     parsed[field] = (Array.isArray(parsed[field]) ? parsed[field] : []).flatMap((item) => {
       if (!item || typeof item !== "object") return [];
       const raw = Array.isArray(item.evidence) ? item.evidence : [];
+      for (const entry of raw) if (entry?.chunkId && !chunks.has(entry.chunkId)) fail("ril_evidence_chunk_out_of_scope");
       const evidence = raw.flatMap((entry) => {
         const chunk = chunks.get(entry?.chunkId);
         if (!chunk) return [];
@@ -87,7 +88,7 @@ function normalizeModelEvidence(parsed, sourceChunks) {
       const firstExcerpt = evidence.map((entry) => entry.excerpt).join(" ").toLocaleLowerCase();
       const interpreted = [item.name, item.text, item.type, item.description, ...(item.aliases ?? [])]
         .filter((value) => typeof value === "string" && value.trim())
-        .some((value) => !firstExcerpt.includes(value.toLocaleLowerCase().replace(/\\s+/g, " ").trim()));
+        .some((value) => !firstExcerpt.includes(value.toLocaleLowerCase().replace(/\s+/g, " ").trim()));
       if (interpreted && item.classification === "SOURCE_ESTABLISHED") {
         item.classification = "AI_INFERRED";
         item.aiReasoning = item.aiReasoning || "The model interpreted the cited source passage; this wording is not a verbatim source statement.";
@@ -144,8 +145,8 @@ export function buildRilExtractionPrompt(chunks) {
     "Do not invent biographies, motives, dates, causal claims, or identities. Preserve uncertainty and conflicting evidence.",
     "Do not infer that two names refer to the same person. Keep ambiguous identities separate.",
     "Extract AI-inferred claims and suggested connections as clearly classified review candidates; do not present them as source-established facts. Put insufficient-evidence points and unresolved ambiguity in unresolved[].",
-    "Each candidate must include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. Inference requires reasoning and exact source evidence.",
-    "Every candidate must reference one or more supplied chunkIds. Evidence excerpts are optional: if you provide one, copy it accurately, but do not spend effort reconstructing exact quotations. The backend will attach an exact source excerpt from the referenced chunk.", "
+    "Each candidate must include classification (SOURCE_ESTABLISHED, AI_INFERRED, AI_SUGGESTED_CONNECTION, or CONFLICTING_EVIDENCE), aiReasoning, limitations, and suggestedAction. Unresolved points use INSUFFICIENT_EVIDENCE. Inference requires reasoning and source chunk references.",
+    "Every candidate must reference one or more supplied chunkIds. Evidence excerpts are optional: if you provide one, copy it accurately, but do not spend effort reconstructing exact quotations. The backend will attach an exact source excerpt from the referenced chunk.",
     "STRICT OUTPUT BUDGET: return no more than 20 entities, 10 claims, 20 relationships, and 20 unresolved items in this single response. Prioritize the strongest, most distinct candidates; do not exceed these counts. If more candidates exist, omit lower-priority ones rather than exceeding the limits.",
     "Interpret the source in clear, useful language. Entity names, aliases, descriptions, claim text, relationship descriptions, and temporal summaries may be normalized or paraphrased when that is the best interpretation. Clearly classify interpretation as AI_INFERRED or AI_SUGGESTED_CONNECTION, explain the reasoning, and state limitations. Do not present unsupported interpretation as an established source fact.",
     "Use only chunkIds that appear in the supplied passages. Do not generate entity, claim, or relationship keys; use short local labels only when needed to connect candidates, and the backend will replace them.",
@@ -210,8 +211,7 @@ export function validateRilExtractionText(text, sourceChunks) {
       const claimText = boundedString(item.text, 5000, "ril_claim_text_invalid");
       if (classification === "SOURCE_ESTABLISHED") mustAppearInEvidence(claimText, evidence, "ril_claim_text_not_in_evidence");
       const temporalExpression = boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true });
-      mustAppearInEvidence(temporalExpression, evidence, "ril_temporal_expression_not_in_evidence");
-      return {
+        return {
         key: item.key,
         text: claimText,
         type: boundedString(item.type, 80, "ril_claim_type_invalid"),
@@ -228,7 +228,6 @@ export function validateRilExtractionText(text, sourceChunks) {
     const description = boundedString(item.description, 3000, "ril_relationship_description_invalid", { optional: true });
     if (classification === "SOURCE_ESTABLISHED") mustAppearInEvidence(description, evidence, "ril_relationship_description_not_in_evidence");
     const temporalExpression = boundedString(item.temporalExpression, 300, "ril_temporal_expression_invalid", { optional: true });
-    mustAppearInEvidence(temporalExpression, evidence, "ril_temporal_expression_not_in_evidence");
     return {
       key: item.key,
       sourceEntityKey: item.sourceEntityKey,
