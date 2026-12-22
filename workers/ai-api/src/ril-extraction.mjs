@@ -203,35 +203,38 @@ export function validateRilReviewDecisions(value) {
   });
 }
 
-const RIL_BATCH_MAX_CHUNKS=30,RIL_BATCH_MAX_CHARS=48000,RIL_GLOBAL_MAX_BATCHES=12,RIL_GLOBAL_MAX_CHUNKS=360,RIL_GLOBAL_MAX_CHARS=576000;
+const RIL_BATCH_MAX_CHUNKS=12,RIL_BATCH_MAX_CHARS=12000,RIL_GLOBAL_MAX_BATCHES=24,RIL_GLOBAL_MAX_CHUNKS=360,RIL_GLOBAL_MAX_CHARS=288000,RIL_MAX_SPLIT_BATCHES=48;
 function batchFail(code){const e=new Error(code);e.code=code;throw e;}
 export function planRilExtractionBatches(chunks){if(!Array.isArray(chunks)||chunks.length<1||chunks.length>RIL_GLOBAL_MAX_CHUNKS)batchFail("ril_global_chunk_budget_exceeded");const seen=new Set();let total=0,batches=[],current=[],chars=0;for(const c of chunks){if(!c||typeof c.id!=="string"||typeof c.document_id!=="string"||typeof c.content!=="string"||!c.content.length||seen.has(c.id))batchFail("ril_source_manifest_invalid");seen.add(c.id);const n=c.content.length;total+=n;if(n>RIL_BATCH_MAX_CHARS)batchFail("ril_single_chunk_exceeds_provider_limit");if(current.length&&(current.length>=RIL_BATCH_MAX_CHUNKS||chars+n>RIL_BATCH_MAX_CHARS)){batches.push(current);current=[];chars=0;}current.push(c);chars+=n;}if(current.length)batches.push(current);if(total>RIL_GLOBAL_MAX_CHARS)batchFail("ril_global_source_character_budget_exceeded");if(batches.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");return batches;}
-export function mergeRilExtractionBatches(results){if(!Array.isArray(results)||results.length<1||results.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");const out={entities:[],claims:[],relationships:[],unresolved:[]},keys=new Set(),identities=new Set();let evidence=0;for(const r of results){if(!r||typeof r!=="object")batchFail("ril_batch_result_invalid");for(const k of ["entities","claims","relationships","unresolved"]){if(!Array.isArray(r[k]))batchFail("ril_batch_result_invalid");out[k].push(...r[k]);}for(const k of ["entities","claims","relationships"])for(const x of r[k]){const key=k+":"+x.key;if(keys.has(key))batchFail("ril_duplicate_candidate_key");keys.add(key);evidence+=x.evidence?.length??0;if(k==="entities"){const name=String(x.name??"").normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim().replace(/\s+/g," ");if(name&&identities.has(name))batchFail("ril_cross_batch_identity_collision");if(name)identities.add(name);}}}if(out.entities.length>20)batchFail("ril_global_entity_budget_exceeded");if(out.claims.length>30)batchFail("ril_global_claim_budget_exceeded");if(out.relationships.length>20)batchFail("ril_global_relationship_budget_exceeded");if(out.unresolved.length>20)batchFail("ril_global_unresolved_budget_exceeded");if(evidence>150)batchFail("ril_global_evidence_budget_exceeded");return out;}
-
+export function mergeRilExtractionBatches(results){if(!Array.isArray(results)||results.length<1||results.length>RIL_MAX_SPLIT_BATCHES)batchFail("ril_global_batch_budget_exceeded");const out={entities:[],claims:[],relationships:[],unresolved:[]},keys=new Set(),identities=new Set();let evidence=0;for(const r of results){if(!r||typeof r!=="object")batchFail("ril_batch_result_invalid");for(const k of ["entities","claims","relationships","unresolved"]){if(!Array.isArray(r[k]))batchFail("ril_batch_result_invalid");out[k].push(...r[k]);}for(const k of ["entities","claims","relationships"])for(const x of r[k]){const key=k+":"+x.key;if(keys.has(key))batchFail("ril_duplicate_candidate_key");keys.add(key);evidence+=x.evidence?.length??0;if(k==="entities"){const name=String(x.name??"").normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim().replace(/\s+/g," ");if(name&&identities.has(name))batchFail("ril_cross_batch_identity_collision");if(name)identities.add(name);}}}if(out.entities.length>20)batchFail("ril_global_entity_budget_exceeded");if(out.claims.length>30)batchFail("ril_global_claim_budget_exceeded");if(out.relationships.length>20)batchFail("ril_global_relationship_budget_exceeded");if(out.unresolved.length>20)batchFail("ril_global_unresolved_budget_exceeded");if(evidence>150)batchFail("ril_global_evidence_budget_exceeded");return out;}
+function providerPayloadTooLarge(error){return typeof error?.safeReason==="string"&&/^http_413(?::|$)/i.test(error.safeReason);}
+function splitProviderBatch(batch){if(!Array.isArray(batch)||batch.length<2)return null;const midpoint=Math.ceil(batch.length/2);return [batch.slice(0,midpoint),batch.slice(midpoint)];}
 export async function runRilExtractionBatches({batches,renewLease,generate}) {
   if(!Array.isArray(batches)||!batches.length||batches.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");
-  const results=[],providerRuns=[];let outputChars=0;
-  for(let i=0;i<batches.length;i++){
-    if(i>0){const renewed=await renewLease();if(renewed!==true)batchFail("ril_extraction_lease_lost");}
-    let generated=await generate(batches[i],{retry:false});
+  const queue=batches.slice(),results=[],providerRuns=[];let outputChars=0,providerCalls=0;
+  while(queue.length){
+    const batch=queue.shift();
+    if(providerCalls>0){const renewed=await renewLease();if(renewed!==true)batchFail("ril_extraction_lease_lost");}
+    let generated;
+    try{generated=await generate(batch,{retry:false});providerCalls++;}
+    catch(error){
+      const split=providerPayloadTooLarge(error)?splitProviderBatch(batch):null;
+      if(split&&queue.length+results.length+split.length<=RIL_MAX_SPLIT_BATCHES){queue.unshift(...split);continue;}
+      throw error;
+    }
     if(!generated||typeof generated.text!=="string")batchFail("ril_provider_output_invalid");
     let validated;
-    try {
-      validated=validateRilExtractionText(generated.text,batches[i]);
-    } catch(error) {
-      // A single format-only retry is permitted for malformed/invalid model output.
-      // The same selected provider/model/account and source batch are retained.
+    try{validated=validateRilExtractionText(generated.text,batch);}
+    catch(error){
       if(!["ril_output_invalid_json","ril_output_invalid_shape","ril_output_size_invalid"].includes(error?.code))throw error;
-      generated=await generate(batches[i],{retry:true,validationCode:error.code});
+      generated=await generate(batch,{retry:true,validationCode:error.code});providerCalls++;
       if(!generated||typeof generated.text!=="string")batchFail("ril_provider_output_invalid");
-      try { validated=validateRilExtractionText(generated.text,batches[i]); }
-      catch(retryError) {
-        batchFail(retryError?.code==="ril_output_invalid_json"?"ril_output_invalid_json_after_retry":retryError?.code??"ril_output_invalid_after_retry");
-      }
+      try{validated=validateRilExtractionText(generated.text,batch);}
+      catch(retryError){batchFail(retryError?.code==="ril_output_invalid_json"?"ril_output_invalid_json_after_retry":retryError?.code??"ril_output_invalid_after_retry");}
     }
     outputChars+=generated.text.length;if(outputChars>360000)batchFail("ril_global_output_budget_exceeded");
-    results.push(validated);
-    providerRuns.push({provider:generated.provider,model:generated.model});
+    results.push(validated);providerRuns.push({provider:generated.provider,model:generated.model});
+    if(results.length+queue.length>RIL_MAX_SPLIT_BATCHES)batchFail("ril_global_batch_budget_exceeded");
   }
   return {extracted:mergeRilExtractionBatches(results),providerRuns,aggregateOutputChars:outputChars};
 }
