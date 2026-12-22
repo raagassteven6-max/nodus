@@ -305,7 +305,7 @@ export function validateRilReviewDecisions(value) {
   });
 }
 
-const RIL_BATCH_MAX_CHUNKS=12,RIL_BATCH_MAX_CHARS=12000,RIL_GLOBAL_MAX_BATCHES=24,RIL_GLOBAL_MAX_CHUNKS=360,RIL_GLOBAL_MAX_CHARS=288000,RIL_MAX_SPLIT_BATCHES=48;
+const RIL_BATCH_MAX_CHUNKS=6,RIL_BATCH_MAX_CHARS=6000,RIL_GLOBAL_MAX_BATCHES=24,RIL_GLOBAL_MAX_CHUNKS=360,RIL_GLOBAL_MAX_CHARS=144000,RIL_MAX_SPLIT_BATCHES=48;
 function batchFail(code){const e=new Error(code);e.code=code;throw e;}
 export function planRilExtractionBatches(chunks){if(!Array.isArray(chunks)||chunks.length<1||chunks.length>RIL_GLOBAL_MAX_CHUNKS)batchFail("ril_global_chunk_budget_exceeded");const seen=new Set();let total=0,batches=[],current=[],chars=0;for(const c of chunks){if(!c||typeof c.id!=="string"||typeof c.document_id!=="string"||typeof c.content!=="string"||!c.content.length||seen.has(c.id))batchFail("ril_source_manifest_invalid");seen.add(c.id);const n=c.content.length;total+=n;if(n>RIL_BATCH_MAX_CHARS)batchFail("ril_single_chunk_exceeds_provider_limit");if(current.length&&(current.length>=RIL_BATCH_MAX_CHUNKS||chars+n>RIL_BATCH_MAX_CHARS)){batches.push(current);current=[];chars=0;}current.push(c);chars+=n;}if(current.length)batches.push(current);if(total>RIL_GLOBAL_MAX_CHARS)batchFail("ril_global_source_character_budget_exceeded");if(batches.length>RIL_GLOBAL_MAX_BATCHES)batchFail("ril_global_batch_budget_exceeded");return batches;}
 export function mergeRilExtractionBatches(results){if(!Array.isArray(results)||results.length<1||results.length>RIL_MAX_SPLIT_BATCHES)batchFail("ril_global_batch_budget_exceeded");const out={entities:[],claims:[],relationships:[],unresolved:[]},keys=new Set(),identities=new Set();let evidence=0;for(const r of results){if(!r||typeof r!=="object")batchFail("ril_batch_result_invalid");for(const k of ["entities","claims","relationships","unresolved"]){if(!Array.isArray(r[k]))batchFail("ril_batch_result_invalid");out[k].push(...r[k]);}for(const k of ["entities","claims","relationships"])for(const x of r[k]){const key=k+":"+x.key;if(keys.has(key))batchFail("ril_duplicate_candidate_key");keys.add(key);evidence+=x.evidence?.length??0;if(k==="entities"){const name=String(x.name??"").normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim().replace(/\s+/g," ");if(name&&identities.has(name))batchFail("ril_cross_batch_identity_collision");if(name)identities.add(name);}}}if(out.entities.length>20)batchFail("ril_global_entity_budget_exceeded");if(out.claims.length>30)batchFail("ril_global_claim_budget_exceeded");if(out.relationships.length>20)batchFail("ril_global_relationship_budget_exceeded");if(out.unresolved.length>20)batchFail("ril_global_unresolved_budget_exceeded");if(evidence>150)batchFail("ril_global_evidence_budget_exceeded");return out;}
@@ -362,5 +362,9 @@ export async function runRilExtractionBatches({batches,renewLease,generate}) {
 // stable public code. Detect them before generic coded validation errors.
 export function getRilProviderFailureDiagnostic(error) {
   if (typeof error?.safeReason !== "string") return null;
+  // Provider messages may contain spaces and request metadata. Keep only the
+  // stable HTTP status and provider error code; never copy the free-form body.
+  const http = /^http_(\d{3})(?::([A-Z0-9_.#-]+))?/i.exec(error.safeReason);
+  if (http) return "http_" + http[1] + (http[2] ? ":" + http[2] : "");
   return /^[A-Z0-9_.:#-]{1,180}$/i.test(error.safeReason) ? error.safeReason : "provider_request_failed";
 }
